@@ -41,6 +41,10 @@ async fn local_loading_stream_lives_until_closed_or_node_shutdown() {
         updates.next().await,
         Some(Ok(WatchEvent::StorageChecked))
     ));
+    assert!(matches!(
+        updates.next().await,
+        Some(Ok(WatchEvent::PeerStates { peers })) if peers.is_empty()
+    ));
     let mut other = node.load_and_watch(id).await.unwrap();
     other.close();
     assert!(other.next().await.is_none());

@@ -68,6 +68,7 @@ mod mutation;
 pub(crate) mod peers;
 mod watch_driver;
 pub use peers::{SendPushes, upstream_peers};
+use watch_driver::RoundOutcome;
 pub(crate) mod spawn_guard;
 pub mod upstream_fetch;
 
@@ -1136,7 +1137,7 @@ where
     /// network synchronization requires the listener. Missing data or peers do
     /// not end observation. `StorageChecked` marks a checked local view, not global
     /// synchronization. Cached contents may be partial or stale, so they do not
-    /// skip peer work. Empty successful rounds emit ordered `PeerSynced` markers.
+    /// skip peer work. Empty successful rounds also mark their peer as `Synced`.
     ///
     /// The stream keeps the node alive. There is no concurrency cap or loading/
     /// peer deadline. Closing or dropping it cancels observation and scoped sync
@@ -1210,29 +1211,31 @@ where
         Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
         'a: 'static,
     {
-        use crate::watch::{LoadError, StoredItem, WatchEvent};
+        use crate::watch::{LoadError, StoredItem, WatchEvent, WatchNotification};
+        use WatchNotification::{Event, LoadReady};
         let mut updates = Async::start_stored(self.clone(), id, timeout, false);
         let mut blobs = Map::new();
-        while let Some(event) = updates.next().await {
+        while let Some(event) = futures::future::poll_fn(|cx| updates.poll_next_message(cx)).await {
             match event {
-                Ok(WatchEvent::Item(StoredItem::Commit(item))) => {
+                Ok(Event(WatchEvent::Item(StoredItem::Commit(item)))) => {
                     blobs.insert(
                         (0_u8, Digest::hash(item.payload()).into_bytes()),
                         item.blob().clone(),
                     );
                 }
-                Ok(WatchEvent::Item(StoredItem::Fragment(item))) => {
+                Ok(Event(WatchEvent::Item(StoredItem::Fragment(item)))) => {
                     blobs.insert(
                         (1_u8, Digest::hash(item.payload()).into_bytes()),
                         item.blob().clone(),
                     );
                 }
-                Ok(WatchEvent::RescanRequired) => blobs.clear(),
-                Ok(WatchEvent::StorageChecked | WatchEvent::PeerSynced { .. }) => {
+                Ok(Event(WatchEvent::RescanRequired)) => blobs.clear(),
+                Ok(Event(WatchEvent::StorageChecked) | LoadReady) => {
                     if updates.initial_load_complete() {
                         return Ok(NonEmpty::from_vec(blobs.into_values().collect()));
                     }
                 }
+                Ok(Event(WatchEvent::PeerStates { .. })) => {}
                 Err(LoadError::Unavailable) => return Ok(None),
                 Err(error) => return Err(IoError::Load(error)),
             }
@@ -2190,8 +2193,9 @@ where
                 .await?
             {
                 Err(error) => conn_errs.push((conn, error)),
-                Ok(None) => {}
-                Ok(Some(stored_content)) => {
+                Ok(RoundOutcome::NotFound | RoundOutcome::Unavailable | RoundOutcome::Excluded) => {
+                }
+                Ok(RoundOutcome::Synced(stored_content)) => {
                     supplied = stored_content;
                     had_success = true;
                     break;
@@ -2298,8 +2302,12 @@ where
                             .await?
                         {
                             Err(error) => conn_errs.push((conn.clone(), error)),
-                            Ok(None) => {}
-                            Ok(Some(_)) => {
+                            Ok(
+                                RoundOutcome::NotFound
+                                | RoundOutcome::Unavailable
+                                | RoundOutcome::Excluded,
+                            ) => {}
+                            Ok(RoundOutcome::Synced(_)) => {
                                 had_success = true;
                                 break;
                             }
@@ -2340,7 +2348,7 @@ where
         conn: Authenticated<Conn, Async>,
         mux: Arc<Multiplexer>,
         id: SedimentreeId,
-    ) -> Result<Option<(PeerId, bool)>, crate::watch::LoadError> {
+    ) -> Result<RoundOutcome, crate::watch::LoadError> {
         #[cfg(feature = "metrics")]
         let started = std::time::Instant::now();
         let mut stats = SyncStats::new();
@@ -2352,7 +2360,7 @@ where
         .await;
         #[cfg(feature = "metrics")]
         if let Ok(round) = &result {
-            if matches!(round, Ok(Some(_))) {
+            if matches!(round, Ok(RoundOutcome::Synced(_))) {
                 crate::metrics::sync_duration(started.elapsed().as_secs_f64());
             }
             crate::metrics::sync_data_exchanged(
@@ -2366,9 +2374,11 @@ where
             }
         }
         match result {
-            Ok(Ok(Some(supplied))) => Ok(Some((conn.peer_id(), supplied))),
-            Ok(Ok(None) | Err(_))
-            | Err(IoError::ConnCall(_) | IoError::ConnSend(_) | IoError::ConnRecv(_)) => Ok(None),
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(_))
+            | Err(IoError::ConnCall(_) | IoError::ConnSend(_) | IoError::ConnRecv(_)) => {
+                Ok(RoundOutcome::Unavailable)
+            }
             Err(IoError::StorageInterrupted) => Err(crate::watch::LoadError::Closed),
             Err(error @ (IoError::Storage(_) | IoError::BlobMismatch(_) | IoError::Load(_))) => {
                 Err(crate::watch::LoadError::Operation(error.to_string()))
@@ -2389,7 +2399,7 @@ where
         timeout: Option<Duration>,
         stats: &mut SyncStats,
     ) -> Result<
-        Result<Option<bool>, CallError<Conn::SendError>>,
+        Result<RoundOutcome, CallError<Conn::SendError>>,
         IoError<Async, E::Storage, Conn, Hdl::Message>,
     > {
         let Some(mux) = self.mux_for_connection(conn).await else {
@@ -2417,7 +2427,7 @@ where
         timeout: Option<Duration>,
         stats: &mut SyncStats,
     ) -> Result<
-        Result<Option<bool>, CallError<Conn::SendError>>,
+        Result<RoundOutcome, CallError<Conn::SendError>>,
         IoError<Async, E::Storage, Conn, Hdl::Message>,
     > {
         let peer = conn.peer_id();
@@ -2426,7 +2436,7 @@ where
         // connections and forwarded subscriptions, before constructing it.
         if let Err(error) = self.storage.policy().authorize_fetch(peer, id).await {
             tracing::debug!(%peer, tree = ?id, %error, "policy rejected outgoing sync");
-            return Ok(Ok(None));
+            return Ok(Ok(RoundOutcome::Excluded));
         }
         let seed = FingerprintSeed::random();
         let resolver = tree.fingerprint_resolver(&seed);
@@ -2458,11 +2468,11 @@ where
             SyncResult::Ok(diff) => diff,
             SyncResult::NotFound => {
                 tracing::debug!(peer = %peer, tree = ?id, "peer reports sedimentree not found");
-                return Ok(Ok(None));
+                return Ok(Ok(RoundOutcome::NotFound));
             }
             SyncResult::Unauthorized => {
                 tracing::debug!(peer = %peer, tree = ?id, "peer reports we are unauthorized for sedimentree");
-                return Ok(Ok(None));
+                return Ok(Ok(RoundOutcome::Unavailable));
             }
         };
         let commits_to_receive = missing_commits.len();
@@ -2515,7 +2525,7 @@ where
             self.track_outgoing_subscription(peer, id).await;
             self.add_subscription(peer, id).await;
         }
-        Ok(Ok(Some(ingested.stored_content)))
+        Ok(Ok(RoundOutcome::Synced(ingested.stored_content)))
     }
 
     /// Sync all known [`Sedimentree`]s with all connected peers.
@@ -3978,7 +3988,15 @@ where
                         let rounds = if subscribe {
                             watch_driver::connection_rounds(
                                 node.connections_changed.clone(),
-                                || async { node.multiplexers.lock().await.snapshot() },
+                                || async {
+                                    node.multiplexers
+                                        .lock()
+                                        .await
+                                        .snapshot()
+                                        .into_iter()
+                                        .map(|(conn, mux)| (conn.peer_id(), conn, mux))
+                                        .collect()
+                                },
                                 |conn, mux| async move {
                                     node.sync_stored_connection(conn, mux, id).await
                                 },
@@ -3992,14 +4010,15 @@ where
                                     .sync_peer(&peer, id, subscribe, CallTimeout::Uncapped)
                                     .await
                                 {
-                                    Ok(((success, _, _), supplied)) => {
-                                        Ok(success.then_some((peer, supplied)))
-                                    }
+                                    Ok(((success, _, _), supplied)) => Ok(watch_driver::LoadProgress {
+                                        supplied: success && supplied,
+                                        peers: None,
+                                    }),
                                     Err(
                                         IoError::ConnCall(_)
                                         | IoError::ConnSend(_)
                                         | IoError::ConnRecv(_),
-                                    ) => Ok(None),
+                                    ) => Ok(watch_driver::LoadProgress::default()),
                                     Err(IoError::StorageInterrupted) => {
                                         Err(crate::watch::LoadError::Closed)
                                     }

@@ -69,3 +69,78 @@ async fn shutdown_and_driver_loss_interrupt_preparation_without_certifying_a_rea
         assert!(matches!(stream.next().now_or_never(), Some(None)));
     }
 }
+
+#[tokio::test]
+async fn delivery_backpressure_bounds_full_peer_snapshots_to_one_progress_result() {
+    use super::{LoadProgress, Output, load};
+    use crate::{
+        connection::test_utils::new_test_subduction,
+        peer::id::PeerId,
+        watch::{PeerState, PeerSyncState, WatchEvent, WatchNotification},
+    };
+    use alloc::vec;
+    use core::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    let (node, _listener, _manager) = new_test_subduction();
+    let id = SedimentreeId::new([94; 32]);
+    let fetcher = node.storage.local_fetcher(id);
+    let watch = node.storage.state.watch(id);
+    let (sender, receiver) = async_channel::bounded(1);
+    let mut output = Output {
+        sender,
+        terminal: Arc::new(spin::Mutex::new(None)),
+    };
+    let peer = PeerId::new([1; 32]);
+    let handled = Arc::new(AtomicUsize::new(0));
+    let count = handled.clone();
+    let rounds = futures::stream::iter(vec![
+        Ok(LoadProgress {
+            supplied: false,
+            peers: Some(vec![PeerState {
+                peer_id: peer,
+                status: PeerSyncState::Synced,
+            }]),
+        }),
+        Ok(LoadProgress {
+            supplied: false,
+            peers: Some(vec![]),
+        }),
+    ])
+    .inspect(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    let driver =
+        tokio::spawn(
+            async move { load(&fetcher, &watch, &mut output, rounds, false, false).await },
+        );
+    let snapshot = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+        .await
+        .expect("snapshot deadline")
+        .expect("snapshot");
+    assert!(
+        matches!(snapshot.event, WatchNotification::Event(WatchEvent::PeerStates { peers }) if peers.len() == 1)
+    );
+    assert_eq!(
+        handled.load(Ordering::SeqCst),
+        1,
+        "do not accumulate another full snapshot while delivering this result"
+    );
+    snapshot.accepted.send(()).expect("consume snapshot");
+    let next = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+        .await
+        .expect("next snapshot deadline")
+        .expect("next snapshot");
+    assert!(
+        matches!(&next.event, WatchNotification::Event(WatchEvent::PeerStates { peers }) if peers.is_empty())
+    );
+    assert_eq!(handled.load(Ordering::SeqCst), 2);
+    drop(next);
+    assert!(matches!(
+        driver.await.expect("driver"),
+        Err(LoadError::Closed)
+    ));
+    node.shutdown();
+}

@@ -27,7 +27,7 @@ use subduction_core::{
     storage::memory::MemoryStorage,
     subduction::{Subduction, builder::SubductionBuilder},
     timeout::call::CallTimeout,
-    watch::WatchEvent,
+    watch::{PeerSyncState, WatchEvent, WatchStream},
 };
 use subduction_crypto::{signer::memory::MemorySigner, verified_author::VerifiedAuthor};
 use testresult::TestResult;
@@ -169,6 +169,23 @@ async fn explicit_sync_skips_denied_peers_for_missing_and_cached_documents() -> 
     Ok(())
 }
 
+async fn peer_status(updates: &mut WatchStream, peer: PeerId, status: PeerSyncState) -> TestResult {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let event = updates.next().await.expect("ongoing watch").expect("event");
+            if let WatchEvent::PeerStates { peers } = event
+                && peers
+                    .iter()
+                    .any(|p| p.peer_id == peer && p.status == status)
+            {
+                break;
+            }
+        }
+    })
+    .await?;
+    Ok(())
+}
+
 async fn watch_respects_policy(cached: bool) -> TestResult {
     let (node, checks) = node();
     if cached {
@@ -185,6 +202,7 @@ async fn watch_respects_policy(cached: bool) -> TestResult {
             other => panic!("unexpected local replay event: {other:?}"),
         }
     }
+    peer_status(&mut updates, DENIED, PeerSyncState::Excluded).await?;
     assert_eq!(
         tokio::time::timeout(WAIT, checks.recv()).await??,
         (DENIED, ID)
@@ -194,6 +212,7 @@ async fn watch_respects_policy(cached: bool) -> TestResult {
     let later_peer = PeerId::new([4; 32]);
     let (conn, later) = Conn::new_with_handle(later_peer);
     node.add_connection(conn.authenticated()).await?;
+    peer_status(&mut updates, later_peer, PeerSyncState::Excluded).await?;
     assert_eq!(
         tokio::time::timeout(WAIT, checks.recv()).await??,
         (later_peer, ID)
@@ -203,6 +222,7 @@ async fn watch_respects_policy(cached: bool) -> TestResult {
     node.disconnect_from_peer(&DENIED).await?;
     let (conn, reconnected) = Conn::new_with_handle(DENIED);
     node.add_connection(conn.authenticated()).await?;
+    peer_status(&mut updates, DENIED, PeerSyncState::Excluded).await?;
     assert_eq!(
         tokio::time::timeout(WAIT, checks.recv()).await??,
         (DENIED, ID)
@@ -212,6 +232,7 @@ async fn watch_respects_policy(cached: bool) -> TestResult {
     // Denials must not end the watcher or prevent an authorized peer syncing.
     let (conn, allowed) = Conn::new_with_handle(ALLOWED);
     node.add_connection(conn.authenticated()).await?;
+    peer_status(&mut updates, ALLOWED, PeerSyncState::Syncing).await?;
     let SyncMessage::BatchSyncRequest(request) =
         tokio::time::timeout(WAIT, allowed.outbound_rx.recv()).await??
     else {
@@ -236,10 +257,7 @@ async fn watch_respects_policy(cached: bool) -> TestResult {
             responder_heads: RemoteHeads::default(),
         }))
         .await?;
-    assert!(matches!(
-        tokio::time::timeout(WAIT, updates.next()).await?,
-        Some(Ok(WatchEvent::PeerSynced { peer_id })) if peer_id == ALLOWED
-    ));
+    peer_status(&mut updates, ALLOWED, PeerSyncState::Synced).await?;
 
     // Permission is per document, not just per connection.
     let (success, _, errors) = tokio::time::timeout(
@@ -311,4 +329,58 @@ async fn missing_document_watch_gates_current_future_and_reconnected_peers() -> 
 #[tokio::test]
 async fn cached_document_watch_gates_current_future_and_reconnected_peers() -> TestResult {
     watch_respects_policy(true).await
+}
+
+#[tokio::test]
+async fn peer_states_distinguish_not_found_remote_refusal_and_transport_failure() -> TestResult {
+    for (response, expected) in [
+        (Some(SyncResult::NotFound), PeerSyncState::Synced),
+        (Some(SyncResult::Unauthorized), PeerSyncState::Unavailable),
+        (None, PeerSyncState::Unavailable),
+    ] {
+        let (node, _checks) = node();
+        let (conn, remote) = Conn::new_with_handle(ALLOWED);
+        if response.is_none() {
+            remote.outbound_rx.close();
+        }
+        node.add_connection(conn.authenticated()).await?;
+        let mut updates = node.load_and_watch(ID);
+        assert!(matches!(
+            updates.next().await,
+            Some(Ok(WatchEvent::StorageChecked))
+        ));
+        peer_status(&mut updates, ALLOWED, PeerSyncState::Syncing).await?;
+        if let Some(result) = response {
+            let SyncMessage::BatchSyncRequest(request) =
+                tokio::time::timeout(WAIT, remote.outbound_rx.recv()).await??
+            else {
+                panic!("sync request");
+            };
+            remote
+                .inbound_tx
+                .send(SyncMessage::BatchSyncResponse(BatchSyncResponse {
+                    id: ID,
+                    req_id: request.req_id,
+                    result,
+                    responder_heads: RemoteHeads::default(),
+                }))
+                .await?;
+        }
+        // Empty and failed rounds are represented directly in the snapshot.
+        let event = tokio::time::timeout(WAIT, updates.next())
+            .await?
+            .expect("ongoing watch")?;
+        let WatchEvent::PeerStates { peers } = event else {
+            panic!("expected snapshot: {event:?}");
+        };
+        assert_eq!(
+            peers,
+            vec![subduction_core::watch::PeerState {
+                peer_id: ALLOWED,
+                status: expected
+            }]
+        );
+        node.shutdown();
+    }
+    Ok(())
 }

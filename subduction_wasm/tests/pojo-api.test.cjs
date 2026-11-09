@@ -179,6 +179,39 @@ test('link, hex policies, result keys and live streams work without value wrappe
     assert.equal(checked.length, 2);
 });
 
+test('peer snapshots are complete plain objects and synced follows accepted data', async t => {
+    const a = node(t), b = node(t);
+    const stream = a.loadAndWatch(id(1));
+    const next = async () => {
+        const result = await deadline(stream.next());
+        assert.equal(result.done, false);
+        plain(result.value);
+        return result.value;
+    };
+    try {
+        assert.deepEqual(await next(), { type: 'storageChecked' });
+        assert.deepEqual(await next(), { type: 'peerStates', peers: [] });
+        await b.storeCommit(id(1), input());
+        await deadline(Subduction.link(a, b));
+        const syncing = await next();
+        assert.equal(syncing.type, 'peerStates');
+        assert.equal(syncing.peers.length, 1);
+        const peerId = syncing.peers[0].peerId;
+        assert.match(peerId, /^[0-9a-f]{64}$/);
+        assert.deepEqual(syncing.peers[0].status, { state: 'syncing' });
+        const commit = await next();
+        assert.equal(commit.type, 'commit');
+        assert.equal(commit.metadata.head, id(2));
+        const synced = await next();
+        assert.deepEqual(synced, { type: 'peerStates', peers: [{ peerId, status: { state: 'synced' } }] });
+        assert.ok(synced.peers.every(p => p.status.state === 'synced'));
+        await a.disconnectAll();
+        await b.disconnectAll();
+        assert.deepEqual(await next(), { type: 'peerStates', peers: [] });
+        assert.deepEqual(syncing.peers[0].status, { state: 'syncing' }, 'old snapshots remain independent');
+    } finally { stream.close(); }
+});
+
 test('custom structural transports authenticate known peers and clean up mismatches', async t => {
     const signerA = createMemorySigner(), signerB = createMemorySigner();
     const a = node(t, { signer: signerA }), b = node(t, { signer: signerB });

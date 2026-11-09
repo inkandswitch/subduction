@@ -40,6 +40,45 @@ freezing is optional. Shared-memory payloads are rejected. Outputs own independe
 JS memory and remain usable after shutdown. Services (storage, signers, policies,
 transports, callbacks, and cancellation signals) remain live interfaces.
 
+### Watching document synchronization
+
+`loadAndWatch(id, { signal })` replays local data, emits `storageChecked`, and
+continues delivering stored items and peer-sync progress. Its `peerStates` event
+is a **complete replacement snapshot**, initially emitted even with no peers:
+
+```typescript
+for await (const event of node.loadAndWatch(treeId, { signal })) {
+  if (event.type === "peerStates") {
+    const peers = event.peers; // Replace the previous snapshot; no merging needed.
+    const allSynced = peers.every(p => p.status.state === "synced");
+    const finishedTrying = peers.every(p => p.status.state !== "syncing");
+    console.log({ peers, allSynced, finishedTrying });
+  }
+  // Handle commit/fragment data, storageChecked, and rescanRequired as usual.
+}
+```
+
+Each entry is `{ peerId, status: { state } }`, sorted by peer ID:
+
+- `syncing`: an attempt remains pending and no current connection has synced.
+- `synced`: a round completed accepted local processing, including an empty
+  response or an explicit missing-document response.
+- `unavailable`: no attempt remains pending or synced, and an attempt failed or
+  was refused remotely.
+- `excluded`: local document policy excluded every current connection.
+
+Accepted data and any required recovery replay precede the snapshot that marks a
+peer `synced`. Disconnects remove entries; reconnects start fresh sync attempts.
+Multiple connections produce one entry per peer, and one synced current connection
+covers that peer even if another connection is stalled. Later pushes do not restart a
+sync attempt. Policy changes alone do not trigger new attempts.
+
+Snapshots describe the loader's observations, not instantaneous network-wide
+state or completion of upstream forwarding. An empty peer list makes both
+predicates true; it does not establish document absence. There is no built-in
+peer deadline: timeouts/cancellation and interpreting the document contents are
+consumer responsibilities.
+
 ### Migration from wrapper classes
 
 This is a breaking API change; there is no implicit legacy-wrapper conversion.

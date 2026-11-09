@@ -94,10 +94,7 @@
 
 pub(crate) mod cache;
 
-use crate::{
-    peer::id::PeerId,
-    watch::{StoredItem, WatchEvent},
-};
+use crate::watch::{PeerState, StoredItem, WatchEvent, WatchNotification};
 use alloc::{
     collections::VecDeque,
     sync::{Arc, Weak},
@@ -325,13 +322,13 @@ impl Drop for TrackedMutation {
 #[derive(Debug)]
 struct WatchState {
     pending: Pending,
-    // Unlike incremental items, peer markers survive recovery. The accepted
-    // snapshot is delivered before these markers are taken from the queue.
-    markers: VecDeque<(u64, PeerId)>,
+    // Unlike incremental items, progress/readiness markers survive recovery.
+    // The accepted snapshot precedes taking these markers from the queue.
+    markers: VecDeque<(u64, WatchNotification)>,
     notify: async_channel::Sender<()>,
 }
 impl WatchState {
-    fn take(&mut self) -> Option<WatchEvent> {
+    fn take(&mut self) -> Option<WatchNotification> {
         if let Pending::Updates(updates) = &self.pending
             && let Some((revision, _)) = self.markers.front()
             && updates
@@ -339,12 +336,9 @@ impl WatchState {
                 .front()
                 .is_none_or(|(item_revision, _)| item_revision > revision)
         {
-            return self
-                .markers
-                .pop_front()
-                .map(|(_, peer_id)| WatchEvent::PeerSynced { peer_id });
+            return self.markers.pop_front().map(|(_, event)| event);
         }
-        self.pending.take()
+        self.pending.take().map(WatchNotification::Event)
     }
 }
 
@@ -447,15 +441,22 @@ impl Watch {
         watch.pending.reset_after_read();
         true
     }
-    /// Only load-initiated rounds call this, after accepted writes settle.
-    pub(crate) fn peer_synced(&self, peer: PeerId) {
+    /// Private collecting readiness follows accepted writes and recovery.
+    pub(crate) fn load_ready(&self) {
+        self.marker(WatchNotification::LoadReady);
+    }
+    /// Snapshot markers follow accepted writes and recovery.
+    pub(crate) fn peer_states(&self, peers: Vec<PeerState>) {
+        self.marker(WatchNotification::Event(WatchEvent::PeerStates { peers }));
+    }
+    fn marker(&self, event: WatchNotification) {
         let mut state = self.tree.inner.lock();
         let revision = state.revision;
         if let Some(watch) = state.watchers.get_mut(&self.id) {
-            watch.markers.push_back((revision, peer));
+            watch.markers.push_back((revision, event));
         }
     }
-    pub(crate) fn take(&self) -> Option<WatchEvent> {
+    pub(crate) fn take(&self) -> Option<WatchNotification> {
         self.tree.inner.lock().watchers.get_mut(&self.id)?.take()
     }
 }
