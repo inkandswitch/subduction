@@ -6,11 +6,37 @@ use sedimentree_core::{blob::Blob, id::SedimentreeId, loose_commit::id::CommitId
 use std::{collections::BTreeSet, time::Duration};
 use subduction_core::{
     connection::test_utils::new_test_subduction,
+    peer::id::PeerId,
     timeout::call::CallTimeout,
-    watch::{LoadError, StoredItem, WatchEvent, WatchStream},
+    watch::{LoadError, PeerState, PeerSyncState, StoredItem, WatchEvent, WatchStream},
 };
+// Ignore peer snapshots in legacy data-delivery assertions. Dedicated peer-state
+// tests consume the unfiltered stream and check snapshot ordering explicitly.
+async fn next_data(stream: &mut WatchStream) -> Option<Result<WatchEvent, LoadError>> {
+    loop {
+        match stream.next().await {
+            Some(Ok(WatchEvent::PeerStates { .. })) => {}
+            event => return event,
+        }
+    }
+}
+fn is_synced(peers: &[PeerState], peer: PeerId) -> bool {
+    peers
+        .iter()
+        .any(|p| p.peer_id == peer && p.status == PeerSyncState::Synced)
+}
+// Data/round-order assertions ignore snapshots that only announce pending work.
+async fn next_progress(stream: &mut WatchStream) -> Option<Result<WatchEvent, LoadError>> {
+    loop {
+        match stream.next().await {
+            Some(Ok(WatchEvent::PeerStates { peers }))
+                if !peers.iter().any(|p| p.status == PeerSyncState::Synced) => {}
+            event => return event,
+        }
+    }
+}
 async fn next(stream: &mut WatchStream) -> WatchEvent {
-    tokio::time::timeout(Duration::from_secs(3), stream.next())
+    tokio::time::timeout(Duration::from_secs(3), next_progress(stream))
         .await
         .expect("event deadline")
         .expect("ongoing stream")
@@ -51,7 +77,10 @@ async fn cached_loading_uses_local_contents_without_peer_markers() {
         WatchEvent::Item(StoredItem::Fragment(_))
     ));
     node.shutdown();
-    assert!(matches!(stream.next().await, Some(Err(LoadError::Closed))));
+    assert!(matches!(
+        next_data(&mut stream).await,
+        Some(Err(LoadError::Closed))
+    ));
 }
 #[tokio::test]
 async fn collecting_fetch_distinguishes_metadata_identities_not_causal_heads_or_blob_bytes() {
@@ -108,11 +137,11 @@ async fn empty_storage_keeps_waiting_until_cancelled() {
         WatchEvent::StorageChecked
     ));
     assert!(
-        tokio::time::timeout(Duration::from_millis(30), stream.next())
+        tokio::time::timeout(Duration::from_millis(30), next_data(&mut stream))
             .await
             .is_err()
     );
     stream.close();
-    assert!(stream.next().await.is_none());
+    assert!(next_data(&mut stream).await.is_none());
     node.shutdown();
 }

@@ -19,7 +19,7 @@ use subduction_core::{
     storage::memory::MemoryStorage,
     subduction::{NodeTasks, builder::SubductionBuilder},
     timeout::call::CallTimeout,
-    watch::{LoadError, StoredItem, WatchEvent},
+    watch::{LoadError, WatchEvent},
 };
 use subduction_crypto::{signer::memory::MemorySigner, verified_meta::VerifiedMeta};
 
@@ -45,11 +45,10 @@ async fn finite_fetch_reaches_supplier_despite_four_stalled_candidates() {
             handles.push((peer_id, handle));
         }
         let id = SedimentreeId::new([110; 32]);
-        let mut stream = Sendable::start_stored(a.clone(), id, timeout, false);
-        assert!(matches!(
-            super::super::next(&mut stream).await,
-            WatchEvent::StorageChecked
-        ));
+        let fetching = {
+            let a = a.clone();
+            tokio::spawn(async move { a.fetch_blobs(id, timeout).await })
+        };
         let mut requests = Vec::new();
         // Require all five requests before any response. This detects a cap of
         // four regardless of the candidate hash set's iteration order.
@@ -95,35 +94,19 @@ async fn finite_fetch_reaches_supplier_despite_four_stalled_candidates() {
             }))
             .await
             .expect("supplier response");
-        let mut blobs = Vec::new();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                match stream
-                    .next()
-                    .await
-                    .expect("finite load event")
-                    .expect("load")
-                {
-                    WatchEvent::Item(StoredItem::Commit(commit)) => {
-                        blobs.push(commit.blob().as_slice().to_vec());
-                    }
-                    WatchEvent::PeerSynced { peer_id } => {
-                        assert_eq!(peer_id, *supplier_id);
-                        break;
-                    }
-                    event @ (WatchEvent::Item(StoredItem::Fragment(_))
-                    | WatchEvent::StorageChecked
-                    | WatchEvent::RescanRequired) => panic!("unexpected event: {event:?}"),
-                }
-            }
-        })
-        .await
-        .expect("supplier must complete while the other four candidates remain stalled");
+        let fetched = tokio::time::timeout(Duration::from_secs(3), fetching)
+            .await
+            .expect("supplier must complete while the other four candidates remain stalled")
+            .expect("fetch task")
+            .expect("fetch")
+            .expect("supplier data");
+        let mut blobs: Vec<_> = fetched
+            .into_iter()
+            .map(|blob| blob.as_slice().to_vec())
+            .collect();
         blobs.sort();
         assert_eq!(blobs, vec![vec![1], vec![2], vec![3]]);
         assert!(a.get_peer_subscriptions(*supplier_id).await.is_empty());
-        stream.close();
-        assert!(stream.next().await.is_none());
         a.shutdown();
     }
 }

@@ -85,8 +85,20 @@ fn watched_node(backend: MemoryStorage) -> Arc<WatchedNode> {
         .build::<Sendable, MockConnection>();
     node
 }
+// Ignore peer snapshots in legacy data-delivery assertions. Dedicated peer-state
+// tests consume the unfiltered stream and check snapshot ordering explicitly.
+async fn next_data(
+    stream: &mut crate::watch::WatchStream,
+) -> Option<Result<crate::watch::WatchEvent, crate::watch::LoadError>> {
+    loop {
+        match stream.next().await {
+            Some(Ok(crate::watch::WatchEvent::PeerStates { .. })) => {}
+            event => return event,
+        }
+    }
+}
 async fn observed_event(stream: &mut crate::watch::WatchStream) -> crate::watch::WatchEvent {
-    tokio::time::timeout(core::time::Duration::from_secs(2), stream.next())
+    tokio::time::timeout(core::time::Duration::from_secs(2), next_data(stream))
         .await
         .expect("stream wakes")
         .expect("ongoing stream")
@@ -128,7 +140,7 @@ async fn watching_waits_for_cancelled_mutations_to_settle_then_publishes_or_reco
             .await
             .expect("backend effect before settlement");
         assert!(
-            stream.next().now_or_never().is_none(),
+            next_data(&mut stream).now_or_never().is_none(),
             "no publication before settlement"
         );
         drop(waiter);
@@ -146,7 +158,7 @@ async fn watching_waits_for_cancelled_mutations_to_settle_then_publishes_or_reco
                 match observed_event(&mut stream).await {
                     WatchEvent::Item(_) => count += 1,
                     WatchEvent::StorageChecked => break,
-                    WatchEvent::PeerSynced { .. } | WatchEvent::RescanRequired => {
+                    WatchEvent::PeerStates { .. } | WatchEvent::RescanRequired => {
                         panic!("ordered recovery")
                     }
                 }
@@ -182,7 +194,7 @@ async fn catch_up_waits_for_active_mutation_even_when_backend_bytes_are_already_
     assert!(waiter.as_mut().now_or_never().is_none());
     started.recv().await.expect("unsettled effect");
     let mut stream = node.load_and_watch(ID);
-    assert!(stream.next().now_or_never().is_none());
+    assert!(next_data(&mut stream).now_or_never().is_none());
     drop(waiter);
     release.send(Ok(())).await.expect("settle");
     assert!(matches!(
@@ -229,10 +241,10 @@ async fn failed_snapshot_is_terminal_for_its_watch_not_mutation_admission() {
     started.recv().await.expect("scan captured");
     release.send(Err(failure())).await.expect("read fails");
     assert!(matches!(
-        stream.next().await,
+        next_data(&mut stream).await,
         Some(Err(LoadError::Operation(_)))
     ));
-    assert!(stream.next().await.is_none());
+    assert!(next_data(&mut stream).await.is_none());
     node.storage
         .local_putter(ID)
         .save_commit(item(1).await)
@@ -250,7 +262,10 @@ async fn aborted_watch_driver_wakes_pending_read_and_does_not_end_mutation_admis
         WatchEvent::StorageChecked
     ));
     stream.abort_handle().abort();
-    assert!(matches!(stream.next().await, Some(Err(LoadError::Closed))));
+    assert!(matches!(
+        next_data(&mut stream).await,
+        Some(Err(LoadError::Closed))
+    ));
     node.storage
         .local_putter(ID)
         .save_commit(item(1).await)

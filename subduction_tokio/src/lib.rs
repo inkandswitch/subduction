@@ -29,6 +29,6 @@ pub use reconnect::{ConnectionHandle, ConnectionStatus, ReconnectPolicy};
 pub use subduction_core::{
     handshake::audience::Audience as ExpectedPeer,
     timeout::call::CallTimeout,
-    watch::{LoadError, StoredItem, WatchEvent, WatchStream},
+    watch::{LoadError, PeerState, PeerSyncState, StoredItem, WatchEvent, WatchStream},
 };
 pub use transport::ErasedTransport;

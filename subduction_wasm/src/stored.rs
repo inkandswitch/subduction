@@ -9,16 +9,33 @@ use core::cell::Cell;
 use futures::{StreamExt, future::AbortHandle};
 use js_sys::{Object, Promise, Reflect, Uint8Array};
 use sedimentree_wasm::pojo;
-use subduction_core::watch::{LoadError, StoredItem, WatchEvent, WatchStream};
+use subduction_core::watch::{LoadError, PeerSyncState, StoredItem, WatchEvent, WatchStream};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(typescript_custom_section)]
 const TYPES: &str = r#"
+/** Document-sync progress, not continuous replica equality. No built-in peer deadline. */
+export type PeerSyncState =
+    | { state: "syncing" }
+    /** Accepted local processing completed, possibly with no data or an explicit
+     * missing-document response. Later data may still arrive. */
+    | { state: "synced" }
+    | { state: "unavailable" }
+    | { state: "excluded" };
+
+export interface PeerState {
+    peerId: PeerId;
+    status: PeerSyncState;
+}
+
 export type WatchEvent =
     | { type: "commit"; metadata: CommitMetadata; blob: Uint8Array }
     | { type: "fragment"; metadata: FragmentMetadata; blob: Uint8Array }
     | { type: "storageChecked" }
-    | { type: "peerSynced"; peerId: PeerId }
+    /** Complete replacement, sorted by peer ID; initially emitted even with no peers.
+     * Accepted data and required recovery precede a peer becoming synced.
+     * Covers direct rounds, not upstream forwarding or global document absence. */
+    | { type: "peerStates"; peers: PeerState[] }
     | { type: "rescanRequired" };
 
 export interface LoadAndWatchOptions {
@@ -218,9 +235,24 @@ fn iterator_result(event: Option<WatchEvent>) -> Result<JsValue, JsValue> {
                 "fragment"
             }
             WatchEvent::StorageChecked => "storageChecked",
-            WatchEvent::PeerSynced { peer_id } => {
-                set(&value, "peerId", &pojo::hex(peer_id.as_bytes()).into())?;
-                "peerSynced"
+            WatchEvent::PeerStates { peers } => {
+                let entries = js_sys::Array::new();
+                for peer in peers {
+                    let entry = Object::new();
+                    set(&entry, "peerId", &pojo::hex(peer.peer_id.as_bytes()).into())?;
+                    let status = Object::new();
+                    let state = match peer.status {
+                        PeerSyncState::Syncing => "syncing",
+                        PeerSyncState::Synced => "synced",
+                        PeerSyncState::Unavailable => "unavailable",
+                        PeerSyncState::Excluded => "excluded",
+                    };
+                    set(&status, "state", &state.into())?;
+                    set(&entry, "status", &status)?;
+                    entries.push(&entry);
+                }
+                set(&value, "peers", &entries)?;
+                "peerStates"
             }
             WatchEvent::RescanRequired => "rescanRequired",
         };
@@ -228,4 +260,47 @@ fn iterator_result(event: Option<WatchEvent>) -> Result<JsValue, JsValue> {
         set(&result, "value", &value)?;
     }
     Ok(result.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use subduction_core::{peer::id::PeerId, watch::PeerState};
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    #[allow(clippy::unwrap_used)]
+    fn peer_state_conversion_preserves_every_status_and_owns_its_objects() {
+        for (status, expected) in [
+            (PeerSyncState::Syncing, "syncing"),
+            (PeerSyncState::Synced, "synced"),
+            (PeerSyncState::Unavailable, "unavailable"),
+            (PeerSyncState::Excluded, "excluded"),
+        ] {
+            let result = iterator_result(Some(WatchEvent::PeerStates {
+                peers: vec![PeerState {
+                    peer_id: PeerId::new([0xab; 32]),
+                    status,
+                }],
+            }))
+            .unwrap();
+            let value = Reflect::get(&result, &"value".into()).unwrap();
+            assert_eq!(Reflect::get(&value, &"type".into()).unwrap(), "peerStates");
+            let peers: js_sys::Array = Reflect::get(&value, &"peers".into())
+                .unwrap()
+                .dyn_into()
+                .unwrap();
+            assert_eq!(peers.length(), 1);
+            let peer = peers.get(0);
+            assert_eq!(
+                Reflect::get(&peer, &"peerId".into()).unwrap(),
+                "ab".repeat(32)
+            );
+            let status = Reflect::get(&peer, &"status".into()).unwrap();
+            assert_eq!(Reflect::get(&status, &"state".into()).unwrap(), expected);
+            // Ordinary independently owned objects, not exported Rust wrappers.
+            Reflect::set(&status, &"state".into(), &"consumer-owned".into()).unwrap();
+        }
+    }
 }

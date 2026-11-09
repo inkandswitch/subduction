@@ -33,10 +33,16 @@ extern "C" {
 }
 
 #[wasm_bindgen(inline_js = r#"
-export function nextEvent(iterator) {
+// Existing data/cancellation tests ignore peer snapshots. Dedicated tests below
+// use nextUpdate to consume the complete public event stream.
+export async function nextEvent(iterator) {
     if (iterator[Symbol.asyncIterator]() !== iterator) throw new Error('not an async iterator');
-    return iterator.next();
+    while (true) {
+        const result = await iterator.next();
+        if (result.done || result.value.type !== 'peerStates') return result;
+    }
 }
+export function nextUpdate(iterator) { return iterator.next(); }
 export function closeIterator(iterator) { iterator.close(); }
 export function reentrantNext(iterator) {
     const original = Object.getOwnPropertyDescriptor(Object.prototype, 'type');
@@ -121,6 +127,8 @@ export function abortDuringNext(iterator, options, reason) {
 extern "C" {
     #[wasm_bindgen(js_name = nextEvent)]
     fn next_event(iterator: &JsValue) -> js_sys::Promise;
+    #[wasm_bindgen(js_name = nextUpdate)]
+    fn next_update(iterator: &JsValue) -> js_sys::Promise;
     #[wasm_bindgen(js_name = closeIterator)]
     fn close_iterator(iterator: &JsValue);
     #[wasm_bindgen(js_name = reentrantNext)]
@@ -578,7 +586,7 @@ async fn cached_load_syncs_with_peer_and_receives_subscribed_updates() {
         Uint8Array::new(&Reflect::get(&remote, &"blob".into()).unwrap()).to_vec(),
         vec![11]
     );
-    assert_eq!(kind(&event(&iterator).await), "peerSynced");
+    synced(&iterator).await;
     b.add_commit(&id(), &CommitId::new([12; 32]), vec![], Blob::new(vec![12]))
         .await
         .unwrap();
@@ -619,7 +627,7 @@ async fn follows_connections_for_stream_lifetime(cached: bool) {
         .unwrap();
     Node::link(&a, &b).await.unwrap();
     assert_eq!(kind(&event(&iterator).await), "commit");
-    assert_eq!(kind(&event(&iterator).await), "peerSynced");
+    synced(&iterator).await;
     b.add_commit(&id(), &CommitId::new([3; 32]), vec![], Blob::new(vec![3]))
         .await
         .unwrap();
@@ -637,7 +645,7 @@ async fn follows_connections_for_stream_lifetime(cached: bool) {
         Uint8Array::new(&Reflect::get(&recovered, &"blob".into()).unwrap()).to_vec(),
         vec![4]
     );
-    assert_eq!(kind(&event(&iterator).await), "peerSynced");
+    synced(&iterator).await;
     b.add_commit(&id(), &CommitId::new([5; 32]), vec![], Blob::new(vec![5]))
         .await
         .unwrap();
@@ -649,7 +657,7 @@ async fn follows_connections_for_stream_lifetime(cached: bool) {
         .unwrap();
     Node::link(&a, &c).await.unwrap();
     assert_eq!(kind(&event(&iterator).await), "commit");
-    assert_eq!(kind(&event(&iterator).await), "peerSynced");
+    synced(&iterator).await;
     close_iterator(&iterator);
     close(&a).await;
     close(&b).await;
@@ -677,7 +685,7 @@ async fn load_from_real_peer_and_fetch_unknown_tree() {
     let iterator: JsValue = a.load_and_watch(&id(), None).unwrap().into();
     assert_eq!(kind(&event(&iterator).await), "storageChecked");
     assert_eq!(kind(&event(&iterator).await), "commit");
-    assert_eq!(kind(&event(&iterator).await), "peerSynced");
+    synced(&iterator).await;
     let other_id = SedimentreeId::new([34; 32]);
     b.store_commit(
         &other_id,
@@ -695,6 +703,87 @@ async fn load_from_real_peer_and_fetch_unknown_tree() {
             .len(),
         1
     );
+    close(&a).await;
+    close(&b).await;
+}
+
+async fn raw_event(iterator: &JsValue) -> JsValue {
+    let result = JsTimeout
+        .timeout(
+            Duration::from_secs(3),
+            JsFuture::from(next_update(iterator)).boxed_local(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        Reflect::get(&result, &"done".into()).unwrap(),
+        JsValue::FALSE
+    );
+    Reflect::get(&result, &"value".into()).unwrap()
+}
+fn peer_snapshot(event: &JsValue) -> js_sys::Array {
+    assert_eq!(kind(event), "peerStates");
+    Reflect::get(event, &"peers".into())
+        .unwrap()
+        .dyn_into()
+        .unwrap()
+}
+// Wait for the complete replacement snapshot, never an individual peer marker.
+async fn synced(iterator: &JsValue) {
+    loop {
+        let peers = peer_snapshot(&raw_event(iterator).await);
+        if peers.length() > 0
+            && peers.iter().all(|peer| {
+                let status = Reflect::get(&peer, &"status".into()).unwrap();
+                Reflect::get(&status, &"state".into()).unwrap() == "synced"
+            })
+        {
+            return;
+        }
+    }
+}
+fn check_single_peer(event: &JsValue, expected: &str) -> JsValue {
+    let peers = peer_snapshot(event);
+    assert_eq!(peers.length(), 1);
+    let peer = peers.get(0);
+    let status = Reflect::get(&peer, &"status".into()).unwrap();
+    assert_eq!(Reflect::get(&status, &"state".into()).unwrap(), expected);
+    let peer_id = Reflect::get(&peer, &"peerId".into()).unwrap();
+    assert_eq!(peer_id.as_string().unwrap().len(), 64);
+    peer_id
+}
+
+#[wasm_bindgen_test]
+async fn peer_snapshots_replace_membership_and_synced_follows_data() {
+    let a = node(30, &JsValue::from(create_memory_storage()));
+    let b = node(31, &JsValue::from(create_memory_storage()));
+    let iterator: JsValue = a.load_and_watch(&id(), None).unwrap().into();
+    assert_eq!(kind(&raw_event(&iterator).await), "storageChecked");
+    assert_eq!(peer_snapshot(&raw_event(&iterator).await).length(), 0);
+    b.store_commit(&id(), &CommitId::new([31; 32]), vec![], Blob::new(vec![31]))
+        .await
+        .unwrap();
+    Node::link(&a, &b).await.unwrap();
+    let peer_id = check_single_peer(&raw_event(&iterator).await, "syncing");
+    assert_eq!(kind(&raw_event(&iterator).await), "commit");
+    assert_eq!(
+        check_single_peer(&raw_event(&iterator).await, "synced"),
+        peer_id
+    );
+    a.disconnect_all().await.unwrap();
+    b.disconnect_all().await.unwrap();
+    assert_eq!(peer_snapshot(&raw_event(&iterator).await).length(), 0);
+    Node::link(&a, &b).await.unwrap();
+    assert_eq!(
+        check_single_peer(&raw_event(&iterator).await, "syncing"),
+        peer_id
+    );
+    assert_eq!(
+        check_single_peer(&raw_event(&iterator).await, "synced"),
+        peer_id
+    );
+    close_iterator(&iterator);
     close(&a).await;
     close(&b).await;
 }

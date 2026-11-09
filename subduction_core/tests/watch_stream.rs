@@ -53,8 +53,18 @@ async fn store(node: &Node, n: u64, size: usize) {
     .await
     .expect("store");
 }
+// Ignore peer snapshots in legacy data-delivery assertions. Dedicated peer-state
+// tests consume the unfiltered stream and check snapshot ordering explicitly.
+async fn next_data(stream: &mut WatchStream) -> Option<Result<WatchEvent, LoadError>> {
+    loop {
+        match stream.next().await {
+            Some(Ok(WatchEvent::PeerStates { .. })) => {}
+            event => return event,
+        }
+    }
+}
 async fn next(stream: &mut WatchStream) -> WatchEvent {
-    tokio::time::timeout(Duration::from_secs(5), stream.next())
+    tokio::time::timeout(Duration::from_secs(5), next_data(stream))
         .await
         .expect("driver wake")
         .expect("ongoing stream")
@@ -67,7 +77,7 @@ async fn checked(stream: &mut WatchStream) -> usize {
             WatchEvent::Item(_) => count += 1,
             WatchEvent::StorageChecked => return count,
             WatchEvent::RescanRequired => count = 0,
-            WatchEvent::PeerSynced { .. } => panic!("offline observation has no peers"),
+            WatchEvent::PeerStates { .. } => unreachable!("filtered"),
         }
     }
 }
@@ -83,7 +93,7 @@ async fn catch_up_then_live_updates_share_one_ongoing_stream() {
     };
     assert_eq!(value.blob().as_slice(), &[1; 4]);
     assert!(
-        stream.next().now_or_never().is_none(),
+        next_data(&mut stream).now_or_never().is_none(),
         "markers do not end observation"
     );
 }
@@ -106,7 +116,7 @@ async fn registration_before_scheduling_covers_an_immediate_write() {
         match next(&mut stream).await {
             WatchEvent::Item(_) => break,
             WatchEvent::StorageChecked | WatchEvent::RescanRequired => {}
-            WatchEvent::PeerSynced { .. } => panic!("no peer work"),
+            WatchEvent::PeerStates { .. } => unreachable!("filtered"),
         }
     }
 }
@@ -186,7 +196,8 @@ async fn a_slow_consumer_recovers_after_count_overflow() {
         match next(&mut stream).await {
             WatchEvent::RescanRequired => break,
             WatchEvent::Item(_) => {}
-            WatchEvent::StorageChecked | WatchEvent::PeerSynced { .. } => {
+            WatchEvent::PeerStates { .. } => unreachable!("filtered"),
+            WatchEvent::StorageChecked => {
                 panic!("recovery must precede its marker")
             }
         }
@@ -229,10 +240,13 @@ async fn shutdown_wakes_pending_reads_and_rejects_new_watchers() {
     let node = node();
     let mut stream = node.load_and_watch(ID);
     assert_eq!(checked(&mut stream).await, 0);
-    assert!(stream.next().now_or_never().is_none());
+    assert!(next_data(&mut stream).now_or_never().is_none());
     node.shutdown();
-    assert!(matches!(stream.next().await, Some(Err(LoadError::Closed))));
-    assert!(stream.next().await.is_none());
+    assert!(matches!(
+        next_data(&mut stream).await,
+        Some(Err(LoadError::Closed))
+    ));
+    assert!(next_data(&mut stream).await.is_none());
     assert!(matches!(
         node.load_and_watch(ID).next().await,
         Some(Err(LoadError::Closed))
@@ -252,7 +266,7 @@ async fn loading_keeps_the_node_alive_until_the_stream_is_closed_or_dropped() {
         );
         if close {
             stream.close();
-            assert!(stream.next().await.is_none());
+            assert!(next_data(&mut stream).await.is_none());
         } else {
             drop(stream);
         }

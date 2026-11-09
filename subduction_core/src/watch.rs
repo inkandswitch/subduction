@@ -4,7 +4,7 @@
 //! opaque. Recovery replays current contents rather than every intervening write.
 //! Only mutations through the node's storage capabilities are observed.
 use crate::peer::id::PeerId;
-use alloc::{boxed::Box, string::String, sync::Arc};
+use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{
     pin::Pin,
     task::{Context, Poll},
@@ -49,6 +49,32 @@ pub(crate) fn item_size<T: HasBlobMeta + Schema + EncodeFields + DecodeFields>(
         .saturating_add(value.payload().encoded_size().saturating_mul(2))
         .saturating_add(128)
 }
+/// This loader's document-sync status for a connected peer, not a claim of
+/// ongoing replica equality. Timeouts and document interpretation belong to the
+/// consumer; a nonresponsive peer can remain `Syncing` indefinitely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerSyncState {
+    /// At least one attempt is pending and no current connection has synced.
+    Syncing,
+    /// A current connection completed accepted local processing, possibly with
+    /// no data, or explicitly reported the document missing. Later data may arrive.
+    Synced,
+    /// No attempt remains pending or synced, and at least one failed or was
+    /// refused remotely. This does not establish absence.
+    Unavailable,
+    /// All current connections were excluded by local document policy.
+    Excluded,
+}
+
+/// One distinct connected peer in a complete [`WatchEvent::PeerStates`] snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerState {
+    /// Authenticated peer identity.
+    pub peer_id: PeerId,
+    /// Aggregate status across the peer's current connection generations.
+    pub status: PeerSyncState,
+}
+
 /// One event on an ongoing single-tree stream.
 #[derive(Debug, Clone)]
 pub enum WatchEvent {
@@ -56,11 +82,13 @@ pub enum WatchEvent {
     Item(StoredItem),
     /// All contents read by an initial/recovery scan precede this marker.
     StorageChecked,
-    /// A load-initiated peer round completed its accepted local processing.
-    /// This is not universal acceptance, replica equality, or remote persistence.
-    PeerSynced {
-        /// Authenticated peer whose round completed.
-        peer_id: PeerId,
+    /// A snapshot of the state of all connected peers w.r.t this document.
+    /// This is emitted once after the initial `StorageChecked` event (even
+    /// if no peers are connected), and then wheneber the set of connected
+    /// peers changes, or one of their sync states changes.
+    PeerStates {
+        /// Current distinct peers. An empty vector means no connected peers.
+        peers: Vec<PeerState>,
     },
     /// Discard assumptions about the current view. A scan and `StorageChecked`
     /// follow; retired history need not be replayed.
@@ -93,8 +121,15 @@ pub struct WatchStream {
     ended: bool,
     load_ready: bool,
 }
+/// Internal delivery includes a supplier barrier for the collecting adapter.
+/// It must never appear as an application-visible stream event.
+#[derive(Debug, Clone)]
+pub(crate) enum WatchNotification {
+    Event(WatchEvent),
+    LoadReady,
+}
 pub(crate) struct StoredMessage {
-    pub(crate) event: WatchEvent,
+    pub(crate) event: WatchNotification,
     // Private collecting-adapter readiness, not a richer public sync outcome.
     pub(crate) load_ready: bool,
     // Releasing the one delivery slot permits the driver to take another item.
@@ -131,10 +166,11 @@ impl WatchStream {
         while self.receiver.try_recv().is_ok() {}
         self.ended = true;
     }
-}
-impl Stream for WatchStream {
-    type Item = Result<WatchEvent, LoadError>;
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    /// Read the internal delivery protocol, including collecting readiness.
+    pub(crate) fn poll_next_message(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<WatchNotification, LoadError>>> {
         if self.ended {
             return Poll::Ready(None);
         }
@@ -168,6 +204,19 @@ impl Stream for WatchStream {
         }
     }
 }
+impl Stream for WatchStream {
+    type Item = Result<WatchEvent, LoadError>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            match core::task::ready!(self.poll_next_message(cx)) {
+                Some(Ok(WatchNotification::Event(event))) => return Poll::Ready(Some(Ok(event))),
+                Some(Ok(WatchNotification::LoadReady)) => {}
+                Some(Err(error)) => return Poll::Ready(Some(Err(error))),
+                None => return Poll::Ready(None),
+            }
+        }
+    }
+}
 impl Drop for WatchStream {
     fn drop(&mut self) {
         self.close();
@@ -187,28 +236,61 @@ mod tests {
     use futures::{FutureExt, StreamExt};
 
     #[test]
-    fn queued_readiness_does_not_survive_terminal_initial_failure() {
-        for error in [LoadError::TimedOut, LoadError::Closed] {
-            let (sender, receiver) = async_channel::bounded(1);
+    fn private_readiness_is_hidden_from_public_stream() {
+        let (sender, receiver) = async_channel::bounded(2);
+        for (event, load_ready) in [
+            (WatchNotification::LoadReady, true),
+            (WatchNotification::Event(WatchEvent::StorageChecked), false),
+        ] {
             let (accepted, _wait) = futures::channel::oneshot::channel();
             assert!(
                 sender
                     .try_send(StoredMessage {
-                        event: WatchEvent::StorageChecked,
-                        load_ready: true,
+                        event,
+                        load_ready,
                         accepted
                     })
                     .is_ok()
             );
-            let (abort, _registration) = AbortHandle::new_pair();
-            let mut updates =
-                WatchStream::new(receiver, Arc::new(spin::Mutex::new(Some(error))), abort);
-            assert!(matches!(
-                updates.next().now_or_never(),
-                Some(Some(Err(LoadError::TimedOut | LoadError::Closed)))
-            ));
-            assert!(!updates.load_ready);
-            assert!(matches!(updates.next().now_or_never(), Some(None)));
+        }
+        let (abort, _registration) = AbortHandle::new_pair();
+        let mut updates = WatchStream::new(receiver, Arc::new(spin::Mutex::new(None)), abort);
+        assert!(matches!(
+            updates.next().now_or_never(),
+            Some(Some(Ok(WatchEvent::StorageChecked)))
+        ));
+        assert!(updates.initial_load_complete());
+        assert!(updates.next().now_or_never().is_none());
+    }
+
+    #[test]
+    fn queued_readiness_does_not_survive_terminal_initial_failure() {
+        for event in [
+            WatchNotification::Event(WatchEvent::StorageChecked),
+            WatchNotification::LoadReady,
+        ] {
+            for error in [LoadError::TimedOut, LoadError::Closed] {
+                let (sender, receiver) = async_channel::bounded(1);
+                let (accepted, _wait) = futures::channel::oneshot::channel();
+                assert!(
+                    sender
+                        .try_send(StoredMessage {
+                            event: event.clone(),
+                            load_ready: true,
+                            accepted,
+                        })
+                        .is_ok()
+                );
+                let (abort, _registration) = AbortHandle::new_pair();
+                let mut updates =
+                    WatchStream::new(receiver, Arc::new(spin::Mutex::new(Some(error))), abort);
+                assert!(matches!(
+                    updates.next().now_or_never(),
+                    Some(Some(Err(LoadError::TimedOut | LoadError::Closed)))
+                ));
+                assert!(!updates.initial_load_complete());
+                assert!(matches!(updates.next().now_or_never(), Some(None)));
+            }
         }
     }
 }

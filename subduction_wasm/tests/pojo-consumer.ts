@@ -1,7 +1,7 @@
 // Typechecked against the actual package declarations by scripts/test-pojo-api.sh.
 import {
     Subduction, createMemorySigner, createWebCryptoSigner, createMemoryStorage,
-    createIndexedDbStorage, type WatchEvent, type WatchStream, type CommitMetadata, type Signer,
+    createIndexedDbStorage, type WatchEvent, type WatchStream, type CommitMetadata, type Signer, type PeerState, type PeerSyncState,
 } from '../';
 
 const id = 'ab'.repeat(32);
@@ -27,9 +27,27 @@ const watch: WatchStream = node.loadAndWatch(id, { signal: new AbortController()
 const stream: AsyncIterable<WatchEvent> = watch;
 async function read() {
     for await (const event of stream) {
+        switch (event.type) {
+            case 'commit': case 'fragment': case 'storageChecked':
+            case 'peerStates': case 'rescanRequired': break;
+            default: { const exhaustive: never = event; void exhaustive; }
+        }
         if (event.type === 'commit') event.metadata.head.toLowerCase();
         if (event.type === 'fragment') event.metadata.checkpoints.map(cp => cp.toLowerCase());
-        if (event.type === 'peerSynced') event.peerId.toLowerCase();
+        if (event.type === 'peerStates') {
+            const peers: PeerState[] = event.peers;
+            const allSynced: boolean = peers.every(peer => peer.status.state === 'synced');
+            const finishedTrying: boolean = peers.every(peer => peer.status.state !== 'syncing');
+            peers.forEach(peer => {
+                peer.peerId.toLowerCase();
+                const status: PeerSyncState = peer.status;
+                switch (status.state) {
+                    case 'syncing': case 'synced': case 'unavailable': case 'excluded': break;
+                    default: { const exhaustive: never = status; void exhaustive; }
+                }
+            });
+            void allSynced; void finishedTrying;
+        }
     }
 }
 // @ts-expect-error IDs are strings, not binary or wrapper objects.
