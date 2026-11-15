@@ -3,16 +3,19 @@
 use subduction_core::{effects::config::Config, timeout::Timeout};
 
 use crate::{
+    counted::{Counted, InboundProgress},
     handshake::{WebSocketHandshake, WebSocketHandshakeError},
     sleep::TokioSleeper,
-    tokio::{TrackedTokioSpawn, unified::UnifiedWebSocket},
+    tokio::{
+        TrackedTokioSpawn,
+        stream::{AcceptStream, DialStream, dial},
+        unified::UnifiedWebSocket,
+    },
     websocket::{KeepAlive, WebSocket},
 };
 
 use alloc::sync::Arc;
-use async_tungstenite::tokio::{
-    ConnectStream, TokioAdapter, accept_hdr_async_with_config, connect_async_with_config,
-};
+use async_tungstenite::tokio::accept_hdr_async_with_config;
 use core::{
     net::SocketAddr,
     sync::atomic::{AtomicBool, Ordering},
@@ -349,7 +352,10 @@ where
         ws_config.max_message_size = Some(max_message_size);
         ws_config.max_frame_size = Some(max_message_size);
 
-        // Step 1: WebSocket protocol upgrade
+        // Step 1: WebSocket protocol upgrade, over a socket whose inbound
+        // reads the keepalive sees
+        let tcp = Counted::new(tcp);
+        let inbound = tcp.progress();
         let ws_stream = match accept_hdr_async_with_config(tcp, NoCallback, Some(ws_config)).await {
             Ok(ws) => ws,
             Err(e) => {
@@ -366,7 +372,14 @@ where
         let result = handshake::respond::<Sendable, _, _, _, _>(
             WebSocketHandshake::new(ws_stream),
             move |ws_handshake, peer_id| {
-                start_accepted_connection(ws_handshake, peer_id, keepalive, &tasks, &cancel)
+                start_accepted_connection(
+                    ws_handshake,
+                    inbound,
+                    peer_id,
+                    keepalive,
+                    &tasks,
+                    &cancel,
+                )
             },
             subduction.signer(),
             subduction.nonce_cache(),
@@ -607,7 +620,7 @@ where
         let mut ws_config = WebSocketConfig::default();
         ws_config.max_message_size = Some(self.max_message_size);
         ws_config.max_frame_size = Some(self.max_message_size);
-        let (ws_stream, _resp) = connect_async_with_config(uri, Some(ws_config))
+        let (ws_stream, inbound) = dial(uri, Some(ws_config))
             .await
             .map_err(TryConnectError::WebSocket)?;
 
@@ -626,6 +639,7 @@ where
             move |ws_handshake, peer_id| {
                 start_dialed_connection(
                     ws_handshake,
+                    inbound,
                     peer_id,
                     keepalive,
                     &tasks,
@@ -693,7 +707,7 @@ where
         let mut ws_config = WebSocketConfig::default();
         ws_config.max_message_size = Some(self.max_message_size);
         ws_config.max_frame_size = Some(self.max_message_size);
-        let (ws_stream, _resp) = connect_async_with_config(uri, Some(ws_config))
+        let (ws_stream, inbound) = dial(uri, Some(ws_config))
             .await
             .map_err(TryConnectError::WebSocket)?;
 
@@ -712,6 +726,7 @@ where
             move |ws_handshake, peer_id| {
                 start_dialed_connection(
                     ws_handshake,
+                    inbound,
                     peer_id,
                     keepalive,
                     &tasks,
@@ -807,14 +822,20 @@ pub enum TryConnectError<E: core::error::Error> {
 
 /// Wrap an accepted stream and spawn its listener, sender, and keepalive tasks.
 fn start_accepted_connection(
-    ws_handshake: WebSocketHandshake<TokioAdapter<TcpStream>>,
+    ws_handshake: WebSocketHandshake<AcceptStream>,
+    inbound: InboundProgress,
     peer_id: PeerId,
     keepalive: KeepAlive,
     tasks: &TaskTracker,
     cancel: &CancellationToken,
 ) -> (UnifiedWebSocket, ()) {
-    let (ws, sender_fut, keepalive_task) =
-        WebSocket::new_with_keepalive(ws_handshake.into_inner(), peer_id, keepalive, TokioSleeper);
+    let (ws, sender_fut, keepalive_task) = WebSocket::new_with_keepalive(
+        ws_handshake.into_inner(),
+        inbound,
+        peer_id,
+        keepalive,
+        TokioSleeper,
+    );
 
     let listen_ws = ws.clone();
     let listen_cancel = cancel.clone();
@@ -863,15 +884,21 @@ fn start_accepted_connection(
 
 /// Wrap a dialed stream and spawn its listener, sender, and keepalive tasks.
 fn start_dialed_connection(
-    ws_handshake: WebSocketHandshake<ConnectStream>,
+    ws_handshake: WebSocketHandshake<DialStream>,
+    inbound: InboundProgress,
     peer_id: PeerId,
     keepalive: KeepAlive,
     tasks: &TaskTracker,
     cancel: CancellationToken,
     uri_str: String,
 ) -> (UnifiedWebSocket, ()) {
-    let (ws, sender_fut, keepalive_task) =
-        WebSocket::new_with_keepalive(ws_handshake.into_inner(), peer_id, keepalive, TokioSleeper);
+    let (ws, sender_fut, keepalive_task) = WebSocket::new_with_keepalive(
+        ws_handshake.into_inner(),
+        inbound,
+        peer_id,
+        keepalive,
+        TokioSleeper,
+    );
     let ws_conn = UnifiedWebSocket::Dialed(ws.clone());
 
     let listen_ws = ws.clone();
