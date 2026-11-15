@@ -7,9 +7,9 @@ use crate::{
     error::{DisconnectionError, RecvError, RunError, SendError},
     handshake::{WebSocketHandshake, WebSocketHandshakeError},
     sleep::TokioSleeper,
+    tokio::stream::{DialStream, dial},
     websocket::{KeepAlive, KeepAliveTask, ListenerTask, SenderTask, WebSocket},
 };
-use async_tungstenite::tokio::{ConnectStream, connect_async_with_config};
 use future_form::{FutureForm, Sendable};
 use futures::{FutureExt, future::BoxFuture};
 
@@ -42,7 +42,7 @@ pub enum ClientConnectError {
 /// construct a fresh client and drive its returned tasks.
 #[derive(Debug, Clone)]
 pub struct TokioWebSocketClient {
-    socket: WebSocket<ConnectStream, Sendable>,
+    socket: WebSocket<DialStream, Sendable>,
 }
 
 impl TokioWebSocketClient {
@@ -162,8 +162,7 @@ impl TokioWebSocketClient {
         let mut ws_config = WebSocketConfig::default();
         ws_config.max_message_size = Some(max_message_size);
         ws_config.max_frame_size = Some(max_message_size);
-        let (ws_stream, _resp) =
-            connect_async_with_config(address.clone(), Some(ws_config)).await?;
+        let (ws_stream, inbound) = dial(address.clone(), Some(ws_config)).await?;
 
         let now = TimestampSeconds::now();
         let nonce = Nonce::random();
@@ -174,6 +173,7 @@ impl TokioWebSocketClient {
                 |ws_handshake, peer_id| {
                     let (socket, sender_fut, keepalive_task) = WebSocket::new_with_keepalive(
                         ws_handshake.into_inner(),
+                        inbound,
                         peer_id,
                         keepalive,
                         TokioSleeper,
