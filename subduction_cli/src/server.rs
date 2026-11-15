@@ -123,12 +123,19 @@ pub(crate) struct ServerArgs {
     #[arg(short, long, default_value = "5")]
     pub(crate) timeout: u64,
 
-    /// Maximum WebSocket message size in bytes (default: 50 MiB).
+    /// Maximum message size in bytes for every transport (default: 50 MiB).
     ///
-    /// This sets the aggregate-message limit. If `--max-frame-size` is
-    /// not set, individual frames are capped at the same value (browsers
-    /// commonly send unfragmented frames, so having the two limits equal
-    /// avoids a silent 16 MiB rejection at the tungstenite default).
+    /// This caps the WebSocket messages, HTTP long-poll request bodies, and
+    /// iroh frames this server receives. Peers don't negotiate it, so every
+    /// peer on a path needs a limit at least this large: a peer rejects a
+    /// message over its own limit. WebSocket and iroh close the connection
+    /// (code 1009); long-poll answers `413 Payload Too Large`.
+    ///
+    /// For WebSocket, this sets the aggregate-message limit. If
+    /// `--max-frame-size` is not set, individual frames are capped at the
+    /// same value (browsers commonly send unfragmented frames, so having the
+    /// two limits equal avoids a silent 16 MiB rejection at the tungstenite
+    /// default).
     #[arg(long, default_value_t = DEFAULT_MAX_MESSAGE_SIZE)]
     pub(crate) max_message_size: usize,
 
@@ -627,7 +634,8 @@ where
         discovery_audience,
         handshake_max_drift,
         FuturesTimerTimeout,
-    );
+    )
+    .with_max_body_size(args.max_message_size);
 
     // Bind the TCP listener
     let tcp_listener = TcpListener::bind(addr).await?;
@@ -959,6 +967,7 @@ async fn start_iroh<H: CliWireHandler>(
         server_peer_id,
         discovery_audience,
         handshake_max_drift,
+        args.max_message_size,
         token.child_token(),
     ));
 
@@ -987,6 +996,7 @@ async fn start_iroh<H: CliWireHandler>(
             keyhive_handler.cloned(),
             signer.clone(),
             service_name.to_owned(),
+            args.max_message_size,
             token.clone(),
         ));
     }
@@ -1010,6 +1020,7 @@ async fn iroh_accept_loop<H: CliWireHandler>(
     server_peer_id: PeerId,
     discovery_audience: Option<Audience>,
     handshake_max_drift: Duration,
+    max_frame_size: usize,
     cancel: CancellationToken,
 ) {
     let nonce_cache = NonceCache::default();
@@ -1026,7 +1037,7 @@ async fn iroh_accept_loop<H: CliWireHandler>(
                 server_peer_id,
                 discovery_audience,
                 handshake_max_drift,
-                subduction_iroh::DEFAULT_MAX_FRAME_SIZE,
+                max_frame_size,
             ) => {
                 match result {
                     Ok(accepted) => {
@@ -1079,6 +1090,7 @@ async fn dial_iroh_peer<H: CliWireHandler>(
     keyhive_handler: Option<CliKeyhiveHandler>,
     signer: MemorySigner,
     service_name: String,
+    max_frame_size: usize,
     cancel: CancellationToken,
 ) {
     match try_connect_iroh(
@@ -1089,6 +1101,7 @@ async fn dial_iroh_peer<H: CliWireHandler>(
         keyhive_handler.as_ref(),
         &signer,
         &service_name,
+        max_frame_size,
         cancel,
     )
     .await
@@ -1677,6 +1690,7 @@ async fn try_connect_iroh<H: CliWireHandler>(
     keyhive_handler: Option<&CliKeyhiveHandler>,
     signer: &MemorySigner,
     service_name: &str,
+    max_frame_size: usize,
     cancel: CancellationToken,
 ) -> Result<PeerId, eyre::Error> {
     let node_id = addr.id;
@@ -1684,14 +1698,8 @@ async fn try_connect_iroh<H: CliWireHandler>(
 
     let audience = Audience::discover(service_name.as_bytes());
 
-    let connect_result = subduction_iroh::client::connect(
-        endpoint,
-        addr,
-        signer,
-        audience,
-        subduction_iroh::DEFAULT_MAX_FRAME_SIZE,
-    )
-    .await?;
+    let connect_result =
+        subduction_iroh::client::connect(endpoint, addr, signer, audience, max_frame_size).await?;
 
     let authenticated = connect_result.authenticated;
     let listener_task = connect_result.listener_task;
