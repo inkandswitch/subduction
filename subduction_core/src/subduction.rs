@@ -66,7 +66,7 @@ pub(crate) mod ingest;
 #[cfg(test)]
 mod mutation;
 pub(crate) mod peers;
-mod stored;
+mod watch_driver;
 pub use peers::{SendPushes, upstream_peers};
 pub(crate) mod spawn_guard;
 pub mod upstream_fetch;
@@ -106,6 +106,7 @@ use crate::{
         traits::Storage,
     },
     timeout::{Timeout, call::CallTimeout},
+    watch::WatchStream,
 };
 use alloc::{collections::BTreeSet, string::ToString, sync::Arc, vec::Vec};
 use async_channel::{Sender, bounded};
@@ -1142,7 +1143,7 @@ where
     /// attempts, not admitted writes or established node-owned subscriptions.
     /// Shutdown or loss of mutation ownership terminates the stream.
     #[must_use]
-    pub fn load_and_watch(self: &Arc<Self>, id: SedimentreeId) -> crate::stored::StoredUpdates
+    pub fn load_and_watch(self: &Arc<Self>, id: SedimentreeId) -> WatchStream
     where
         Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
         'a: 'static,
@@ -1209,25 +1210,25 @@ where
         Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
         'a: 'static,
     {
-        use crate::stored::{LoadError, StoredEvent, StoredItem};
+        use crate::watch::{LoadError, StoredItem, WatchEvent};
         let mut updates = Async::start_stored(self.clone(), id, timeout, false);
         let mut blobs = Map::new();
         while let Some(event) = updates.next().await {
             match event {
-                Ok(StoredEvent::Item(StoredItem::Commit(item))) => {
+                Ok(WatchEvent::Item(StoredItem::Commit(item))) => {
                     blobs.insert(
                         (0_u8, Digest::hash(item.payload()).into_bytes()),
                         item.blob().clone(),
                     );
                 }
-                Ok(StoredEvent::Item(StoredItem::Fragment(item))) => {
+                Ok(WatchEvent::Item(StoredItem::Fragment(item))) => {
                     blobs.insert(
                         (1_u8, Digest::hash(item.payload()).into_bytes()),
                         item.blob().clone(),
                     );
                 }
-                Ok(StoredEvent::RescanRequired) => blobs.clear(),
-                Ok(StoredEvent::StorageChecked | StoredEvent::PeerSynced { .. }) => {
+                Ok(WatchEvent::RescanRequired) => blobs.clear(),
+                Ok(WatchEvent::StorageChecked | WatchEvent::PeerSynced { .. }) => {
                     if updates.initial_load_complete() {
                         return Ok(NonEmpty::from_vec(blobs.into_values().collect()));
                     }
@@ -2339,7 +2340,7 @@ where
         conn: Authenticated<Conn, Async>,
         mux: Arc<Multiplexer>,
         id: SedimentreeId,
-    ) -> Result<Option<(PeerId, bool)>, crate::stored::LoadError> {
+    ) -> Result<Option<(PeerId, bool)>, crate::watch::LoadError> {
         #[cfg(feature = "metrics")]
         let started = std::time::Instant::now();
         let mut stats = SyncStats::new();
@@ -2368,9 +2369,9 @@ where
             Ok(Ok(Some(supplied))) => Ok(Some((conn.peer_id(), supplied))),
             Ok(Ok(None) | Err(_))
             | Err(IoError::ConnCall(_) | IoError::ConnSend(_) | IoError::ConnRecv(_)) => Ok(None),
-            Err(IoError::StorageInterrupted) => Err(crate::stored::LoadError::Closed),
+            Err(IoError::StorageInterrupted) => Err(crate::watch::LoadError::Closed),
             Err(error @ (IoError::Storage(_) | IoError::BlobMismatch(_) | IoError::Load(_))) => {
-                Err(crate::stored::LoadError::Operation(error.to_string()))
+                Err(crate::watch::LoadError::Operation(error.to_string()))
             }
         }
     }
@@ -3851,7 +3852,7 @@ pub trait NodeTasks<
         id: SedimentreeId,
         timeout: CallTimeout,
         subscribe: bool,
-    ) -> crate::stored::StoredUpdates
+    ) -> WatchStream
     where
         'a: 'static,
         ManagedConnection<Conn, Self, E::Timer>:
@@ -3948,7 +3949,7 @@ where
         id: SedimentreeId,
         timeout: CallTimeout,
         subscribe: bool,
-    ) -> crate::stored::StoredUpdates
+    ) -> WatchStream
     where
         'a: 'static,
         ManagedConnection<Conn, Self, E::Timer>:
@@ -3960,7 +3961,7 @@ where
         // this one-slot channel is occupied (also supported without std).
         let (sender, receiver) = async_channel::bounded(1);
         let terminal = Arc::new(spin::Mutex::new(None));
-        let mut output = stored::Output {
+        let mut output = watch_driver::Output {
             sender,
             terminal: terminal.clone(),
         };
@@ -3968,13 +3969,14 @@ where
         let abort = spawner.spawn(Async::from_future(async move {
             let work = async {
                 let initial = async {
-                    let load_ready = stored::snapshot(&fetcher, &watch, &mut output, true).await?;
+                    let load_ready =
+                        watch_driver::snapshot(&fetcher, &watch, &mut output, true).await?;
                     // Collecting fetches may finish from storage, but watchers
                     // must establish sync/subscriptions even for cached trees.
                     if subscribe || !load_ready {
                         let node = &node;
                         let rounds = if subscribe {
-                            stored::connection_rounds(
+                            watch_driver::connection_rounds(
                                 node.connections_changed.clone(),
                                 || async { node.multiplexers.lock().await.snapshot() },
                                 |conn, mux| async move {
@@ -3999,20 +4001,20 @@ where
                                         | IoError::ConnRecv(_),
                                     ) => Ok(None),
                                     Err(IoError::StorageInterrupted) => {
-                                        Err(crate::stored::LoadError::Closed)
+                                        Err(crate::watch::LoadError::Closed)
                                     }
                                     Err(
                                         error @ (IoError::Storage(_)
                                         | IoError::BlobMismatch(_)
                                         | IoError::Load(_)),
                                     ) => {
-                                        Err(crate::stored::LoadError::Operation(error.to_string()))
+                                        Err(crate::watch::LoadError::Operation(error.to_string()))
                                     }
                                 }
                             });
                             rounds.collect::<FuturesUnordered<_>>().right_stream()
                         };
-                        stored::load(
+                        watch_driver::load(
                             &fetcher,
                             &watch,
                             &mut output,
@@ -4022,21 +4024,21 @@ where
                         )
                         .await?;
                     }
-                    Ok::<(), crate::stored::LoadError>(())
+                    Ok::<(), crate::watch::LoadError>(())
                 };
                 if let Some(duration) = timeout.resolve(node.default_roundtrip_timeout) {
                     // Only collecting fetches have an overall deadline.
                     node.timer
                         .timeout(duration, Async::from_future(initial))
                         .await
-                        .map_err(|_| crate::stored::LoadError::TimedOut)??;
+                        .map_err(|_| crate::watch::LoadError::TimedOut)??;
                 } else {
                     initial.await?;
                 }
                 // Collecting fetches release their scoped rounds here.
                 // Subscribing loaders keep coordinating connections and stored
                 // updates above until cancellation, shutdown, or a local error.
-                stored::live(&fetcher, &watch, &mut output).await
+                watch_driver::live(&fetcher, &watch, &mut output).await
             };
             let result = match futures::future::select(
                 alloc::boxed::Box::pin(fetcher.coordination().wait_closed()),
@@ -4044,14 +4046,14 @@ where
             )
             .await
             {
-                futures::future::Either::Left(_) => Err(crate::stored::LoadError::Closed),
+                futures::future::Either::Left(_) => Err(crate::watch::LoadError::Closed),
                 futures::future::Either::Right((result, _)) => result,
             };
             if let Err(error) = result {
                 *output.terminal.lock() = Some(error);
             }
         }));
-        crate::stored::StoredUpdates::new(receiver, terminal, abort)
+        WatchStream::new(receiver, terminal, abort)
     }
 
     fn start_listener(

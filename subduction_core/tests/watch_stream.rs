@@ -22,8 +22,8 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    stored::{LoadError, StoredEvent, StoredItem, StoredUpdates},
     subduction::Subduction,
+    watch::{LoadError, StoredItem, WatchEvent, WatchStream},
 };
 use subduction_crypto::{signed::Signed, signer::memory::MemorySigner};
 type Cfg = Config<MemoryStorage, OpenPolicy, MemorySigner, InstantTimeout, TokioSpawn>;
@@ -53,21 +53,21 @@ async fn store(node: &Node, n: u64, size: usize) {
     .await
     .expect("store");
 }
-async fn next(stream: &mut StoredUpdates) -> StoredEvent {
+async fn next(stream: &mut WatchStream) -> WatchEvent {
     tokio::time::timeout(Duration::from_secs(5), stream.next())
         .await
         .expect("driver wake")
         .expect("ongoing stream")
         .expect("event")
 }
-async fn checked(stream: &mut StoredUpdates) -> usize {
+async fn checked(stream: &mut WatchStream) -> usize {
     let mut count = 0;
     loop {
         match next(stream).await {
-            StoredEvent::Item(_) => count += 1,
-            StoredEvent::StorageChecked => return count,
-            StoredEvent::RescanRequired => count = 0,
-            StoredEvent::PeerSynced { .. } => panic!("offline observation has no peers"),
+            WatchEvent::Item(_) => count += 1,
+            WatchEvent::StorageChecked => return count,
+            WatchEvent::RescanRequired => count = 0,
+            WatchEvent::PeerSynced { .. } => panic!("offline observation has no peers"),
         }
     }
 }
@@ -78,7 +78,7 @@ async fn catch_up_then_live_updates_share_one_ongoing_stream() {
     let mut stream = node.load_and_watch(ID);
     assert_eq!(checked(&mut stream).await, 1);
     store(&node, 2, 4).await;
-    let StoredEvent::Item(StoredItem::Commit(value)) = next(&mut stream).await else {
+    let WatchEvent::Item(StoredItem::Commit(value)) = next(&mut stream).await else {
         panic!("live commit")
     };
     assert_eq!(value.blob().as_slice(), &[1; 4]);
@@ -94,7 +94,7 @@ async fn empty_catch_up_does_not_register_storage_and_later_writes_arrive() {
     assert_eq!(checked(&mut stream).await, 0);
     assert!(node.get_commits(ID).await.is_none());
     store(&node, 1, 1).await;
-    assert!(matches!(next(&mut stream).await, StoredEvent::Item(_)));
+    assert!(matches!(next(&mut stream).await, WatchEvent::Item(_)));
 }
 #[tokio::test]
 async fn registration_before_scheduling_covers_an_immediate_write() {
@@ -104,9 +104,9 @@ async fn registration_before_scheduling_covers_an_immediate_write() {
     // Either initial replay or queued live delivery covers this write.
     loop {
         match next(&mut stream).await {
-            StoredEvent::Item(_) => break,
-            StoredEvent::StorageChecked | StoredEvent::RescanRequired => {}
-            StoredEvent::PeerSynced { .. } => panic!("no peer work"),
+            WatchEvent::Item(_) => break,
+            WatchEvent::StorageChecked | WatchEvent::RescanRequired => {}
+            WatchEvent::PeerSynced { .. } => panic!("no peer work"),
         }
     }
 }
@@ -147,11 +147,11 @@ async fn accepted_peer_response_items_use_the_same_stream() {
     assert!(node.minimized_tree_store().get_cloned(ID).await.is_none());
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::Item(StoredItem::Commit(_))
+        WatchEvent::Item(StoredItem::Commit(_))
     ));
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::Item(StoredItem::Fragment(_))
+        WatchEvent::Item(StoredItem::Fragment(_))
     ));
     assert!(
         node.minimized_tree_store().get_cloned(ID).await.is_none(),
@@ -167,11 +167,11 @@ async fn deletion_recovers_an_empty_view_and_keeps_watching() {
     node.remove_sedimentree(ID).await.expect("delete");
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::RescanRequired
+        WatchEvent::RescanRequired
     ));
     assert_eq!(checked(&mut stream).await, 0);
     store(&node, 2, 1).await;
-    assert!(matches!(next(&mut stream).await, StoredEvent::Item(_)));
+    assert!(matches!(next(&mut stream).await, WatchEvent::Item(_)));
 }
 #[tokio::test]
 async fn a_slow_consumer_recovers_after_count_overflow() {
@@ -184,9 +184,9 @@ async fn a_slow_consumer_recovers_after_count_overflow() {
     }
     loop {
         match next(&mut stream).await {
-            StoredEvent::RescanRequired => break,
-            StoredEvent::Item(_) => {}
-            StoredEvent::StorageChecked | StoredEvent::PeerSynced { .. } => {
+            WatchEvent::RescanRequired => break,
+            WatchEvent::Item(_) => {}
+            WatchEvent::StorageChecked | WatchEvent::PeerSynced { .. } => {
                 panic!("recovery must precede its marker")
             }
         }
@@ -201,15 +201,15 @@ async fn oversized_live_items_recover_without_being_dropped_from_the_view() {
     store(&node, 1, 4 * 1024 * 1024 + 1).await;
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::RescanRequired
+        WatchEvent::RescanRequired
     ));
-    let StoredEvent::Item(StoredItem::Commit(value)) = next(&mut stream).await else {
+    let WatchEvent::Item(StoredItem::Commit(value)) = next(&mut stream).await else {
         panic!("snapshot allows large items")
     };
     assert_eq!(value.blob().as_slice().len(), 4 * 1024 * 1024 + 1);
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
 }
 #[tokio::test]
@@ -222,7 +222,7 @@ async fn explicit_close_is_local_to_one_watcher() {
     first.close();
     assert!(first.next().await.is_none());
     store(&node, 1, 1).await;
-    assert!(matches!(next(&mut second).await, StoredEvent::Item(_)));
+    assert!(matches!(next(&mut second).await, WatchEvent::Item(_)));
 }
 #[tokio::test]
 async fn shutdown_wakes_pending_reads_and_rejects_new_watchers() {

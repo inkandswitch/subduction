@@ -1,7 +1,7 @@
 // Typechecked against the actual package declarations by scripts/test-pojo-api.sh.
 import {
     Subduction, createMemorySigner, createWebCryptoSigner, createMemoryStorage,
-    createIndexedDbStorage, type StoredUpdate, type CommitMetadata, type Signer,
+    createIndexedDbStorage, type WatchEvent, type WatchStream, type CommitMetadata, type Signer,
 } from '../';
 
 const id = 'ab'.repeat(32);
@@ -23,7 +23,8 @@ declare const metadata: CommitMetadata;
 node.storeBuiltBatch(id, { commits: [{ metadata, blob: raw.blob }] });
 const depth: number = node.commitDepth(id);
 createIndexedDbStorage(indexedDB).then(storage => storage.close());
-const stream: AsyncIterable<StoredUpdate> = node.loadAndWatch(id, { signal: new AbortController().signal });
+const watch: WatchStream = node.loadAndWatch(id, { signal: new AbortController().signal });
+const stream: AsyncIterable<WatchEvent> = watch;
 async function read() {
     for await (const event of stream) {
         if (event.type === 'commit') event.metadata.head.toLowerCase();

@@ -20,10 +20,10 @@ use subduction_core::{
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
     storage::traits::Storage,
-    stored::StoredUpdates,
     subduction::{Subduction, builder::SubductionBuilder},
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
+    watch::WatchStream,
 };
 
 pub(crate) type Connection = Authenticated<MessageTransport<ErasedTransport>, Sendable>;
@@ -46,7 +46,7 @@ pub struct PeerSyncReport {
 
 pub(crate) trait Core: Send + Sync {
     fn shutdown(&self);
-    fn load_and_watch(&self, id: SedimentreeId) -> StoredUpdates;
+    fn load_and_watch(&self, id: SedimentreeId) -> WatchStream;
     fn add(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>>;
     fn remove(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>>;
     fn store(
@@ -84,7 +84,7 @@ where
     fn shutdown(&self) {
         self.0.shutdown();
     }
-    fn load_and_watch(&self, id: SedimentreeId) -> StoredUpdates {
+    fn load_and_watch(&self, id: SedimentreeId) -> WatchStream {
         self.0.load_and_watch(id)
     }
     fn add(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>> {

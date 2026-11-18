@@ -433,7 +433,7 @@ impl NodeHandle {
     pub async fn load_and_watch(
         &self,
         id: SedimentreeId,
-    ) -> Result<subduction_core::stored::StoredUpdates, Error> {
+    ) -> Result<subduction_core::watch::WatchStream, Error> {
         self.operation(move |core| Box::pin(async move { Ok(core.load_and_watch(id)) }))
             .await
     }

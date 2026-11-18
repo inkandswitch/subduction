@@ -9,12 +9,12 @@ use core::cell::Cell;
 use futures::{StreamExt, future::AbortHandle};
 use js_sys::{Object, Promise, Reflect, Uint8Array};
 use sedimentree_wasm::pojo;
-use subduction_core::stored::{LoadError, StoredEvent, StoredItem, StoredUpdates};
+use subduction_core::watch::{LoadError, StoredItem, WatchEvent, WatchStream};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(typescript_custom_section)]
 const TYPES: &str = r#"
-export type StoredUpdate =
+export type WatchEvent =
     | { type: "commit"; metadata: CommitMetadata; blob: Uint8Array }
     | { type: "fragment"; metadata: FragmentMetadata; blob: Uint8Array }
     | { type: "storageChecked" }
@@ -26,7 +26,8 @@ export interface LoadAndWatchOptions {
     signal?: AbortSignal;
 }
 
-export interface StoredUpdates extends AsyncIterableIterator<StoredUpdate> {
+/** Async iterator over watch events, not a Web ReadableStream. */
+export interface WatchStream extends AsyncIterableIterator<WatchEvent> {
     /** Cancel observation. Started storage writes are not rolled back. */
     close(): void;
 }
@@ -86,7 +87,7 @@ export function storedIterator(driver, signal) {
 "#)]
 extern "C" {
     /// An async iterator of stored items and ordered completion markers.
-    #[wasm_bindgen(typescript_type = "StoredUpdates")]
+    #[wasm_bindgen(typescript_type = "WatchStream")]
     pub type JsStoredUpdates;
     /// Options for caller-controlled cancellation of `loadAndWatch`.
     #[wasm_bindgen(typescript_type = "LoadAndWatchOptions")]
@@ -101,7 +102,7 @@ extern "C" {
 }
 
 pub(crate) fn wrap(
-    stream: StoredUpdates,
+    stream: WatchStream,
     runtime: Runtime,
     signal: JsValue,
 ) -> Result<JsStoredUpdates, JsValue> {
@@ -121,7 +122,7 @@ pub(crate) fn wrap(
 /// iterator's `close()` or `for await` cancellation rather than this driver.
 #[wasm_bindgen(private, skip_typescript)]
 pub struct StoredUpdatesDriver {
-    stream: Rc<Mutex<StoredUpdates>>,
+    stream: Rc<Mutex<WatchStream>>,
     runtime: Runtime,
     abort: AbortHandle,
     closed: Rc<Cell<bool>>,
@@ -200,28 +201,28 @@ fn load_error(error: &LoadError) -> JsValue {
 fn set(object: &Object, key: &str, value: &JsValue) -> Result<(), JsValue> {
     Reflect::set(object, &key.into(), value).map(|_| ())
 }
-fn iterator_result(event: Option<StoredEvent>) -> Result<JsValue, JsValue> {
+fn iterator_result(event: Option<WatchEvent>) -> Result<JsValue, JsValue> {
     let result = Object::new();
     set(&result, "done", &JsValue::from_bool(event.is_none()))?;
     if let Some(event) = event {
         let value = Object::new();
         let kind = match event {
-            StoredEvent::Item(StoredItem::Commit(item)) => {
+            WatchEvent::Item(StoredItem::Commit(item)) => {
                 set(&value, "metadata", &pojo::commit_metadata(item.payload()))?;
                 set(&value, "blob", &Uint8Array::from(item.blob().as_slice()))?;
                 "commit"
             }
-            StoredEvent::Item(StoredItem::Fragment(item)) => {
+            WatchEvent::Item(StoredItem::Fragment(item)) => {
                 set(&value, "metadata", &pojo::fragment_metadata(item.payload()))?;
                 set(&value, "blob", &Uint8Array::from(item.blob().as_slice()))?;
                 "fragment"
             }
-            StoredEvent::StorageChecked => "storageChecked",
-            StoredEvent::PeerSynced { peer_id } => {
+            WatchEvent::StorageChecked => "storageChecked",
+            WatchEvent::PeerSynced { peer_id } => {
                 set(&value, "peerId", &pojo::hex(peer_id.as_bytes()).into())?;
                 "peerSynced"
             }
-            StoredEvent::RescanRequired => "rescanRequired",
+            WatchEvent::RescanRequired => "rescanRequired",
         };
         set(&value, "type", &kind.into())?;
         set(&result, "value", &value)?;

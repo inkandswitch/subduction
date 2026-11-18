@@ -10,7 +10,7 @@ mod tests;
 use crate::{
     spawn::yield_once,
     storage::{fetcher::Fetcher, state::Watch, traits::Storage},
-    stored::{LoadError, StoredEvent, StoredItem},
+    watch::{LoadError, StoredItem, WatchEvent},
 };
 use alloc::{boxed::Box, string::ToString, sync::Arc, vec::Vec};
 use future_form::FutureForm;
@@ -20,21 +20,21 @@ use futures::future::{Either, select};
 mod connection_tests;
 
 pub(super) struct Output {
-    pub(super) sender: async_channel::Sender<crate::stored::StoredMessage>,
+    pub(super) sender: async_channel::Sender<crate::watch::StoredMessage>,
     pub(super) terminal: Arc<spin::Mutex<Option<LoadError>>>,
 }
 impl Output {
-    pub(super) async fn send(&mut self, event: StoredEvent) -> Result<(), LoadError> {
+    pub(super) async fn send(&mut self, event: WatchEvent) -> Result<(), LoadError> {
         self.send_marker(event, false).await
     }
     pub(super) async fn send_marker(
         &mut self,
-        event: StoredEvent,
+        event: WatchEvent,
         load_ready: bool,
     ) -> Result<(), LoadError> {
         let (accepted, wait) = futures::channel::oneshot::channel();
         self.sender
-            .send(crate::stored::StoredMessage {
+            .send(crate::watch::StoredMessage {
                 event,
                 load_ready,
                 accepted,
@@ -86,10 +86,10 @@ pub(super) async fn snapshot<Async: FutureForm, Store: Storage<Async>>(
         let present = !items.is_empty();
         for item in items {
             yield_once().await;
-            output.send(StoredEvent::Item(item)).await?;
+            output.send(WatchEvent::Item(item)).await?;
         }
         output
-            .send_marker(StoredEvent::StorageChecked, initial && present)
+            .send_marker(WatchEvent::StorageChecked, initial && present)
             .await?;
         return Ok(present);
     }
@@ -98,9 +98,9 @@ pub(super) async fn deliver<Async: FutureForm, Store: Storage<Async>>(
     fetcher: &Fetcher<Async, Store>,
     watch: &Watch,
     output: &mut Output,
-    event: StoredEvent,
+    event: WatchEvent,
 ) -> Result<Option<bool>, LoadError> {
-    let rescan = matches!(event, StoredEvent::RescanRequired);
+    let rescan = matches!(event, WatchEvent::RescanRequired);
     output.send(event).await?;
     if rescan {
         snapshot(fetcher, watch, output, false).await.map(Some)
@@ -239,8 +239,9 @@ where
             }
         }
         if let Some(event) = watch.take() {
-            let qualifies = matches!(event, StoredEvent::PeerSynced { peer_id } if suppliers.contains(&peer_id));
-            if matches!(event, StoredEvent::Item(_)) {
+            let qualifies =
+                matches!(event, WatchEvent::PeerSynced { peer_id } if suppliers.contains(&peer_id));
+            if matches!(event, WatchEvent::Item(_)) {
                 present = true;
             }
             if qualifies && present {

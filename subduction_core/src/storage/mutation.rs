@@ -46,10 +46,10 @@ pub(crate) enum Operation {
     DeleteTree,
 }
 impl Operation {
-    pub(crate) fn items(&self) -> Option<Vec<crate::stored::StoredItem>> {
+    pub(crate) fn items(&self) -> Option<Vec<crate::watch::StoredItem>> {
         use crate::{
             storage::state::{MAX_PENDING_BYTES, MAX_PENDING_ITEMS},
-            stored::{StoredItem, item_size},
+            watch::{StoredItem, item_size},
         };
         let (count, bytes) = match self {
             Self::Commit(v) => (1, item_size(v)),

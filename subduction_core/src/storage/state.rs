@@ -96,7 +96,7 @@ pub(crate) mod cache;
 
 use crate::{
     peer::id::PeerId,
-    stored::{StoredEvent, StoredItem},
+    watch::{StoredItem, WatchEvent},
 };
 use alloc::{
     collections::VecDeque,
@@ -331,7 +331,7 @@ struct WatchState {
     notify: async_channel::Sender<()>,
 }
 impl WatchState {
-    fn take(&mut self) -> Option<StoredEvent> {
+    fn take(&mut self) -> Option<WatchEvent> {
         if let Pending::Updates(updates) = &self.pending
             && let Some((revision, _)) = self.markers.front()
             && updates
@@ -342,7 +342,7 @@ impl WatchState {
             return self
                 .markers
                 .pop_front()
-                .map(|(_, peer_id)| StoredEvent::PeerSynced { peer_id });
+                .map(|(_, peer_id)| WatchEvent::PeerSynced { peer_id });
         }
         self.pending.take()
     }
@@ -376,10 +376,10 @@ impl Pending {
         }
     }
 
-    fn take(&mut self) -> Option<StoredEvent> {
+    fn take(&mut self) -> Option<WatchEvent> {
         match self {
-            Self::Updates(updates) => updates.pop().map(StoredEvent::Item),
-            Self::RescanRequired => Some(StoredEvent::RescanRequired),
+            Self::Updates(updates) => updates.pop().map(WatchEvent::Item),
+            Self::RescanRequired => Some(WatchEvent::RescanRequired),
         }
     }
 
@@ -455,7 +455,7 @@ impl Watch {
             watch.markers.push_back((revision, peer));
         }
     }
-    pub(crate) fn take(&self) -> Option<StoredEvent> {
+    pub(crate) fn take(&self) -> Option<WatchEvent> {
         self.tree.inner.lock().watchers.get_mut(&self.id)?.take()
     }
 }

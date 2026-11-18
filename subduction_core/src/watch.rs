@@ -51,7 +51,7 @@ pub(crate) fn item_size<T: HasBlobMeta + Schema + EncodeFields + DecodeFields>(
 }
 /// One event on an ongoing single-tree stream.
 #[derive(Debug, Clone)]
-pub enum StoredEvent {
+pub enum WatchEvent {
     /// New or replayed stored data; duplicates are allowed.
     Item(StoredItem),
     /// All contents read by an initial/recovery scan precede this marker.
@@ -86,7 +86,7 @@ pub enum LoadError {
 /// Bounded ongoing delivery. Drop/close cancels this coordinator, not admitted
 /// mutations. Snapshot reads can still materialize a whole tree and individual
 /// items may exceed the notification budget. Markers never end the stream.
-pub struct StoredUpdates {
+pub struct WatchStream {
     receiver: Pin<Box<async_channel::Receiver<StoredMessage>>>,
     pub(crate) terminal: Arc<spin::Mutex<Option<LoadError>>>,
     abort: AbortHandle,
@@ -94,13 +94,13 @@ pub struct StoredUpdates {
     load_ready: bool,
 }
 pub(crate) struct StoredMessage {
-    pub(crate) event: StoredEvent,
+    pub(crate) event: WatchEvent,
     // Private collecting-adapter readiness, not a richer public sync outcome.
     pub(crate) load_ready: bool,
     // Releasing the one delivery slot permits the driver to take another item.
     pub(crate) accepted: futures::channel::oneshot::Sender<()>,
 }
-impl StoredUpdates {
+impl WatchStream {
     pub(crate) fn new(
         receiver: async_channel::Receiver<StoredMessage>,
         terminal: Arc<spin::Mutex<Option<LoadError>>>,
@@ -132,8 +132,8 @@ impl StoredUpdates {
         self.ended = true;
     }
 }
-impl Stream for StoredUpdates {
-    type Item = Result<StoredEvent, LoadError>;
+impl Stream for WatchStream {
+    type Item = Result<WatchEvent, LoadError>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if self.ended {
             return Poll::Ready(None);
@@ -168,14 +168,14 @@ impl Stream for StoredUpdates {
         }
     }
 }
-impl Drop for StoredUpdates {
+impl Drop for WatchStream {
     fn drop(&mut self) {
         self.close();
     }
 }
-impl core::fmt::Debug for StoredUpdates {
+impl core::fmt::Debug for WatchStream {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("StoredUpdates")
+        f.debug_struct("WatchStream")
             .field("ended", &self.ended)
             .finish_non_exhaustive()
     }
@@ -194,7 +194,7 @@ mod tests {
             assert!(
                 sender
                     .try_send(StoredMessage {
-                        event: StoredEvent::StorageChecked,
+                        event: WatchEvent::StorageChecked,
                         load_ready: true,
                         accepted
                     })
@@ -202,7 +202,7 @@ mod tests {
             );
             let (abort, _registration) = AbortHandle::new_pair();
             let mut updates =
-                StoredUpdates::new(receiver, Arc::new(spin::Mutex::new(Some(error))), abort);
+                WatchStream::new(receiver, Arc::new(spin::Mutex::new(Some(error))), abort);
             assert!(matches!(
                 updates.next().now_or_never(),
                 Some(Some(Err(LoadError::TimedOut | LoadError::Closed)))

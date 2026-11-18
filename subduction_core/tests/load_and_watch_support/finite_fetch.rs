@@ -17,9 +17,9 @@ use subduction_core::{
     policy::open::OpenPolicy,
     remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
-    stored::{LoadError, StoredEvent, StoredItem},
     subduction::{NodeTasks, builder::SubductionBuilder},
     timeout::call::CallTimeout,
+    watch::{LoadError, StoredItem, WatchEvent},
 };
 use subduction_crypto::{signer::memory::MemorySigner, verified_meta::VerifiedMeta};
 
@@ -48,7 +48,7 @@ async fn finite_fetch_reaches_supplier_despite_four_stalled_candidates() {
         let mut stream = Sendable::start_stored(a.clone(), id, timeout, false);
         assert!(matches!(
             super::super::next(&mut stream).await,
-            StoredEvent::StorageChecked
+            WatchEvent::StorageChecked
         ));
         let mut requests = Vec::new();
         // Require all five requests before any response. This detects a cap of
@@ -104,16 +104,16 @@ async fn finite_fetch_reaches_supplier_despite_four_stalled_candidates() {
                     .expect("finite load event")
                     .expect("load")
                 {
-                    StoredEvent::Item(StoredItem::Commit(commit)) => {
+                    WatchEvent::Item(StoredItem::Commit(commit)) => {
                         blobs.push(commit.blob().as_slice().to_vec());
                     }
-                    StoredEvent::PeerSynced { peer_id } => {
+                    WatchEvent::PeerSynced { peer_id } => {
                         assert_eq!(peer_id, *supplier_id);
                         break;
                     }
-                    event @ (StoredEvent::Item(StoredItem::Fragment(_))
-                    | StoredEvent::StorageChecked
-                    | StoredEvent::RescanRequired) => panic!("unexpected event: {event:?}"),
+                    event @ (WatchEvent::Item(StoredItem::Fragment(_))
+                    | WatchEvent::StorageChecked
+                    | WatchEvent::RescanRequired) => panic!("unexpected event: {event:?}"),
                 }
             }
         })
@@ -142,7 +142,7 @@ async fn finite_fetch_still_obeys_its_overall_deadline() {
     let error = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             match stream.next().await.expect("deadline terminates loading") {
-                Ok(StoredEvent::StorageChecked) => {}
+                Ok(WatchEvent::StorageChecked) => {}
                 Err(error) => break error,
                 event => panic!("unexpected event: {event:?}"),
             }
