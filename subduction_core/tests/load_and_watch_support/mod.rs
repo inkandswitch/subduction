@@ -14,10 +14,10 @@ use subduction_core::{
     handler::sync::SyncHandler,
     policy::open::OpenPolicy,
     storage::{memory::MemoryStorage, traits::Storage},
-    stored::{LoadError, StoredEvent, StoredItem},
     subduction::{Subduction, builder::SubductionBuilder},
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
+    watch::{LoadError, StoredItem, WatchEvent},
 };
 use subduction_crypto::signer::memory::MemorySigner;
 
@@ -84,17 +84,17 @@ async fn first_available_peer_finishes_before_wedged_peer_and_keeps_streaming() 
     let mut stream = a.load_and_watch(id);
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
     let mut count = 0;
     loop {
         match super::next(&mut stream).await {
-            StoredEvent::Item(_) => count += 1,
-            StoredEvent::PeerSynced { peer_id } if peer_id == available.peer_id() => break,
+            WatchEvent::Item(_) => count += 1,
+            WatchEvent::PeerSynced { peer_id } if peer_id == available.peer_id() => break,
             // An empty peer may complete while another response is arriving;
             // it must not cancel the supplier's unfinished round.
-            StoredEvent::PeerSynced { .. } => {}
-            event @ (StoredEvent::StorageChecked | StoredEvent::RescanRequired) => {
+            WatchEvent::PeerSynced { .. } => {}
+            event @ (WatchEvent::StorageChecked | WatchEvent::RescanRequired) => {
                 panic!("unexpected {event:?}")
             }
         }
@@ -111,17 +111,17 @@ async fn first_available_peer_finishes_before_wedged_peer_and_keeps_streaming() 
         .expect("push");
     loop {
         match super::next(&mut stream).await {
-            StoredEvent::Item(StoredItem::Commit(commit)) => {
+            WatchEvent::Item(StoredItem::Commit(commit)) => {
                 assert_eq!(commit.payload().head(), CommitId::new([5; 32]));
                 break;
             }
             // The empty peer's round can finish after the supplier's marker,
             // too. Completion ordering across peers is not guaranteed.
-            StoredEvent::PeerSynced { peer_id } if peer_id == missing.peer_id() => {}
-            event @ (StoredEvent::Item(_)
-            | StoredEvent::StorageChecked
-            | StoredEvent::PeerSynced { .. }
-            | StoredEvent::RescanRequired) => panic!("unexpected {event:?}"),
+            WatchEvent::PeerSynced { peer_id } if peer_id == missing.peer_id() => {}
+            event @ (WatchEvent::Item(_)
+            | WatchEvent::StorageChecked
+            | WatchEvent::PeerSynced { .. }
+            | WatchEvent::RescanRequired) => panic!("unexpected {event:?}"),
         }
     }
     for node in [a, missing, wedged, available] {
@@ -142,11 +142,11 @@ async fn empty_successful_round_has_a_marker_but_does_not_supply_a_document() {
     let mut stream = a.load_and_watch(id);
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::PeerSynced { .. }
+        WatchEvent::PeerSynced { .. }
     ));
     assert!(
         tokio::time::timeout(Duration::from_millis(30), stream.next())
@@ -163,7 +163,7 @@ async fn empty_successful_round_has_a_marker_but_does_not_supply_a_document() {
     .expect("created after empty sync");
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::Item(_)
+        WatchEvent::Item(_)
     ));
     a.shutdown();
     b.shutdown();
@@ -197,24 +197,24 @@ async fn overflowing_peer_response_recovers_before_completion_marker() {
     let mut stream = a.load_and_watch(id);
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
     let mut count = 0;
     let mut recovered = false;
     let mut checked = false;
     loop {
         match super::next(&mut stream).await {
-            StoredEvent::Item(_) => count += 1,
-            StoredEvent::RescanRequired => {
+            WatchEvent::Item(_) => count += 1,
+            WatchEvent::RescanRequired => {
                 count = 0;
                 recovered = true;
                 checked = false;
             }
-            StoredEvent::StorageChecked => {
+            WatchEvent::StorageChecked => {
                 assert_eq!(count, 260);
                 checked = true;
             }
-            StoredEvent::PeerSynced { peer_id } => {
+            WatchEvent::PeerSynced { peer_id } => {
                 assert_eq!(peer_id, b.peer_id());
                 assert!(recovered && checked);
                 assert_eq!(count, 260);
@@ -243,11 +243,11 @@ async fn cached_loading_keeps_streaming_while_peer_is_stalled() {
     let mut stream = a.load_and_watch(id);
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::Item(_)
+        WatchEvent::Item(_)
     ));
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
     // Wait beyond the configured roundtrip timeout. Loading does not use it,
     // and a stalled peer must not prevent local updates from being delivered.
@@ -263,7 +263,7 @@ async fn cached_loading_keeps_streaming_while_peer_is_stalled() {
     .expect("ongoing");
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::Item(_)
+        WatchEvent::Item(_)
     ));
     a.shutdown();
     b.shutdown();
@@ -286,11 +286,11 @@ async fn configured_timeout_does_not_interrupt_recovery_delivery() {
     let mut stream = a.load_and_watch(id);
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::Item(_)
+        WatchEvent::Item(_)
     ));
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
     // Deletion invalidates observation; recreate with enough items that the
     // one-slot delivery queue cannot hold the entire recovery snapshot.
@@ -307,20 +307,20 @@ async fn configured_timeout_does_not_interrupt_recovery_delivery() {
     }
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::RescanRequired
+        WatchEvent::RescanRequired
     ));
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::Item(_)
+        WatchEvent::Item(_)
     ));
     tokio::time::sleep(Duration::from_millis(200)).await;
     // The configured timeout must not cancel or restart a backpressured snapshot.
     let mut count = 1;
     loop {
         match super::next(&mut stream).await {
-            StoredEvent::Item(_) => count += 1,
-            StoredEvent::StorageChecked => break,
-            event @ (StoredEvent::PeerSynced { .. } | StoredEvent::RescanRequired) => {
+            WatchEvent::Item(_) => count += 1,
+            WatchEvent::StorageChecked => break,
+            event @ (WatchEvent::PeerSynced { .. } | WatchEvent::RescanRequired) => {
                 panic!("unexpected recovery event: {event:?}")
             }
         }
@@ -355,18 +355,18 @@ async fn cached_loading_syncs_stale_contents_and_subscribes() {
     let mut stream = a.load_and_watch(id);
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::Item(_)
+        WatchEvent::Item(_)
     ));
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::Item(_)
+        WatchEvent::Item(_)
     ));
     assert!(matches!(super::next(&mut stream).await,
-        StoredEvent::PeerSynced { peer_id } if peer_id == b.peer_id()));
+        WatchEvent::PeerSynced { peer_id } if peer_id == b.peer_id()));
     assert!(a.get_peer_subscriptions(b.peer_id()).await.contains(&id));
     b.add_commit(
         id,
@@ -378,7 +378,7 @@ async fn cached_loading_syncs_stale_contents_and_subscribes() {
     .expect("push");
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::Item(_)
+        WatchEvent::Item(_)
     ));
     a.shutdown();
     b.shutdown();
@@ -416,7 +416,7 @@ async fn loading_subscribes_to_all_current_peers(cached: bool) {
     let mut stream = a.load_and_watch(id);
     let mut synced = BTreeSet::new();
     while synced.len() < peers.len() {
-        if let StoredEvent::PeerSynced { peer_id } = super::next(&mut stream).await {
+        if let WatchEvent::PeerSynced { peer_id } = super::next(&mut stream).await {
             assert!(synced.insert(peer_id), "one marker per peer");
         }
     }
@@ -485,17 +485,17 @@ async fn slow_cached_delivery_has_no_overall_deadline() {
     let mut stream = a.load_and_watch(id);
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::Item(_)
+        WatchEvent::Item(_)
     ));
     tokio::time::sleep(Duration::from_millis(60)).await;
     // Delivery is controlled by the caller, not the network timeout.
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::Item(_)
+        WatchEvent::Item(_)
     ));
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
     stream.close();
     assert!(stream.next().await.is_none());
@@ -538,7 +538,7 @@ async fn nonsupplier_marker_keeps_other_round_alive(rejected_offer: bool) {
     let mut updates = a.load_and_watch(id);
     assert!(matches!(
         super::next(&mut updates).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
     let SyncMessage::BatchSyncRequest(first) =
         remote.outbound_rx.recv().await.expect("first request")
@@ -560,7 +560,7 @@ async fn nonsupplier_marker_keeps_other_round_alive(rejected_offer: bool) {
     .expect("concurrent data");
     assert!(matches!(
         super::next(&mut updates).await,
-        StoredEvent::Item(_)
+        WatchEvent::Item(_)
     ));
     let verified = VerifiedMeta::<LooseCommit>::seal::<Sendable, _>(
         &MemorySigner::from_bytes(&[72; 32]),
@@ -591,7 +591,7 @@ async fn nonsupplier_marker_keeps_other_round_alive(rejected_offer: bool) {
         .await
         .expect("nonsupplier response");
     assert!(
-        matches!(super::next(&mut updates).await, StoredEvent::PeerSynced { peer_id } if peer_id == first_peer)
+        matches!(super::next(&mut updates).await, WatchEvent::PeerSynced { peer_id } if peer_id == first_peer)
     );
     other
         .inbound_tx
@@ -610,7 +610,7 @@ async fn nonsupplier_marker_keeps_other_round_alive(rejected_offer: bool) {
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
             match updates.next().await {
-                Some(Ok(StoredEvent::PeerSynced { peer_id })) if peer_id == supplier => break,
+                Some(Ok(WatchEvent::PeerSynced { peer_id })) if peer_id == supplier => break,
                 Some(Ok(_)) => {}
                 event => panic!("supplier round abandoned: {event:?}"),
             }
@@ -663,7 +663,7 @@ async fn all_peers_start_without_a_concurrency_cap_or_peer_deadline() {
     let mut stream = a.load_and_watch(SedimentreeId::new([42; 32]));
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
     let mut requests = Vec::new();
     // All five peers must receive a request without any peer responding.
@@ -701,7 +701,7 @@ async fn all_peers_start_without_a_concurrency_cap_or_peer_deadline() {
         .await
         .expect("late response");
     assert!(matches!(super::next(&mut stream).await,
-        StoredEvent::PeerSynced { peer_id } if peer_id == PeerId::new([44; 32])));
+        WatchEvent::PeerSynced { peer_id } if peer_id == PeerId::new([44; 32])));
     assert!(
         tokio::time::timeout(Duration::from_millis(30), stream.next())
             .await
@@ -729,7 +729,7 @@ async fn dropping_a_loaded_watcher_leaves_its_subscription_node_owned() {
     let mut stream = a.load_and_watch(id);
     while !matches!(
         super::next(&mut stream).await,
-        StoredEvent::PeerSynced { .. }
+        WatchEvent::PeerSynced { .. }
     ) {}
     stream.close();
     assert!(a.get_peer_subscriptions(b.peer_id()).await.contains(&id));
@@ -825,7 +825,7 @@ async fn caller_timeout_and_close_interrupt_loading() {
     let mut stream = a.load_and_watch(id);
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
     assert!(
         tokio::time::timeout(Duration::from_millis(30), stream.next())
@@ -837,7 +837,7 @@ async fn caller_timeout_and_close_interrupt_loading() {
     let mut stream = a.load_and_watch(id);
     assert!(matches!(
         super::next(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
     a.shutdown();
     b.shutdown();

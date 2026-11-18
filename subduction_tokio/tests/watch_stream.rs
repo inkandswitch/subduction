@@ -9,7 +9,7 @@ use sedimentree_core::{
 use std::{collections::BTreeSet, time::Duration};
 use subduction_core::{policy::open::OpenPolicy, storage::memory::MemoryStorage};
 use subduction_crypto::signer::memory::MemorySigner;
-use subduction_tokio::{ErrorKind, LoadError, Node, StoredEvent};
+use subduction_tokio::{ErrorKind, LoadError, Node, WatchEvent};
 
 #[tokio::test]
 async fn local_loading_stream_lives_until_closed_or_node_shutdown() {
@@ -35,11 +35,11 @@ async fn local_loading_stream_lives_until_closed_or_node_shutdown() {
     let mut updates = node.load_and_watch(id).await.unwrap();
     assert!(matches!(
         updates.next().await,
-        Some(Ok(StoredEvent::Item(_)))
+        Some(Ok(WatchEvent::Item(_)))
     ));
     assert!(matches!(
         updates.next().await,
-        Some(Ok(StoredEvent::StorageChecked))
+        Some(Ok(WatchEvent::StorageChecked))
     ));
     let mut other = node.load_and_watch(id).await.unwrap();
     other.close();

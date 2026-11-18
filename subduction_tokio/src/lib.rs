@@ -28,7 +28,7 @@ pub use node::{CloseReport, Connect, Node, NodeBuilder, NodeEvent, NodeHandle, N
 pub use reconnect::{ConnectionHandle, ConnectionStatus, ReconnectPolicy};
 pub use subduction_core::{
     handshake::audience::Audience as ExpectedPeer,
-    stored::{LoadError, StoredEvent, StoredItem, StoredUpdates},
     timeout::call::CallTimeout,
+    watch::{LoadError, StoredItem, WatchEvent, WatchStream},
 };
 pub use transport::ErasedTransport;

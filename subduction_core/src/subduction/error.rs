@@ -64,7 +64,7 @@ pub enum IoError<
 
     /// Collecting the stored-data loader failed.
     #[error(transparent)]
-    Load(#[from] crate::stored::LoadError),
+    Load(#[from] crate::watch::LoadError),
 
     /// An error occurred while sending data on the connection.
     #[error(transparent)]

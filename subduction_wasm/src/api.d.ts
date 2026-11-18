@@ -86,7 +86,7 @@ export class Subduction {
     sedimentreeIds(): Promise<SedimentreeId[]>;
     getConnectedPeerIds(): Promise<PeerId[]>;
     commitDepth(id: CommitId): number;
-    loadAndWatch(id: SedimentreeId, options?: LoadAndWatchOptions): StoredUpdates;
+    loadAndWatch(id: SedimentreeId, options?: LoadAndWatchOptions): WatchStream;
     syncWithPeer(peer: PeerId, id: SedimentreeId, options?: SyncOptions): Promise<PeerSyncResult>;
     syncWithAllPeers(id: SedimentreeId, options?: SyncOptions): Promise<PeerResults>;
     fullSyncWithPeer(peer: PeerId, options?: SyncOptions): Promise<PeerSyncResult>;

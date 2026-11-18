@@ -123,11 +123,11 @@ pub mod policy;
 pub mod remote_heads;
 pub mod spawn;
 pub mod storage;
-pub mod stored;
 pub mod subduction;
 pub mod timeout;
 pub mod timestamp;
 pub mod transport;
+pub mod watch;
 
 #[cfg(feature = "metrics")]
 #[cfg_attr(docsrs, doc(cfg(feature = "metrics")))]

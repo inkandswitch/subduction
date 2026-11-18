@@ -25,9 +25,9 @@ use subduction_core::{
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
     remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
-    stored::StoredEvent,
     subduction::{Subduction, builder::SubductionBuilder},
     timeout::call::CallTimeout,
+    watch::WatchEvent,
 };
 use subduction_crypto::{signer::memory::MemorySigner, verified_author::VerifiedAuthor};
 use testresult::TestResult;
@@ -180,8 +180,8 @@ async fn watch_respects_policy(cached: bool) -> TestResult {
     // Drain local replay so the driver can start its network rounds.
     loop {
         match tokio::time::timeout(WAIT, updates.next()).await? {
-            Some(Ok(StoredEvent::StorageChecked)) => break,
-            Some(Ok(StoredEvent::Item(_))) => {}
+            Some(Ok(WatchEvent::StorageChecked)) => break,
+            Some(Ok(WatchEvent::Item(_))) => {}
             other => panic!("unexpected local replay event: {other:?}"),
         }
     }
@@ -238,7 +238,7 @@ async fn watch_respects_policy(cached: bool) -> TestResult {
         .await?;
     assert!(matches!(
         tokio::time::timeout(WAIT, updates.next()).await?,
-        Some(Ok(StoredEvent::PeerSynced { peer_id })) if peer_id == ALLOWED
+        Some(Ok(WatchEvent::PeerSynced { peer_id })) if peer_id == ALLOWED
     ));
 
     // Permission is per document, not just per connection.

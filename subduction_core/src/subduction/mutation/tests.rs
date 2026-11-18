@@ -85,7 +85,7 @@ fn watched_node(backend: MemoryStorage) -> Arc<WatchedNode> {
         .build::<Sendable, MockConnection>();
     node
 }
-async fn observed_event(stream: &mut crate::stored::StoredUpdates) -> crate::stored::StoredEvent {
+async fn observed_event(stream: &mut crate::watch::WatchStream) -> crate::watch::WatchEvent {
     tokio::time::timeout(core::time::Duration::from_secs(2), stream.next())
         .await
         .expect("stream wakes")
@@ -95,7 +95,7 @@ async fn observed_event(stream: &mut crate::stored::StoredUpdates) -> crate::sto
 
 #[tokio::test]
 async fn watching_waits_for_cancelled_mutations_to_settle_then_publishes_or_recovers() {
-    use crate::stored::{StoredEvent, StoredItem};
+    use crate::watch::{StoredItem, WatchEvent};
     for (fail, resident) in [(false, false), (false, true), (true, false), (true, true)] {
         let backend = MemoryStorage::new();
         let node = watched_node(backend.clone());
@@ -114,11 +114,11 @@ async fn watching_waits_for_cancelled_mutations_to_settle_then_publishes_or_reco
         let mut stream = node.load_and_watch(ID);
         assert!(matches!(
             observed_event(&mut stream).await,
-            StoredEvent::Item(_)
+            WatchEvent::Item(_)
         ));
         assert!(matches!(
             observed_event(&mut stream).await,
-            StoredEvent::StorageChecked
+            WatchEvent::StorageChecked
         ));
         let (started, release) = backend.gate_next_commit();
         let mut waiter = Box::pin(putter.save_commit(item(2).await));
@@ -139,14 +139,14 @@ async fn watching_waits_for_cancelled_mutations_to_settle_then_publishes_or_reco
         if fail {
             assert!(matches!(
                 observed_event(&mut stream).await,
-                StoredEvent::RescanRequired
+                WatchEvent::RescanRequired
             ));
             let mut count = 0;
             loop {
                 match observed_event(&mut stream).await {
-                    StoredEvent::Item(_) => count += 1,
-                    StoredEvent::StorageChecked => break,
-                    StoredEvent::PeerSynced { .. } | StoredEvent::RescanRequired => {
+                    WatchEvent::Item(_) => count += 1,
+                    WatchEvent::StorageChecked => break,
+                    WatchEvent::PeerSynced { .. } | WatchEvent::RescanRequired => {
                         panic!("ordered recovery")
                     }
                 }
@@ -157,7 +157,7 @@ async fn watching_waits_for_cancelled_mutations_to_settle_then_publishes_or_reco
             );
             assert!(node.minimized_tree_store.get_cloned(ID).await.is_none());
         } else {
-            let StoredEvent::Item(StoredItem::Commit(v)) = observed_event(&mut stream).await else {
+            let WatchEvent::Item(StoredItem::Commit(v)) = observed_event(&mut stream).await else {
                 panic!("settled item")
             };
             assert_eq!(v.payload().head(), CommitId::new([2; 32]));
@@ -173,7 +173,7 @@ async fn watching_waits_for_cancelled_mutations_to_settle_then_publishes_or_reco
 
 #[tokio::test]
 async fn catch_up_waits_for_active_mutation_even_when_backend_bytes_are_already_visible() {
-    use crate::stored::StoredEvent;
+    use crate::watch::WatchEvent;
     let backend = MemoryStorage::new();
     let node = watched_node(backend.clone());
     let (started, release) = backend.gate_next_commit();
@@ -187,17 +187,17 @@ async fn catch_up_waits_for_active_mutation_even_when_backend_bytes_are_already_
     release.send(Ok(())).await.expect("settle");
     assert!(matches!(
         observed_event(&mut stream).await,
-        StoredEvent::Item(_)
+        WatchEvent::Item(_)
     ));
     assert!(matches!(
         observed_event(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
 }
 
 #[tokio::test]
 async fn scan_started_before_a_write_retries_instead_of_certifying_an_empty_view() {
-    use crate::stored::StoredEvent;
+    use crate::watch::WatchEvent;
     let backend = MemoryStorage::new();
     let node = watched_node(backend.clone());
     let (started, release) = backend.gate_next_scan();
@@ -210,18 +210,18 @@ async fn scan_started_before_a_write_retries_instead_of_certifying_an_empty_view
         .expect("concurrent mutation");
     release.send(Ok(())).await.expect("return old scan");
     assert!(
-        matches!(observed_event(&mut stream).await, StoredEvent::Item(_)),
+        matches!(observed_event(&mut stream).await, WatchEvent::Item(_)),
         "the old scan must retry before StorageChecked"
     );
     assert!(matches!(
         observed_event(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
 }
 
 #[tokio::test]
 async fn failed_snapshot_is_terminal_for_its_watch_not_mutation_admission() {
-    use crate::stored::LoadError;
+    use crate::watch::LoadError;
     let backend = MemoryStorage::new();
     let node = watched_node(backend.clone());
     let (started, release) = backend.gate_next_scan();
@@ -242,12 +242,12 @@ async fn failed_snapshot_is_terminal_for_its_watch_not_mutation_admission() {
 
 #[tokio::test]
 async fn aborted_watch_driver_wakes_pending_read_and_does_not_end_mutation_admission() {
-    use crate::stored::{LoadError, StoredEvent};
+    use crate::watch::{LoadError, WatchEvent};
     let node = watched_node(MemoryStorage::new());
     let mut stream = node.load_and_watch(ID);
     assert!(matches!(
         observed_event(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
     stream.abort_handle().abort();
     assert!(matches!(stream.next().await, Some(Err(LoadError::Closed))));

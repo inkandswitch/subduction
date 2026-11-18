@@ -1,15 +1,15 @@
 //! Local-first loading and scoped peer barriers on the shared stored stream.
 #![allow(clippy::expect_used, clippy::panic)]
-mod stored_loading_support;
+mod load_and_watch_support;
 use futures::StreamExt;
 use sedimentree_core::{blob::Blob, id::SedimentreeId, loose_commit::id::CommitId};
 use std::{collections::BTreeSet, time::Duration};
 use subduction_core::{
     connection::test_utils::new_test_subduction,
-    stored::{LoadError, StoredEvent, StoredItem, StoredUpdates},
     timeout::call::CallTimeout,
+    watch::{LoadError, StoredItem, WatchEvent, WatchStream},
 };
-async fn next(stream: &mut StoredUpdates) -> StoredEvent {
+async fn next(stream: &mut WatchStream) -> WatchEvent {
     tokio::time::timeout(Duration::from_secs(3), stream.next())
         .await
         .expect("event deadline")
@@ -31,11 +31,11 @@ async fn cached_loading_uses_local_contents_without_peer_markers() {
     let mut stream = node.load_and_watch(id);
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::Item(StoredItem::Commit(_))
+        WatchEvent::Item(StoredItem::Commit(_))
     ));
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
     node.store_fragment(
         id,
@@ -48,7 +48,7 @@ async fn cached_loading_uses_local_contents_without_peer_markers() {
     .expect("ongoing write");
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::Item(StoredItem::Fragment(_))
+        WatchEvent::Item(StoredItem::Fragment(_))
     ));
     node.shutdown();
     assert!(matches!(stream.next().await, Some(Err(LoadError::Closed))));
@@ -105,7 +105,7 @@ async fn empty_storage_keeps_waiting_until_cancelled() {
     let mut stream = node.load_and_watch(SedimentreeId::new([21; 32]));
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
     assert!(
         tokio::time::timeout(Duration::from_millis(30), stream.next())

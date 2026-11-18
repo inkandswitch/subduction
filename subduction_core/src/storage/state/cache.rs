@@ -10,7 +10,7 @@
 use super::{ReadAttempt, TrackedMutation, TreeCoordination};
 use crate::{
     minimized_tree_store::{Lookup, MinimizedTreeStore},
-    stored::StoredItem,
+    watch::StoredItem,
 };
 use alloc::vec::Vec;
 use core::{future::Future, marker::PhantomData};
