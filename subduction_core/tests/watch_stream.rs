@@ -173,19 +173,21 @@ async fn accepted_peer_response_items_use_the_same_stream() {
     );
 }
 #[tokio::test]
-async fn deletion_recovers_an_empty_view_and_keeps_watching() {
+async fn deletion_ends_the_original_watch_and_a_new_watch_observes_an_empty_view() {
     let node = node();
     store(&node, 1, 1).await;
-    let mut stream = node.load_and_watch(ID);
-    assert_eq!(checked(&mut stream).await, 1);
+    let mut original = node.load_and_watch(ID);
+    assert_eq!(checked(&mut original).await, 1);
     node.remove_sedimentree(ID).await.expect("delete");
     assert!(matches!(
-        next(&mut stream).await,
-        WatchEvent::RescanRequired
+        original.next().await,
+        Some(Err(LoadError::Deleted))
     ));
-    assert_eq!(checked(&mut stream).await, 0);
+    assert!(original.next().await.is_none());
+    let mut current = node.load_and_watch(ID);
+    assert_eq!(checked(&mut current).await, 0);
     store(&node, 2, 1).await;
-    assert!(matches!(next(&mut stream).await, WatchEvent::Item(_)));
+    assert!(matches!(next(&mut current).await, WatchEvent::Item(_)));
 }
 #[tokio::test]
 async fn a_slow_consumer_recovers_after_count_overflow() {

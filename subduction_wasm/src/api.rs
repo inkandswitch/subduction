@@ -263,10 +263,50 @@ impl SubductionApi {
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let sync = write_sync(options)?;
-                Ok((id, Batch::new(commits, fragments), AddOptions { sync }))
+                let if_absent = match option(options, "ifAbsent")? {
+                    value if value.is_undefined() => false,
+                    value => value
+                        .as_bool()
+                        .ok_or_else(|| p::invalid("options.ifAbsent", "expected a boolean"))?,
+                };
+                Ok((
+                    id,
+                    Batch::new(commits, fragments),
+                    AddOptions { sync, if_absent },
+                ))
             },
             |node, (id, batch, options)| async move { node.add(id, batch, options).await },
         )
+    }
+    /// Wait for already-admitted native storage work, including peer writes.
+    #[wasm_bindgen]
+    pub fn flush(&self, ids: &JsValue) -> js_sys::Promise {
+        let parsed = self.0.runtime.ensure_open().and_then(|()| {
+            if ids.is_undefined() {
+                return Ok(None);
+            }
+            optional_array(ids, "ids")?
+                .iter()
+                .enumerate()
+                .map(|(i, id)| p::tree(id, &format!("ids[{i}]")))
+                .collect::<Result<Vec<_>, _>>()
+                .map(Some)
+        });
+        let ids = match parsed {
+            Ok(ids) => ids,
+            Err(error) => return js_sys::Promise::reject(&error),
+        };
+        let barrier = self.0.core.mutation_barrier(ids.as_deref());
+        future_to_promise(async move {
+            let result = js_sys::Array::new();
+            for failure in barrier.wait().await {
+                result.push(&p::object(&[
+                    ("id", p::hex(failure.tree.as_bytes()).into()),
+                    ("message", failure.message.into()),
+                ]));
+            }
+            Ok(result.into())
+        })
     }
     /// Remove a tree and its associated local data.
     #[wasm_bindgen(js_name = removeSedimentree)]
@@ -681,11 +721,20 @@ fn built(value: &JsValue, path: &str) -> Result<bool, JsValue> {
 }
 
 pub(super) fn add_error(error: &AddError<sedimentree_wasm::storage::JsStorageError>) -> JsValue {
-    if matches!(error, AddError::WrongTree | AddError::BlobMismatch(_)) {
+    if matches!(
+        error,
+        AddError::WrongTree | AddError::BlobMismatch(_) | AddError::EmptyBatch
+    ) {
         return p::invalid("batch", &error.to_string());
     }
     let js = js_sys::Error::new(&error.to_string());
-    js.set_name("WriteError");
+    js.set_name(match error {
+        AddError::AlreadyExists => "AlreadyExistsError",
+        AddError::Mutation(subduction_core::storage::mutation::MutationError::Superseded) => {
+            "DocumentDeletedError"
+        }
+        _ => "WriteError",
+    });
     js.into()
 }
 

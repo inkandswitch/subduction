@@ -213,6 +213,7 @@ fn load_error(error: &LoadError) -> JsValue {
         LoadError::Unavailable => "DocumentUnavailableError",
         LoadError::TimedOut => "LoadTimeoutError",
         LoadError::Closed => "SubductionClosedError",
+        LoadError::Deleted => "DocumentDeletedError",
         LoadError::Operation(_) => "StoredDataError",
     };
     let js = js_sys::Error::new(&error.to_string());

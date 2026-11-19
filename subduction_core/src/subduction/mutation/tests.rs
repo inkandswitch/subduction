@@ -327,6 +327,27 @@ async fn deletion_drains_already_admitted_writes() {
     assert!(node.get_heads(ID).await.expect("read heads").is_none());
 }
 
+#[tokio::test]
+async fn deletion_ends_only_the_watches_for_its_original_tree_generation() {
+    use crate::watch::{LoadError, WatchEvent};
+    let node = watched_node(MemoryStorage::new());
+    let mut watch = node.load_and_watch(ID);
+    let other = SedimentreeId::new([84; 32]);
+    let mut sibling = node.load_and_watch(other);
+    node.remove_sedimentree(ID).await.expect("delete");
+    assert!(matches!(watch.next().await, Some(Err(LoadError::Deleted))));
+    assert!(watch.next().await.is_none());
+    assert!(matches!(
+        observed_event(&mut sibling).await,
+        WatchEvent::StorageChecked
+    ));
+    let mut fresh = node.load_and_watch(ID);
+    assert!(matches!(
+        observed_event(&mut fresh).await,
+        WatchEvent::StorageChecked
+    ));
+}
+
 const ID: SedimentreeId = SedimentreeId::new([83; 32]);
 
 async fn item(n: u8) -> VerifiedMeta<LooseCommit> {

@@ -223,7 +223,7 @@ impl Forwarding {
 }
 
 impl Work {
-    pub(super) fn keys(&self) -> (u64, u64) {
+    pub(super) const fn keys(&self) -> (u64, u64) {
         (self.sequence, self.connections)
     }
 }

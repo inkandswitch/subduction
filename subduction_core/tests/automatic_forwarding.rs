@@ -144,3 +144,44 @@ async fn write_between_request_and_subscription_stays_pending() -> TestResult {
     node.shutdown();
     Ok(())
 }
+
+#[tokio::test]
+async fn a_response_to_a_predelete_round_cannot_revive_a_tree() -> TestResult {
+    let (node, _) = spawn_mock_node(1);
+    let peer = PeerId::new([2; 32]);
+    let remote = attach_mock(&node, peer, Direction::Dialed).await;
+    let mut round = Box::pin(node.sync_with_peer(&peer, TREE, true, CallTimeout::Uncapped));
+    let request = tokio::time::timeout(WAIT, async {
+        tokio::select! {
+            request = remote.outbound_rx.recv() => request.map_err(testresult::TestError::from),
+            result = &mut round => Err(format!("round finished without a response: {result:?}").into()),
+        }
+    })
+    .await??;
+    let SyncMessage::BatchSyncRequest(request) = request else {
+        return Err(format!("expected a sync request, got {request:?}").into());
+    };
+    node.remove_sedimentree(TREE).await?;
+    let blob = make_blob(1);
+    let commit = LooseCommit::new(TREE, make_head(1), BTreeSet::new(), blob.meta())?;
+    let signed =
+        subduction_crypto::signed::Signed::seal::<Sendable, _>(&make_signer(2), commit).await;
+    remote
+        .inbound_tx
+        .send(SyncMessage::BatchSyncResponse(BatchSyncResponse {
+            id: TREE,
+            req_id: request.req_id,
+            responder_heads: RemoteHeads::default(),
+            result: SyncResult::Ok(SyncDiff {
+                missing_commits: vec![(signed.into_signed(), blob)],
+                missing_fragments: vec![],
+                requesting: RequestedData::default(),
+            }),
+        }))
+        .await?;
+    let (success, _, _) = tokio::time::timeout(WAIT, round).await??;
+    assert!(!success);
+    assert_eq!(node.get_heads(TREE).await?, None);
+    node.shutdown();
+    Ok(())
+}
