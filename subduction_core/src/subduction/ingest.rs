@@ -51,6 +51,22 @@ pub(crate) struct Ingested {
 }
 
 impl Ingested {
+    pub(crate) fn commit(signed: Signed<LooseCommit>, blob: Blob) -> Self {
+        Self {
+            commits: alloc::vec![(signed, blob)],
+            fragments: Vec::new(),
+            stored_content: true,
+        }
+    }
+
+    pub(crate) fn fragment(signed: Signed<Fragment>, blob: Blob) -> Self {
+        Self {
+            commits: Vec::new(),
+            fragments: alloc::vec![(signed, blob)],
+            stored_content: true,
+        }
+    }
+
     pub(crate) const fn is_empty(&self) -> bool {
         self.commits.is_empty() && self.fragments.is_empty()
     }
