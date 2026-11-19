@@ -6,13 +6,18 @@ use crate::{policy::signals::PolicyWatch, runtime::Runtime};
 use alloc::{rc::Rc, string::ToString};
 use async_lock::Mutex;
 use core::cell::{Cell, RefCell};
-use futures::{StreamExt, future::AbortHandle};
+use futures::{
+    FutureExt, StreamExt,
+    future::{AbortHandle, Either},
+};
 use js_sys::{Object, Promise, Reflect, Uint8Array};
 use sedimentree_wasm::pojo;
 use subduction_core::watch::{
     LoadError, Lookup, LookupOutcome, PeerSyncState, StoredItem, WatchEvent, WatchStream,
 };
 use wasm_bindgen::prelude::*;
+
+pub(crate) mod events;
 
 #[wasm_bindgen(typescript_custom_section)]
 const TYPES: &str = r#"
@@ -46,11 +51,15 @@ export type WatchEvent =
     | { type: "lookupLocal"; heads: CommitId[] }
     | { type: "lookupReady"; heads: CommitId[] }
     /** Empty is not proof of absence. The watch remains live. */
-    | { type: "lookupSettled"; heads: CommitId[]; peers: LookupPeer[] };
+    | { type: "lookupSettled"; heads: CommitId[]; peers: LookupPeer[] }
+    | { type: "remoteHeads"; peerId: PeerId; heads: CommitId[] }
+    | { type: "ephemeral"; peerId: PeerId; payload: Uint8Array };
 
 export interface LoadAndWatchOptions {
     /** Cancel observation and outstanding sync attempts. Pending reads reject with signal.reason. */
     signal?: AbortSignal;
+    /** Observe remote heads and subscribe to best-effort ephemeral messages on this tree. */
+    events?: boolean;
 }
 
 /** Async iterator over watch events, not a Web ReadableStream. */
@@ -61,10 +70,12 @@ export interface WatchStream extends AsyncIterableIterator<WatchEvent> {
 "#;
 
 #[wasm_bindgen(inline_js = r#"
-export function storedSignal(options) {
+export function storedOptions(options) {
     const signal = options?.signal;
     if (signal?.aborted) throw signal.reason;
-    return signal;
+    const events = options?.events;
+    if (events !== undefined && typeof events !== 'boolean') throw new TypeError('events: expected a boolean');
+    return [signal, events === true];
 }
 export function storedIterator(driver, signal) {
     let aborted = false;
@@ -115,11 +126,12 @@ extern "C" {
     /// An async iterator of stored items and ordered completion markers.
     #[wasm_bindgen(typescript_type = "WatchStream")]
     pub type JsStoredUpdates;
-    /// Options for caller-controlled cancellation of `loadAndWatch`.
+    /// Options for cancellation and auxiliary events on `loadAndWatch`.
     #[wasm_bindgen(typescript_type = "LoadAndWatchOptions")]
     pub type JsLoadAndWatchOptions;
-    #[wasm_bindgen(catch, js_name = storedSignal)]
-    pub(crate) fn signal(options: Option<JsLoadAndWatchOptions>) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = storedOptions)]
+    pub(crate) fn options(options: Option<JsLoadAndWatchOptions>)
+    -> Result<js_sys::Array, JsValue>;
     #[wasm_bindgen(catch, js_name = storedIterator)]
     fn stored_iterator(
         driver: StoredUpdatesDriver,
@@ -132,15 +144,34 @@ pub(crate) fn wrap(
     runtime: Runtime,
     signal: JsValue,
     policy: Option<PolicyWatch>,
+    events: Option<events::Interest>,
 ) -> Result<JsStoredUpdates, JsValue> {
     let abort = stream.abort_handle();
+    let policy = Rc::new(RefCell::new(policy));
+    if policy.borrow().is_some()
+        && let Some(stopped) = stream.producer_stopped()
+    {
+        use subduction_core::spawn::Spawn;
+        let policy = Rc::downgrade(&policy);
+        runtime.spawner().spawn(
+            async move {
+                let _ = stopped.recv().await;
+                if let Some(policy) = policy.upgrade() {
+                    let released = policy.take();
+                    drop(released);
+                }
+            }
+            .boxed_local(),
+        );
+    }
     stored_iterator(
         StoredUpdatesDriver {
             stream: Rc::new(Mutex::new(stream)),
             runtime,
             abort,
             closed: Rc::new(Cell::new(false)),
-            policy: RefCell::new(policy),
+            policy,
+            events: RefCell::new(events),
         },
         signal,
     )
@@ -154,7 +185,8 @@ pub struct StoredUpdatesDriver {
     runtime: Runtime,
     abort: AbortHandle,
     closed: Rc<Cell<bool>>,
-    policy: RefCell<Option<PolicyWatch>>,
+    policy: Rc<RefCell<Option<PolicyWatch>>>,
+    events: RefCell<Option<events::Interest>>,
 }
 impl core::fmt::Debug for StoredUpdatesDriver {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -170,6 +202,11 @@ impl StoredUpdatesDriver {
         let stream = self.stream.clone();
         let runtime = self.runtime.clone();
         let closed = self.closed.clone();
+        let events = self
+            .events
+            .borrow()
+            .as_ref()
+            .map(|events| events.receiver.clone());
         wasm_bindgen_futures::future_to_promise(async move {
             if closed.get() {
                 return iterator_result(None);
@@ -177,7 +214,19 @@ impl StoredUpdatesDriver {
             runtime
                 .run(async {
                     let mut stream = stream.lock().await;
-                    let next = stream.next().await;
+                    let next = if let Some(events) = events {
+                        match futures::future::select(stream.next(), events.recv().boxed_local())
+                            .await
+                        {
+                            Either::Left((next, _)) => next,
+                            Either::Right((Ok(event), _)) if !closed.get() => {
+                                return auxiliary_result(&event);
+                            }
+                            Either::Right((_, next)) => next.await,
+                        }
+                    } else {
+                        stream.next().await
+                    };
                     if closed.get() {
                         stream.close();
                         return iterator_result(None);
@@ -203,6 +252,7 @@ impl StoredUpdatesDriver {
     pub fn close(&self) {
         self.closed.set(true);
         self.abort.abort();
+        drop(self.events.take());
         let policy = self.policy.take();
         drop(policy);
         if let Some(mut stream) = self.stream.try_lock() {
@@ -232,6 +282,29 @@ fn load_error(error: &LoadError) -> JsValue {
 }
 fn set(object: &Object, key: &str, value: &JsValue) -> Result<(), JsValue> {
     Reflect::set(object, &key.into(), value).map(|_| ())
+}
+fn auxiliary_result(event: &events::Event) -> Result<JsValue, JsValue> {
+    let (peer, value) = match event {
+        events::Event::Heads(peer, heads) => {
+            let heads: js_sys::Array = heads
+                .iter()
+                .map(|head| JsValue::from(pojo::hex(head.as_bytes())))
+                .collect();
+            (
+                peer,
+                pojo::object(&[("type", "remoteHeads".into()), ("heads", heads.into())]),
+            )
+        }
+        events::Event::Ephemeral(peer, payload) => (
+            peer,
+            pojo::object(&[
+                ("type", "ephemeral".into()),
+                ("payload", Uint8Array::from(payload.as_slice()).into()),
+            ]),
+        ),
+    };
+    Reflect::set(&value, &"peerId".into(), &pojo::hex(peer.as_bytes()).into())?;
+    Ok(pojo::object(&[("done", false.into()), ("value", value)]))
 }
 fn iterator_result(event: Option<WatchEvent>) -> Result<JsValue, JsValue> {
     let result = Object::new();

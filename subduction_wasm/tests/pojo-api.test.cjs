@@ -132,7 +132,7 @@ test('flush, delete and close capture a valid call even while its signer is stal
         verifyingKey: () => signer.verifyingKey(),
         sign: async bytes => { entered(); await gate; return signer.sign(bytes); },
     } });
-    const watch = n.loadAndWatch(tree);
+    const watch = n.loadAndWatch(tree, { events: true });
     assert.deepEqual((await watch.next()).value, { type: 'storageChecked' });
     const write = n.add(tree, { commits: [input()] });
     const flush = n.flush([tree]);

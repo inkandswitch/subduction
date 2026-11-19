@@ -3722,6 +3722,7 @@ where
             return WatchStream::new(receiver, abort, Arc::default());
         };
         let epoch = watch.epoch.clone();
+        let (producer, stopped) = async_channel::bounded(1);
         let spawner = node.spawner.clone();
         let terminal = Arc::new(spin::Mutex::new(None));
         let driver_terminal = terminal.clone();
@@ -3764,9 +3765,11 @@ where
             if let Err(error) = result {
                 *driver_terminal.lock() = Some(error);
             }
+            drop(producer);
         }));
         WatchStream::new(receiver, abort, terminal)
             .with_epoch(epoch)
+            .with_producer(stopped)
     }
 
     #[allow(clippy::type_complexity)]

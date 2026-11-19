@@ -25,7 +25,7 @@ const depth: number = node.commitDepth(id);
 createIndexedDbStorage(indexedDB).then(storage => storage.close());
 const finish = node.beginFirstConnectionAttempt();
 finish();
-const watch: WatchStream = node.loadAndWatch(id, { signal: new AbortController().signal });
+const watch: WatchStream = node.loadAndWatch(id, { signal: new AbortController().signal, events: true });
 const stream: AsyncIterable<WatchEvent> = watch;
 async function read() {
     for await (const event of stream) {
@@ -34,6 +34,8 @@ async function read() {
             case 'peerStates': case 'rescanRequired': break;
             case 'lookupLocal': case 'lookupReady': event.heads.map(h => h.toLowerCase()); break;
             case 'lookupSettled': event.peers.map(p => p.outcome); break;
+            case 'remoteHeads': event.peerId.toLowerCase(); break;
+            case 'ephemeral': event.payload.slice(); break;
             default: { const exhaustive: never = event; void exhaustive; }
         }
         if (event.type === 'commit') event.metadata.head.toLowerCase();

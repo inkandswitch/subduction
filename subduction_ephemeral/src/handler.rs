@@ -87,7 +87,7 @@ pub struct EphemeralHandler<
     /// Inbound subscriptions: which peers are subscribed to receive ephemeral messages from us.
     ephemeral_subscriptions: Arc<Mutex<Map<Topic, Set<PeerId>>>>,
     /// Outbound subscriptions: sedimentree IDs we want to receive ephemeral messages for.
-    outgoing_subscriptions: Arc<Mutex<Set<Topic>>>,
+    outgoing_subscriptions: Arc<Mutex<Outgoing>>,
     connections: Arc<Mutex<Map<PeerId, NonEmpty<Authenticated<Conn, Async>>>>>,
     policy: E,
     callback_tx: Sender<EphemeralEvent>,
@@ -107,6 +107,17 @@ pub struct EphemeralHandler<
     /// [`InflightGuard`] (RAII), so counters cannot leak even if a fan-out
     /// future is cancelled, aborted, or never polled.
     inflight_sends: Arc<Mutex<Map<PeerId, Arc<AtomicUsize>>>>,
+}
+
+#[derive(Debug, Default)]
+struct Outgoing {
+    explicit: Set<Topic>,
+    watched: Set<Topic>,
+}
+impl Outgoing {
+    fn contains(&self, topic: &Topic) -> bool {
+        self.explicit.contains(topic) || self.watched.contains(topic)
+    }
 }
 
 impl<
@@ -162,7 +173,7 @@ impl<Async: FutureForm, Conn: Clone + 'static, E: EphemeralPolicy<Async>, Clk: C
 
         let handler = Self {
             ephemeral_subscriptions: Arc::new(Mutex::new(Map::new())),
-            outgoing_subscriptions: Arc::new(Mutex::new(Set::new())),
+            outgoing_subscriptions: Arc::default(),
             connections,
             policy,
             callback_tx: tx,
@@ -306,43 +317,64 @@ impl<Async: FutureForm, Conn: Clone + 'static, E: EphemeralPolicy<Async>, Clk: C
         }
     }
 
-    /// Subscribe to ephemeral messages for the given topics.
-    ///
-    /// Sends `Subscribe` to all connected peers and tracks the topics so
-    /// that newly connected peers (via [`subscribe_peer`](Self::subscribe_peer))
-    /// also receive the subscription request.
+    /// Subscribe explicitly to ephemeral messages for the given topics.
     pub async fn subscribe(&self, topics: NonEmpty<Topic>)
     where
         Conn: Connection<Async, EphemeralMessage>,
     {
-        {
-            let mut outgoing = self.outgoing_subscriptions.lock().await;
-            for topic in &topics {
-                outgoing.insert(*topic);
-            }
-        }
-
-        let msg = EphemeralMessage::Subscribe { topics };
-        self.send_to_all_peers(&msg).await;
+        self.set_interest(topics, false, true).await;
     }
 
-    /// Unsubscribe from ephemeral messages for the given topics.
-    ///
-    /// Sends `Unsubscribe` to all connected peers and removes the topics
-    /// from outgoing subscription tracking.
+    /// Remove explicit interest; an active watch may still hold the topic.
     pub async fn unsubscribe(&self, topics: NonEmpty<Topic>)
     where
         Conn: Connection<Async, EphemeralMessage>,
     {
-        {
-            let mut outgoing = self.outgoing_subscriptions.lock().await;
-            for topic in &topics {
-                outgoing.remove(topic);
-            }
-        }
+        self.set_interest(topics, false, false).await;
+    }
 
-        let msg = EphemeralMessage::Unsubscribe { topics };
-        self.send_to_all_peers(&msg).await;
+    /// Set a watch owner's aggregate interest, independently of explicit
+    /// subscriptions. The caller combines all its watches for this topic.
+    pub async fn set_watch_interest(&self, topic: Topic, present: bool)
+    where
+        Conn: Connection<Async, EphemeralMessage>,
+    {
+        self.set_interest(NonEmpty::new(topic), true, present).await;
+    }
+
+    async fn set_interest(&self, topics: NonEmpty<Topic>, watch: bool, present: bool)
+    where
+        Conn: Connection<Async, EphemeralMessage>,
+    {
+        let changes = {
+            let mut outgoing = self.outgoing_subscriptions.lock().await;
+            topics
+                .into_iter()
+                .filter(|topic| {
+                    let before = outgoing.contains(topic);
+                    let source = if watch {
+                        &mut outgoing.watched
+                    } else {
+                        &mut outgoing.explicit
+                    };
+                    if present {
+                        source.insert(*topic);
+                    } else {
+                        source.remove(topic);
+                    }
+                    let after = outgoing.contains(topic);
+                    before != after || (!watch && (present || !after))
+                })
+                .collect()
+        };
+        if let Some(topics) = NonEmpty::from_vec(changes) {
+            let msg = if present {
+                EphemeralMessage::Subscribe { topics }
+            } else {
+                EphemeralMessage::Unsubscribe { topics }
+            };
+            self.send_to_all_peers(&msg).await;
+        }
     }
 
     /// Send current outgoing ephemeral subscriptions to a specific peer.
@@ -355,7 +387,18 @@ impl<Async: FutureForm, Conn: Clone + 'static, E: EphemeralPolicy<Async>, Clk: C
     {
         let topics: NonEmpty<Topic> = {
             let outgoing = self.outgoing_subscriptions.lock().await;
-            let topics: Vec<Topic> = outgoing.iter().copied().collect();
+            let topics: Vec<Topic> = outgoing
+                .explicit
+                .iter()
+                .copied()
+                .chain(
+                    outgoing
+                        .watched
+                        .iter()
+                        .filter(|topic| !outgoing.explicit.contains(topic))
+                        .copied(),
+                )
+                .collect();
             let Some(topics) = NonEmpty::from_vec(topics) else {
                 return;
             };
