@@ -193,6 +193,13 @@ pub(super) struct Registry {
 }
 
 impl Registry {
+    pub(super) fn new(startup: Arc<Startup>) -> Self {
+        Self {
+            state: Mutex::default(),
+            startup,
+        }
+    }
+
     pub(super) fn pending(&self) -> usize {
         self.startup.pending()
     }

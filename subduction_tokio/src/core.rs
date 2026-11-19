@@ -17,7 +17,9 @@ use subduction_core::{
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
     storage::{mutation::MutationBarrier, traits::Storage},
-    subduction::{AddError, AddOptions, Batch, Subduction, builder::SubductionBuilder},
+    subduction::{
+        AddError, AddOptions, Batch, FirstConnectionAttempt, Subduction, builder::SubductionBuilder,
+    },
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
     watch::WatchStream,
@@ -45,7 +47,8 @@ pub(crate) trait Core: Send + Sync {
     fn shutdown(&self);
     fn notify_policy_changed(&self, id: SedimentreeId);
     fn mutation_barrier(&self, ids: Option<&[SedimentreeId]>) -> MutationBarrier;
-    fn load_and_watch(&self, id: SedimentreeId) -> WatchStream;
+    fn load_and_watch(&self, id: SedimentreeId, lookup: bool) -> WatchStream;
+    fn begin_first_connection_attempt(&self) -> Option<FirstConnectionAttempt>;
     fn add(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>>;
     fn remove(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>>;
     fn add_records(
@@ -89,8 +92,15 @@ where
     fn notify_policy_changed(&self, id: SedimentreeId) {
         self.0.notify_policy_changed(id);
     }
-    fn load_and_watch(&self, id: SedimentreeId) -> WatchStream {
-        self.0.load_and_watch(id)
+    fn load_and_watch(&self, id: SedimentreeId, lookup: bool) -> WatchStream {
+        if lookup {
+            self.0.load_and_watch_lookup(id)
+        } else {
+            self.0.load_and_watch(id)
+        }
+    }
+    fn begin_first_connection_attempt(&self) -> Option<FirstConnectionAttempt> {
+        self.0.begin_first_connection_attempt()
     }
     fn add(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move {
