@@ -34,7 +34,7 @@ const unsubscribe = dial.subscribe(status => { status.peerId?.toLowerCase(); });
 dial.retryNow();
 unsubscribe();
 void dial.close();
-const watch: WatchStream = node.loadAndWatch(id, { signal: new AbortController().signal, lookup: true });
+const watch: WatchStream = node.loadAndWatch(id, { signal: new AbortController().signal, lookup: true, events: true });
 watch.stopLookup();
 const stream: AsyncIterable<WatchEvent> = watch;
 async function read() {
@@ -44,6 +44,8 @@ async function read() {
             case 'peerStates': case 'rescanRequired': break;
             case 'lookupLocal': case 'lookupReady': event.heads.map(h => h.toLowerCase()); break;
             case 'lookupSettled': event.peers.map(p => p.outcome); break;
+            case 'remoteHeads': event.peerId.toLowerCase(); break;
+            case 'ephemeral': event.payload.slice(); break;
             default: { const exhaustive: never = event; void exhaustive; }
         }
         if (event.type === 'commit') event.metadata.head.toLowerCase();

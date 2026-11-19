@@ -21,6 +21,7 @@ use subduction_core::{
     handler::{Handler, sync::SyncHandler},
     peer::id::PeerId,
     remote_heads::{RemoteHeads, RemoteHeadsNotifier},
+    spawn::Spawn,
     subduction::error::{IoError, ListenError},
     transport::message::MessageTransport,
 };
@@ -182,6 +183,7 @@ pub(crate) struct WasmComposedHandler {
     sync: WasmSyncHandler,
     ephemeral: WasmEphemeralHandler,
     keyhive: WasmKeyhiveHandler,
+    spawner: WasmSpawn,
 }
 
 impl core::fmt::Debug for WasmComposedHandler {
@@ -196,11 +198,13 @@ impl WasmComposedHandler {
         sync: WasmSyncHandler,
         ephemeral: WasmEphemeralHandler,
         keyhive: WasmKeyhiveHandler,
+        spawner: WasmSpawn,
     ) -> Self {
         Self {
             sync,
             ephemeral,
             keyhive,
+            spawner,
         }
     }
 }
@@ -262,7 +266,8 @@ impl Handler<Local, WasmConn> for WasmComposedHandler {
 
     fn on_connection_ready(&self, peer: PeerId) -> Option<LocalBoxFuture<'_, ()>> {
         Some(Box::pin(async move {
-            self.ephemeral.subscribe_peer(peer).await;
+            let ephemeral = self.ephemeral.clone();
+            self.spawner.spawn(Box::pin(async move { ephemeral.subscribe_peer(peer).await }));
             if let Some(keyhive) = &self.keyhive.builtin
                 && let Err(error) = keyhive.add_peer(peer).await
             {
