@@ -100,9 +100,8 @@ use crate::{
     spawn::Spawn,
     storage::{
         fetcher::Fetcher,
-        mutation::{MutationError, Request, SpawnWorker, Submission},
+        mutation::{MutationError, MutationInbox, Queued, SpawnWorker, Submission},
         powerbox::StoragePowerbox,
-        putter::Putter,
         state::{StorageState, cache::Resident},
         traits::Storage,
     },
@@ -1027,7 +1026,12 @@ where
             }
         };
         let coordination = self.storage.state.tree(id);
-        let epoch = coordination.epoch();
+        let epoch = self
+            .storage
+            .state
+            .admission
+            .unless_deleting(id, || coordination.epoch())
+            .ok_or(IoError::Load(LoadError::Deleted))?;
         let stopped = async {
             let closed = coordination.wait_closed();
             let deleted = epoch.wait_retired();
@@ -1060,19 +1064,26 @@ where
     /// # Errors
     ///
     /// * [`IoError`] if a storage or network error occurs.
-    pub async fn remove_sedimentree(
+    pub fn remove_sedimentree(
         &self,
         id: SedimentreeId,
-    ) -> Result<(), IoError<Async, E::Storage, Conn, Hdl::Message>> {
-        // Delete independently of residency. Invalidation and registration
-        // removal belong to the owned mutation, not its cancellable waiter.
-        self.storage
-            .local_destroyer(id)
-            .delete_tree()
-            .await
-            .map_err(IoError::from)?;
-
-        Ok(())
+    ) -> impl core::future::Future<
+        Output = Result<(), IoError<Async, E::Storage, Conn, Hdl::Message>>,
+    > + use<Async, E, Conn, Hdl, Metric> {
+        use crate::storage::mutation::{Operation, Request};
+        let result = self.storage.submission.submit(
+            self.storage.local_fetcher(id),
+            Request::Ready(Operation::DeleteTree),
+        );
+        self.forwarding.remove(id);
+        async move {
+            result
+                .recv()
+                .await
+                .unwrap_or(Err(MutationError::Closed))
+                .map(|_| ())
+                .map_err(IoError::from)
+        }
     }
 
     /// Push `ingested` items for `id` to every subscriber that is authorized
@@ -1119,84 +1130,31 @@ where
 
     // ── Batch / Bulk Ingestion ──────────────────────────────────────────
 
-    /// Persist local records. A built record paired with its blob converts
-    /// to a one-record batch. An empty batch is a no-op.
+    /// Admit a local write synchronously and return its durability future.
     ///
-    /// [`WriteSync::Forward`] schedules best-effort pushes and upstream
-    /// reconciliation after persistence, without waiting for authorization
-    /// or delivery. Use explicit sync when a per-peer result is needed, and
-    /// [`Self::commit_depth`] to check for fragment boundaries.
+    /// An ordinary empty batch is a no-op. For a nonempty batch, the node owns
+    /// signing and persistence even if the returned future is dropped. With
+    /// [`WriteSync::Forward`], success includes scheduling, not waiting for
+    /// policy checks, sends, replies, or remote durability. Use explicit sync
+    /// for a finite per-peer result and [`Self::commit_depth`] to check whether
+    /// a commit falls on a fragment boundary.
     ///
     /// # Errors
-    /// Returns an input or storage error. Nontransactional storage can
-    /// persist some items before reporting an error.
+    /// Returns an input, persistence, or lifecycle error. A conditional add
+    /// rejects an empty batch or an existing tree without forwarding anything.
     #[allow(clippy::type_complexity)]
-    pub async fn add(
+    pub fn add(
         self: &Arc<Self>,
         id: SedimentreeId,
         batch: impl Into<Batch>,
         options: AddOptions,
-    ) -> Result<(), AddError<E::StorageError>>
+    ) -> Async::Future<'static, Result<(), AddError<<E::Storage as Storage<Async>>::Error>>>
     where
         'a: 'static,
+        <E::Storage as Storage<Async>>::Error: 'static,
         Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
     {
-        let batch = batch.into();
-        let AddOptions { sync, if_absent } = options;
-        if batch.is_empty() {
-            return if if_absent {
-                Err(AddError::EmptyBatch)
-            } else {
-                Ok(())
-            };
-        }
-        if !batch.belongs_to(id) {
-            return Err(AddError::WrongTree);
-        }
-
-        let records = (sync == WriteSync::Forward)
-            .then(|| batch.forwarding_records())
-            .flatten();
-        let mut commits = Vec::with_capacity(batch.commits.len());
-        let mut fragments = Vec::with_capacity(batch.fragments.len());
-        for (commit, blob) in batch.commits {
-            commits.push(VerifiedMeta::new(
-                Signed::seal::<Async, _>(&self.signer, commit).await,
-                blob,
-            )?);
-        }
-        for (fragment, blob) in batch.fragments {
-            fragments.push(VerifiedMeta::new(
-                Signed::seal::<Async, _>(&self.signer, fragment).await,
-                blob,
-            )?);
-        }
-        let putter = self.storage.local_putter(id);
-        match (if_absent, commits.len(), fragments.len()) {
-            (false, 1, 0) => {
-                if let Some(item) = commits.pop() {
-                    self.insert_commit_locally(&putter, item).await?;
-                }
-            }
-            (false, 0, 1) => {
-                if let Some(item) = fragments.pop() {
-                    self.insert_fragment_locally(&putter, item).await?;
-                }
-            }
-            _ => {
-                let stored = putter
-                    .save_batch_inner(commits, fragments, if_absent)
-                    .await?;
-                if if_absent && stored == 0 {
-                    return Err(AddError::AlreadyExists);
-                }
-            }
-        }
-        self.minimize_tree(id).await;
-        if let Some(records) = records {
-            self.schedule_forwarding(id, Some(records));
-        }
-        Ok(())
+        Async::submit_local_write(self.clone(), id, batch.into(), options)
     }
 
     /// Handle receiving a batch sync response from a peer.
@@ -2297,40 +2255,6 @@ where
         })
     }
 
-    /// Insert a commit locally, persisting to storage before updating in-memory state.
-    ///
-    /// Storage writes happen first for cancel safety: if the future is
-    /// dropped between the storage write and the in-memory update,
-    /// [`hydrate`](Self::hydrate) will rebuild correctly from storage.
-    /// Content-addressed storage makes the writes idempotent, so
-    /// duplicates are harmless (just a redundant I/O round-trip).
-    ///
-    /// # Errors
-    ///
-    /// Returns a storage error if persistence fails.
-    async fn insert_commit_locally(
-        &self,
-        putter: &Putter<Async, E::Storage>,
-        verified_meta: VerifiedMeta<LooseCommit>,
-    ) -> Result<bool, MutationError<E::StorageError>> {
-        ingest::insert_commit_locally(&self.minimized_tree_store, putter, verified_meta).await
-    }
-
-    /// Insert a fragment locally, persisting to storage before updating in-memory state.
-    ///
-    /// See [`insert_commit_locally`](Self::insert_commit_locally) for cancel safety rationale.
-    ///
-    /// # Errors
-    ///
-    /// Returns a storage error if persistence fails.
-    async fn insert_fragment_locally(
-        &self,
-        putter: &Putter<Async, E::Storage>,
-        verified_meta: VerifiedMeta<Fragment>,
-    ) -> Result<bool, MutationError<E::StorageError>> {
-        ingest::insert_fragment_locally(&self.minimized_tree_store, putter, verified_meta).await
-    }
-
     /// Re-minimize a sedimentree in the minimized tree store.
     ///
     /// Prunes dominated fragments and loose commits covered by fragments,
@@ -3103,74 +3027,18 @@ impl<Async: FutureForm, Store, Policy, Trees> StorageTasks<Store, Policy, Trees>
         minimized_tree_store: Trees,
         spawner: Sp,
     ) -> StoragePowerbox<Store, Policy, Self> {
-        let (requests, inbox) = async_channel::unbounded::<Request<Self, Store>>();
+        let (requests, inbox) = async_channel::unbounded::<Queued<Self, Store>>();
+        let inbox = MutationInbox(inbox);
         let state = Arc::<StorageState>::default();
         let shutdown = state.clone();
         let task_spawner = spawner.clone();
-        // The worker owns the store, so a `Local` store need not be `Send`. It
-        // ends when the node shuts down, after starting every request already
-        // admitted, so it never keeps a runtime or a task set alive.
+        // The worker keeps the tree store and locally owned futures on the
+        // existing runtime; Local storage adapters need not implement Send.
         let worker = Async::from_future(async move {
-            let start = |request: Request<Async, Store>| {
-                let Request {
-                    fetcher,
-                    operation,
-                    mut admitted,
-                    tracked,
-                    reply,
-                } = request;
-                let minimized_tree_store = minimized_tree_store.clone();
-                let _task = task_spawner.spawn(Async::from_future(async move {
-                    if !admitted.turn().await {
-                        drop(reply.try_send(Err(MutationError::Closed)));
-                        return;
-                    }
-                    let condition = if operation.requires_absent() {
-                        fetcher.contains_sedimentree_id().await
-                    } else {
-                        Ok(false)
-                    };
-                    if matches!(condition, Ok(true)) {
-                        tracked.skip();
-                        drop(reply.try_send(Ok(0)));
-                        admitted.settle(None);
-                        return;
-                    }
-                    let conditional = operation.requires_absent();
-                    let update = operation.update();
-                    // Avoid notification clones when nobody observes this tree.
-                    // A watcher joining mid-write waits for settlement, then scans.
-                    let items = if tracked.observed() {
-                        operation.items()
-                    } else {
-                        None
-                    };
-                    let result = tracked
-                        .persist(
-                            &minimized_tree_store,
-                            async {
-                                condition?;
-                                let result = operation
-                                    .persist::<Async, Store>(
-                                        fetcher.storage(),
-                                        fetcher.sedimentree_id(),
-                                    )
-                                    .await?;
-                                Ok(if conditional { result.max(1) } else { result })
-                            },
-                            update,
-                            items,
-                        )
-                        .await
-                        .map_err(MutationError::Storage);
-                    let error = result
-                        .as_ref()
-                        .err()
-                        .map(alloc::string::ToString::to_string);
-                    admitted.wait_to_acknowledge().await;
-                    drop(reply.try_send(result));
-                    admitted.settle(error);
-                }));
+            let start = |queued: Queued<Async, Store>| {
+                let _task = task_spawner.spawn(Async::from_future(
+                    queued.execute(minimized_tree_store.clone()),
+                ));
             };
             loop {
                 let received = core::pin::pin!(inbox.recv());
@@ -3180,6 +3048,7 @@ impl<Async: FutureForm, Store, Policy, Trees> StorageTasks<Store, Policy, Trees>
                     Either::Left((Err(_), _)) | Either::Right(_) => break,
                 }
             }
+            inbox.close();
             while let Ok(request) = inbox.try_recv() {
                 start(request);
             }
@@ -3193,6 +3062,36 @@ impl<Async: FutureForm, Store, Policy, Trees> StorageTasks<Store, Policy, Trees>
             state,
             Submission::new(requests, worker, spawn),
         )
+    }
+}
+
+// The incremental storage path retains cold-cache validation and registers
+// an ID only once the record is durable. Conditional adds always use the
+// exclusive batch lane, even when the batch contains just one record.
+enum LocalWrite {
+    Commit(LooseCommit, Blob),
+    Fragment(Fragment, Blob),
+    Batch(Batch),
+}
+
+impl LocalWrite {
+    fn from_batch(mut batch: Batch, if_absent: bool) -> Self {
+        if !if_absent {
+            match (batch.commits.len(), batch.fragments.len()) {
+                (1, 0) => {
+                    if let Some((commit, blob)) = batch.commits.pop() {
+                        return Self::Commit(commit, blob);
+                    }
+                }
+                (0, 1) => {
+                    if let Some((fragment, blob)) = batch.fragments.pop() {
+                        return Self::Fragment(fragment, blob);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self::Batch(batch)
     }
 }
 
@@ -3224,6 +3123,19 @@ pub trait NodeTasks<
     fn forwarding_task(
         node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
     ) -> Self::Future<'static, ()>
+    where
+        'a: 'static,
+        ManagedConnection<Conn, Self, E::Timer>:
+            ManagedCall<Self, WireMsg, SendError = <Conn as Connection<Self, WireMsg>>::SendError>;
+
+    /// Submit signing and persistence before returning the completion future.
+    #[allow(clippy::type_complexity)]
+    fn submit_local_write(
+        node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
+        id: SedimentreeId,
+        batch: Batch,
+        options: AddOptions,
+    ) -> Self::Future<'static, Result<(), AddError<<E::Storage as Storage<Self>>::Error>>>
     where
         'a: 'static,
         ManagedConnection<Conn, Self, E::Timer>:
@@ -3336,6 +3248,119 @@ where
     Hdl::HandlerError: Into<ListenError<Async, E::Storage, Conn, WireMsg>>,
     WireMsg: Encode + Decode + Clone + Send + Debug + From<SyncMessage> + 'static,
 {
+    fn submit_local_write(
+        node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
+        id: SedimentreeId,
+        batch: Batch,
+        options: AddOptions,
+    ) -> Self::Future<'static, Result<(), AddError<<E::Storage as Storage<Self>>::Error>>>
+    where
+        'a: 'static,
+        ManagedConnection<Conn, Self, E::Timer>:
+            ManagedCall<Self, WireMsg, SendError = <Conn as Connection<Self, WireMsg>>::SendError>,
+    {
+        use crate::storage::mutation::{Operation, Request};
+        let AddOptions { sync, if_absent } = options;
+        if batch.is_empty() {
+            let result = if if_absent {
+                Err(AddError::EmptyBatch)
+            } else {
+                Ok(())
+            };
+            return Async::from_future(core::future::ready(result));
+        }
+        if !batch.belongs_to(id) {
+            return Async::from_future(core::future::ready(Err(AddError::WrongTree)));
+        }
+        let records = if sync == WriteSync::Forward {
+            batch.forwarding_records()
+        } else {
+            None
+        };
+        let write = LocalWrite::from_batch(batch, if_absent);
+        let signer = node.clone();
+        let fetcher = node.storage.local_fetcher(id);
+        let reader = fetcher.clone();
+        let work = Async::from_future(async move {
+            // Sign the entire batch before its single storage call.
+            if matches!(&write, LocalWrite::Commit(..) | LocalWrite::Fragment(..)) {
+                // Preserve cold-write verification and prime the cache before
+                // tracking our own save (the read waits for active saves).
+                ingest::read_cached(&signer.minimized_tree_store, &reader, |_| ()).await?;
+            }
+            let signer = &signer.signer;
+            Ok(match write {
+                LocalWrite::Commit(commit, blob) => Operation::Commit(
+                    VerifiedMeta::new(Signed::seal::<Async, _>(signer, commit).await, blob)
+                        .map_err(MutationError::BlobMismatch)?,
+                ),
+                LocalWrite::Fragment(fragment, blob) => Operation::Fragment(
+                    VerifiedMeta::new(Signed::seal::<Async, _>(signer, fragment).await, blob)
+                        .map_err(MutationError::BlobMismatch)?,
+                ),
+                LocalWrite::Batch(Batch { commits, fragments }) => {
+                    let mut signed_commits = Vec::with_capacity(commits.len());
+                    for (commit, blob) in commits {
+                        signed_commits.push(
+                            VerifiedMeta::new(Signed::seal::<Async, _>(signer, commit).await, blob)
+                                .map_err(MutationError::BlobMismatch)?,
+                        );
+                    }
+                    let mut signed_fragments = Vec::with_capacity(fragments.len());
+                    for (fragment, blob) in fragments {
+                        signed_fragments.push(
+                            VerifiedMeta::new(
+                                Signed::seal::<Async, _>(signer, fragment).await,
+                                blob,
+                            )
+                            .map_err(MutationError::BlobMismatch)?,
+                        );
+                    }
+                    Operation::Batch {
+                        commits: signed_commits,
+                        fragments: signed_fragments,
+                        if_absent,
+                    }
+                }
+            })
+        });
+        let coordination = fetcher.coordination().clone();
+        let epoch = coordination.epoch();
+        let hub = node.clone();
+        let committed = Async::from_future(async move {
+            if !epoch.retired() {
+                hub.minimize_tree(id).await;
+            }
+            if let Some(records) = records
+                && coordination.in_epoch(&epoch, || hub.forwarding.schedule(id, Some(records)))
+                    == Some(true)
+            {
+                hub.spawner.spawn(Async::forwarding_task(hub.clone()));
+            }
+        });
+        let result = node.storage.submission.submit(
+            fetcher,
+            Request::Prepare {
+                exclusive: if_absent,
+                work,
+                committed,
+            },
+        );
+        Async::from_future(async move {
+            let stored = match result.recv().await.unwrap_or(Err(MutationError::Closed)) {
+                Err(MutationError::BlobMismatch(error)) => {
+                    return Err(AddError::BlobMismatch(error));
+                }
+                outcome => outcome?,
+            };
+            if if_absent && stored == 0 {
+                Err(AddError::AlreadyExists)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
     fn forwarding_task(
         node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
     ) -> Self::Future<'static, ()>
@@ -3390,10 +3415,15 @@ where
         ManagedConnection<Conn, Self, E::Timer>:
             ManagedCall<Self, WireMsg, SendError = <Conn as Connection<Self, WireMsg>>::SendError>,
     {
-        let watch = node.storage.state.watch(id);
-        let epoch = watch.epoch.clone();
+        let watch = node.storage.state.watch_unless_deleting(id);
         let fetcher = node.storage.local_fetcher(id);
         let (sender, receiver) = async_channel::bounded(1);
+        let Some(watch) = watch else {
+            let (abort, _) = AbortHandle::new_pair();
+            drop(sender.try_send(Err(crate::watch::LoadError::Deleted)));
+            return crate::watch::WatchStream::new(receiver, abort, Arc::default());
+        };
+        let epoch = watch.epoch.clone();
         let spawner = node.spawner.clone();
         let terminal = Arc::new(spin::Mutex::new(None));
         let driver_terminal = terminal.clone();

@@ -122,6 +122,38 @@ test('a native flush captures scoped in-flight storage failures only once', asyn
     } finally { release(); }
 });
 
+test('flush, delete and close capture a valid call even while its signer is stalled', async t => {
+    const tree = id(91);
+    const signer = createMemorySigner();
+    const storage = createMemoryStorage();
+    const { promise: signing, resolve: entered } = Promise.withResolvers();
+    const { promise: gate, resolve: release } = Promise.withResolvers();
+    const n = node(t, { storage, signer: {
+        verifyingKey: () => signer.verifyingKey(),
+        sign: async bytes => { entered(); await gate; return signer.sign(bytes); },
+    } });
+    const watch = n.loadAndWatch(tree);
+    assert.deepEqual((await watch.next()).value, { type: 'storageChecked' });
+    const write = n.add(tree, { commits: [input()] });
+    const flush = n.flush([tree]);
+    const deleting = n.removeSedimentree(tree);
+    try {
+        await deadline(signing);
+        await assert.rejects(watch.next(), error => error.name === 'DocumentDeletedError');
+        await assert.rejects(n.add(tree, { commits: [input(4)] }), error => error.name === 'DocumentDeletedError');
+        assert.deepEqual(await n.flush([id(92)]), []);
+        const closing = n.close();
+        const sentinel = Symbol();
+        for (const pending of [flush, deleting, closing]) {
+            assert.equal(await Promise.race([pending, Promise.resolve(sentinel)]), sentinel);
+        }
+        release();
+        await deadline(Promise.all([write, deleting, closing]));
+        assert.deepEqual(await flush, []);
+        assert.equal(await storage.loadCommit(tree, id(2)) ?? null, null);
+    } finally { release(); watch.close(); }
+});
+
 test('arguments are captured before any async work and frozen input is optional', async t => {
     const n = node(t);
     const commit = input();
@@ -177,6 +209,7 @@ test('built records validate metadata and tree identity in the same batch API', 
     await other.add(id(1), { commits: [{ metadata, blob }] });
     assert.deepEqual(await other.getHeads(id(1)), [id(2)]);
     await other.add(id(1), {});
+    await assert.rejects(other.add(id(1), {}, { ifAbsent: true }), /nonempty batch/);
 });
 
 test('callback storage failures retain their cause and corrupt blobs are rejected', async t => {

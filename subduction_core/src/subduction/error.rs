@@ -94,8 +94,15 @@ where
     fn from(error: crate::storage::mutation::MutationError<Store::Error>) -> Self {
         match error {
             crate::storage::mutation::MutationError::Storage(error) => Self::Storage(error),
+            crate::storage::mutation::MutationError::BlobMismatch(error) => {
+                Self::BlobMismatch(error)
+            }
+            crate::storage::mutation::MutationError::Earlier(message) => {
+                Self::Load(crate::watch::LoadError::Operation(message))
+            }
             crate::storage::mutation::MutationError::Closed
-            | crate::storage::mutation::MutationError::Superseded => Self::StorageInterrupted,
+            | crate::storage::mutation::MutationError::Superseded
+            | crate::storage::mutation::MutationError::Deleting => Self::StorageInterrupted,
         }
     }
 }
