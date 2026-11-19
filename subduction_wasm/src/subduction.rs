@@ -597,21 +597,18 @@ impl Node {
             policy,
         )
     }
-    /// Persist a local write without waiting for peers.
-    pub async fn add(
+    /// Admit and observe a local write without waiting for peers.
+    pub fn add<B: Into<Batch>>(
         &self,
         id: SedimentreeId,
-        batch: impl Into<Batch>,
+        batch: B,
         options: AddOptions,
-    ) -> Result<(), JsValue> {
-        self.runtime
-            .run::<_, JsValue>(async {
-                self.core
-                    .add(id, batch, options)
-                    .await
-                    .map_err(|error| api::add_error(&error))
-            })
-            .await
+    ) -> impl core::future::Future<Output = Result<(), JsValue>> + use<B> {
+        let result = self
+            .runtime
+            .ensure_open()
+            .map(|()| self.core.add(id, batch, options));
+        async move { result?.await.map_err(|error| api::add_error(&error)) }
     }
     /// Sync one tree with a peer, preserving the core result and error identities.
     pub async fn sync_with_peer(

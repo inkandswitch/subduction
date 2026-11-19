@@ -1,5 +1,7 @@
 //! The unified local write API keeps persistence and forwarding independent.
 
+use std::collections::BTreeSet;
+
 use sedimentree_core::{
     blob::Blob,
     id::SedimentreeId,
@@ -7,7 +9,7 @@ use sedimentree_core::{
 };
 use subduction_core::{
     connection::test_utils::new_test_subduction,
-    subduction::{AddError, AddOptions, Batch},
+    subduction::{AddError, AddOptions, Batch, WriteSync},
 };
 use testresult::TestResult;
 
@@ -22,7 +24,7 @@ fn commit(
         LooseCommit::new(
             tree,
             CommitId::new([head; 32]),
-            std::collections::BTreeSet::new(),
+            BTreeSet::new(),
             blob.meta(),
         )?,
         blob,
@@ -30,11 +32,43 @@ fn commit(
 }
 
 #[tokio::test]
-async fn empty_batch_is_a_noop_and_does_not_create_a_tree() -> TestResult {
+async fn empty_batch_is_a_noop_but_cannot_create_a_tree() -> TestResult {
     let (node, _, _) = new_test_subduction();
     node.add(TREE, Batch::default(), AddOptions::default())
         .await?;
+    assert!(matches!(
+        node.add(
+            TREE,
+            Batch::default(),
+            AddOptions {
+                if_absent: true,
+                sync: WriteSync::Forward
+            }
+        )
+        .await,
+        Err(AddError::EmptyBatch)
+    ));
     assert!(node.get_blobs(TREE).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn conditional_adds_share_an_exclusive_lane() -> TestResult {
+    let (node, _, _) = new_test_subduction();
+    let options = AddOptions {
+        if_absent: true,
+        sync: WriteSync::Forward,
+    };
+    let first = node.add(TREE, commit(TREE, 1)?, options);
+    let second = node.add(TREE, commit(TREE, 2)?, options);
+    let barrier = node.mutation_barrier(Some(&[TREE]));
+    first.await?;
+    assert!(matches!(second.await, Err(AddError::AlreadyExists)));
+    assert!(barrier.wait().await.is_empty());
+    assert_eq!(
+        node.get_blobs(TREE).await?,
+        Some(nonempty::NonEmpty::singleton(Blob::new(vec![1])))
+    );
     Ok(())
 }
 

@@ -19,5 +19,5 @@ pub trait HasStorage<Async: FutureForm> {
     ///
     /// The bounds mirror [`Storage::Error`]: an equality bound does not carry
     /// the target's bounds over. Keep the two in sync.
-    type StorageError: Error;
+    type StorageError: Error + 'static;
 }
