@@ -17,6 +17,7 @@ use crate::{
         JsPolicy,
         ephemeral::{JsEphemeralPolicy, make_open_ephemeral_policy},
         make_open_policy,
+        signals::{JsPolicySignals, PolicyWatch, make_policy_signals},
     },
     remote_heads::JsRemoteHeadsObserver,
     runtime::{CLOSE_TIMEOUT, ManagedTransport, Runtime, TransportLease},
@@ -111,6 +112,7 @@ fn date_now_micros_seed() -> u64 {
 /// Async methods run under the same close/cancellation guard as the public API.
 /// Already-started JS storage promises are not rolled back by cancellation.
 pub struct Node {
+    policy_signals: Option<JsPolicySignals>,
     core: Arc<NodeCore>,
     js_storage: JsValue,
     ephemeral_handler: NodeEphemeral,
@@ -155,7 +157,12 @@ impl Node {
             Some(n) if n > 0 => n as usize,
             _ => WASM_DEFAULT_MAX_RESIDENT_TREES,
         };
-        let policy = opts.policy().unwrap_or_else(make_open_policy);
+        let policy_signals = opts.sync_policy().map(make_policy_signals);
+        let policy = if let Some(signals) = &policy_signals {
+            signals.storage(opts.policy().map_or(JsValue::UNDEFINED, JsValue::from))
+        } else {
+            opts.policy().unwrap_or_else(make_open_policy)
+        };
 
         let runtime = Runtime::default();
         let spawner = runtime.spawner();
@@ -186,9 +193,15 @@ impl Node {
         // Not required: receivers reset their marks on each new connection.
         // Kept until the seeding is removed across the workspace.
         .with_send_counter(PeerCounter::with_seed(date_now_micros_seed));
-        let eph_policy = opts
-            .ephemeral_policy()
-            .unwrap_or_else(make_open_ephemeral_policy);
+        let eph_policy = if let Some(signals) = &policy_signals {
+            signals.ephemeral(
+                opts.ephemeral_policy()
+                    .map_or(JsValue::UNDEFINED, JsValue::from),
+            )
+        } else {
+            opts.ephemeral_policy()
+                .unwrap_or_else(make_open_ephemeral_policy)
+        };
         let (ephemeral_handler, ephemeral_rx) = EphemeralHandler::new(
             connections.view(),
             eph_policy,
@@ -254,6 +267,7 @@ impl Node {
             .boxed_local(),
         );
         Ok(Self {
+            policy_signals,
             core,
             js_storage,
             ephemeral_handler: ephemeral_for_node,
@@ -275,6 +289,9 @@ impl Node {
     fn start_close(&self) {
         self.ephemeral_task.abort();
         self.runtime.close(|| self.core.shutdown(), CLOSE_TIMEOUT);
+        if let Some(signals) = &self.policy_signals {
+            signals.dispose();
+        }
     }
     /// Start bounded shutdown immediately, sharing its completion across callers.
     pub fn close(&self) -> js_sys::Promise {
@@ -536,7 +553,25 @@ impl Node {
     ) -> Result<crate::stored::JsStoredUpdates, JsValue> {
         self.runtime.ensure_open()?;
         let signal = crate::stored::signal(options)?;
-        crate::stored::wrap(self.core.load_and_watch(*id), self.runtime.clone(), signal)
+        let policy = self.policy_signals.as_ref().map(|signals| {
+            let core = Arc::downgrade(&self.core);
+            let tree = *id;
+            PolicyWatch::new(
+                signals,
+                sedimentree_wasm::pojo::hex(id.as_bytes()),
+                move || {
+                    if let Some(core) = core.upgrade() {
+                        core.notify_policy_changed(tree);
+                    }
+                },
+            )
+        });
+        crate::stored::wrap(
+            self.core.load_and_watch(*id),
+            self.runtime.clone(),
+            signal,
+            policy,
+        )
     }
     /// Persist a local write without waiting for peers.
     pub async fn add(
@@ -797,6 +832,8 @@ extern "C" {
     fn max_resident_trees(this: &JsSubductionOptions) -> Option<u32>;
     #[wasm_bindgen(method, getter)]
     fn policy(this: &JsSubductionOptions) -> Option<JsPolicy>;
+    #[wasm_bindgen(method, getter, js_name = syncPolicy)]
+    fn sync_policy(this: &JsSubductionOptions) -> Option<js_sys::Function>;
     #[wasm_bindgen(method, getter, js_name = ephemeralPolicy)]
     fn ephemeral_policy(this: &JsSubductionOptions) -> Option<JsEphemeralPolicy>;
     #[wasm_bindgen(method, getter, js_name = onRemoteHeads)]
