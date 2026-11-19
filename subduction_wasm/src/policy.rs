@@ -12,6 +12,7 @@
 //! rejected promise) denies the operation; resolving allows it.
 
 pub mod ephemeral;
+pub(crate) mod signals;
 
 use alloc::{collections::BTreeSet, format, string::String, vec::Vec};
 

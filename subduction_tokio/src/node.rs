@@ -423,6 +423,18 @@ impl NodeHandle {
         self.operation(move |core| Box::pin(async move { core.blobs(id).await }))
             .await
     }
+    /// Reconsider automatic synchronization for an open document.
+    /// # Errors
+    /// Returns a lifecycle error if admission is closed.
+    pub async fn notify_policy_changed(&self, id: SedimentreeId) -> Result<(), Error> {
+        self.operation(move |core| {
+            Box::pin(async move {
+                core.notify_policy_changed(id);
+                Ok(())
+            })
+        })
+        .await
+    }
     /// Load local contents, then sync and subscribe on current and future
     /// connections, including reconnects. Local replay and writes work offline.
     /// Missing data or peers do not end the stream. Attempts run concurrently
