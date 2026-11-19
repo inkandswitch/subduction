@@ -17,7 +17,7 @@ use sedimentree_core::{
     sedimentree::FingerprintSummary,
 };
 
-use super::{dial, error::AddConnectionError};
+use super::{dial, error::AddConnectionError, startup::Startup};
 use crate::{
     authenticated::Authenticated,
     connection::{
@@ -87,6 +87,7 @@ impl<C: Clone, F: FutureForm> DetachedLink<C, F> {
 #[derive(Debug)]
 pub struct LinkRegistry<C: Clone, F: FutureForm> {
     inner: Arc<Mutex<Registry<C, F>>>,
+    pub(super) startup: Arc<Startup>,
     changes: Arc<Event>,
     // Shutdown can seal admission synchronously while first-link bookkeeping is parked.
     sealed: AtomicBool,
@@ -137,13 +138,16 @@ impl<C: Clone, F: FutureForm> Clone for LinkView<C, F> {
 
 impl<C: Clone, F: FutureForm> Default for LinkRegistry<C, F> {
     fn default() -> Self {
+        let startup = Arc::new(Startup::default());
         let changes = Arc::new(Event::new());
         Self {
             inner: Arc::new(Mutex::new(Registry {
                 by_peer: Map::new(),
                 next: 0,
+                startup: startup.clone(),
                 changes: changes.clone(),
             })),
+            startup,
             changes,
             sealed: AtomicBool::new(false),
         }
@@ -387,6 +391,7 @@ impl<C: Clone + PartialEq, F: FutureForm> LinkRegistry<C, F> {
 struct Registry<C: Clone, F: FutureForm> {
     by_peer: Map<PeerId, Vec<Arc<Link<C, F>>>>,
     next: u64,
+    startup: Arc<Startup>,
     changes: Arc<Event>,
 }
 
@@ -429,6 +434,7 @@ impl<C: Clone, F: FutureForm> Registry<C, F> {
             mux: Arc::new(Multiplexer::new(peer)),
             reader,
         });
+        self.startup.connections_changing();
         self.by_peer.entry(peer).or_default().push(link.clone());
         self.changed();
         (link, registration)
@@ -443,6 +449,7 @@ impl<C: Clone, F: FutureForm> Registry<C, F> {
     ) -> Option<(bool, DetachedLink<C, F>)> {
         let links = self.by_peer.get_mut(peer)?;
         let index = links.iter().position(|l| l.id == id)?;
+        self.startup.connections_changing();
         let link = links.remove(index);
         let last = links.is_empty();
         if last {
@@ -459,6 +466,10 @@ impl<C: Clone, F: FutureForm> Registry<C, F> {
     }
 
     fn remove_peer(&mut self, peer: &PeerId) -> Vec<DetachedLink<C, F>> {
+        if !self.by_peer.contains_key(peer) {
+            return Vec::new();
+        }
+        self.startup.connections_changing();
         let links = self.by_peer.remove(peer).unwrap_or_default();
         for link in &links {
             if let Some(dial) = &link.origin {
@@ -476,6 +487,7 @@ impl<C: Clone, F: FutureForm> Registry<C, F> {
     }
 
     fn drain(&mut self) -> Map<PeerId, Vec<DetachedLink<C, F>>> {
+        self.startup.connections_changing();
         let links = core::mem::take(&mut self.by_peer);
         for link in links.values().flatten() {
             link.reader.abort();

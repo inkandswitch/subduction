@@ -387,6 +387,7 @@ impl NodeHandle {
             expected,
             retry: None,
             rediscover: false,
+            first: None,
         }
     }
     /// Subscribe to bounded events. Handle status remains available after event lag.
@@ -462,7 +463,20 @@ impl NodeHandle {
         &self,
         id: SedimentreeId,
     ) -> Result<subduction_core::watch::WatchStream, Error> {
-        self.operation(move |core| Box::pin(async move { Ok(core.load_and_watch(id)) }))
+        self.operation(move |core| Box::pin(async move { Ok(core.load_and_watch(id, false)) }))
+            .await
+    }
+
+    /// Watch a document with local, ready and settled lookup markers. Build all
+    /// expected [`Connect::initial`] attempts before opening a lookup.
+    ///
+    /// # Errors
+    /// Returns a lifecycle error if admission is closed.
+    pub async fn load_and_watch_lookup(
+        &self,
+        id: SedimentreeId,
+    ) -> Result<subduction_core::watch::WatchStream, Error> {
+        self.operation(move |core| Box::pin(async move { Ok(core.load_and_watch(id, true)) }))
             .await
     }
 
@@ -593,6 +607,7 @@ pub struct Connect {
     expected: Audience,
     retry: Option<ReconnectPolicy>,
     rediscover: bool,
+    first: Option<subduction_core::subduction::FirstConnectionAttempt>,
 }
 impl fmt::Debug for Connect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -603,6 +618,23 @@ impl fmt::Debug for Connect {
     }
 }
 impl Connect {
+    /// Count this connector's first attempt in startup readiness. Register it
+    /// now, before polling the connector or opening a lookup. Dropping an
+    /// unstarted connector settles the attempt, as do failure and cancellation.
+    pub fn initial(mut self) -> Self {
+        if self.first.is_none() && !self.handle.inner.stop.is_cancelled() {
+            self.first = self
+                .handle
+                .inner
+                .admission
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .core
+                .as_ref()
+                .and_then(|core| core.begin_first_connection_attempt());
+        }
+        self
+    }
     /// Enable automatic replacement after the first successful connection.
     pub const fn reconnect(mut self, policy: ReconnectPolicy) -> Self {
         self.retry = Some(policy);
@@ -712,6 +744,7 @@ async fn run_connection(
         logical: logical.clone(),
     };
     let mut initial = Some(tx);
+    let mut first = options.first;
     let mut audience = options.expected;
     let mut generation = 0_u64;
     let mut failures = 0_u32;
@@ -771,6 +804,7 @@ async fn run_connection(
                 Err(_) => Err(Error::new(ErrorKind::Timeout, "connection attempt timed out")),
             },
         };
+        drop(first.take());
         let mut connected_at = None;
         let failure = match result {
             Ok(peer) => {

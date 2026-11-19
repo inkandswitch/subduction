@@ -9,7 +9,10 @@ use core::cell::{Cell, RefCell};
 use futures::{StreamExt, future::AbortHandle};
 use js_sys::{Object, Promise, Reflect, Uint8Array};
 use sedimentree_wasm::pojo;
-use subduction_core::watch::{LoadError, PeerSyncState, StoredItem, WatchEvent, WatchStream};
+use subduction_core::watch::{
+    LoadError, Lookup, LookupOutcome, LookupStop, PeerSyncState, StoredItem, WatchEvent,
+    WatchStream,
+};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(typescript_custom_section)]
@@ -28,6 +31,10 @@ export interface PeerState {
     status: PeerSyncState;
 }
 
+export interface LookupPeer {
+    peerId: PeerId;
+    outcome: "supplied" | "empty" | "unavailable" | "excluded";
+}
 export type WatchEvent =
     | { type: "commit"; metadata: CommitMetadata; blob: Uint8Array }
     | { type: "fragment"; metadata: FragmentMetadata; blob: Uint8Array }
@@ -36,25 +43,35 @@ export type WatchEvent =
      * Accepted data and required recovery precede a peer becoming synced.
      * Covers direct rounds, not upstream forwarding or global document absence. */
     | { type: "peerStates"; peers: PeerState[] }
-    | { type: "rescanRequired" };
+    | { type: "rescanRequired" }
+    | { type: "lookupLocal"; heads: CommitId[] }
+    | { type: "lookupReady"; heads: CommitId[] }
+    /** Empty is not proof of absence. The watch remains live. */
+    | { type: "lookupSettled"; heads: CommitId[]; peers: LookupPeer[] };
 
 export interface LoadAndWatchOptions {
     /** Cancel observation and outstanding sync attempts. Pending reads reject with signal.reason. */
     signal?: AbortSignal;
+    /** Emit lookup markers in addition to records and peer snapshots. */
+    lookup?: boolean;
 }
 
 /** Async iterator over watch events, not a Web ReadableStream. */
 export interface WatchStream extends AsyncIterableIterator<WatchEvent> {
     /** Cancel observation. Started storage writes are not rolled back. */
     close(): void;
+    /** Stop lookup marker work; the initial local marker and live watch still run. */
+    stopLookup(): void;
 }
 "#;
 
 #[wasm_bindgen(inline_js = r#"
-export function storedSignal(options) {
+export function storedOptions(options) {
     const signal = options?.signal;
     if (signal?.aborted) throw signal.reason;
-    return signal;
+    const lookup = options?.lookup;
+    if (lookup !== undefined && typeof lookup !== 'boolean') throw new TypeError('lookup: expected a boolean');
+    return [signal, lookup === true];
 }
 export function storedIterator(driver, signal) {
     let aborted = false;
@@ -97,6 +114,7 @@ export function storedIterator(driver, signal) {
         },
         return() { close(); return Promise.resolve({ done: true }); },
         close,
+        stopLookup() { driver.stopLookup(); },
         [Symbol.asyncIterator]() { return this; }
     };
 }
@@ -108,8 +126,9 @@ extern "C" {
     /// Options for caller-controlled cancellation of `loadAndWatch`.
     #[wasm_bindgen(typescript_type = "LoadAndWatchOptions")]
     pub type JsLoadAndWatchOptions;
-    #[wasm_bindgen(catch, js_name = storedSignal)]
-    pub(crate) fn signal(options: Option<JsLoadAndWatchOptions>) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = storedOptions)]
+    pub(crate) fn options(options: Option<JsLoadAndWatchOptions>)
+    -> Result<js_sys::Array, JsValue>;
     #[wasm_bindgen(catch, js_name = storedIterator)]
     fn stored_iterator(
         driver: StoredUpdatesDriver,
@@ -124,11 +143,13 @@ pub(crate) fn wrap(
     policy: Option<PolicyWatch>,
 ) -> Result<JsStoredUpdates, JsValue> {
     let abort = stream.abort_handle();
+    let lookup = stream.lookup_stop_handle();
     stored_iterator(
         StoredUpdatesDriver {
             stream: Rc::new(Mutex::new(stream)),
             runtime,
             abort,
+            lookup,
             closed: Rc::new(Cell::new(false)),
             policy: RefCell::new(policy),
         },
@@ -143,6 +164,7 @@ pub struct StoredUpdatesDriver {
     stream: Rc<Mutex<WatchStream>>,
     runtime: Runtime,
     abort: AbortHandle,
+    lookup: LookupStop,
     closed: Rc<Cell<bool>>,
     policy: RefCell<Option<PolicyWatch>>,
 }
@@ -187,6 +209,11 @@ impl StoredUpdatesDriver {
                 })
                 .await
         })
+    }
+
+    #[wasm_bindgen(js_name = stopLookup)]
+    pub fn stop_lookup(&self) {
+        self.lookup.stop();
     }
 
     /// Cancel observation, including a read currently waiting for data.
@@ -258,6 +285,35 @@ fn iterator_result(event: Option<WatchEvent>) -> Result<JsValue, JsValue> {
                 }
                 set(&value, "peers", &entries)?;
                 "peerStates"
+            }
+            WatchEvent::Lookup(lookup) => {
+                let (kind, heads) = match lookup {
+                    Lookup::Local { heads } => ("lookupLocal", heads),
+                    Lookup::Ready { heads } => ("lookupReady", heads),
+                    Lookup::Settled { heads, peers } => {
+                        let entries = js_sys::Array::new();
+                        for peer in peers {
+                            let outcome = match peer.outcome {
+                                LookupOutcome::Supplied => "supplied",
+                                LookupOutcome::Empty => "empty",
+                                LookupOutcome::Unavailable => "unavailable",
+                                LookupOutcome::Excluded => "excluded",
+                            };
+                            entries.push(&pojo::object(&[
+                                ("peerId", pojo::hex(peer.peer_id.as_bytes()).into()),
+                                ("outcome", outcome.into()),
+                            ]));
+                        }
+                        set(&value, "peers", &entries)?;
+                        ("lookupSettled", heads)
+                    }
+                };
+                let heads: js_sys::Array = heads
+                    .into_iter()
+                    .map(|head| JsValue::from(pojo::hex(head.as_bytes())))
+                    .collect();
+                set(&value, "heads", &heads)?;
+                kind
             }
             WatchEvent::RescanRequired => "rescanRequired",
         };
