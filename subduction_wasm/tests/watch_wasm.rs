@@ -29,6 +29,7 @@ use wasm_bindgen_test::wasm_bindgen_test;
 
 const FORWARD: AddOptions = AddOptions {
     sync: WriteSync::Forward,
+    if_absent: false,
 };
 
 // Exercise the same JS backend as the public wrapper, without exporting a
