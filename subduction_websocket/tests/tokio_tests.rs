@@ -41,6 +41,7 @@ use tungstenite::http::Uri;
 
 const FORWARD: AddOptions = AddOptions {
     sync: WriteSync::Forward,
+    if_absent: false,
 };
 
 static TRACING: OnceLock<()> = OnceLock::new();

@@ -110,10 +110,11 @@ async fn byte_budget_and_oversized_batches_invalidate_without_notification_clone
         panic!("commit")
     };
     assert!(
-        Operation::Batch(
-            alloc::vec![(*small).clone(); MAX_PENDING_ITEMS + 1],
-            Vec::new()
-        )
+        Operation::Batch {
+            commits: alloc::vec![(*small).clone(); MAX_PENDING_ITEMS + 1],
+            fragments: Vec::new(),
+            if_absent: false,
+        }
         .items()
         .is_none()
     );

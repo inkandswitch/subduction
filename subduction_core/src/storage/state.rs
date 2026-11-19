@@ -155,8 +155,16 @@ impl StorageState {
     pub(crate) fn watch(self: &Arc<Self>, id: SedimentreeId) -> Watch {
         let tree = self.tree(id).state;
         let (notify, receiver) = async_channel::bounded(1);
-        let id = tree.inner.lock().register(notify);
-        Watch { tree, id, receiver }
+        let (id, epoch) = {
+            let mut inner = tree.inner.lock();
+            (inner.register(notify), inner.epoch.clone())
+        };
+        Watch {
+            tree,
+            id,
+            receiver,
+            epoch,
+        }
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -166,6 +174,7 @@ struct WatchId(u64);
 #[derive(Debug, Default)]
 struct TreeInner {
     revision: u64,
+    epoch: Arc<TreeEpoch>,
     active_mutations: usize,
     next_watch_id: u64,
     watchers: Map<WatchId, WatchState>,
@@ -200,6 +209,28 @@ struct TreeState {
     changed: event_listener::Event,
 }
 
+/// A deletion retires the current epoch without retaining a tombstone in the
+/// node's tree map. Active operations carry their original epoch.
+#[derive(Debug, Default)]
+pub(crate) struct TreeEpoch {
+    retired: core::sync::atomic::AtomicBool,
+    changed: event_listener::Event,
+}
+impl TreeEpoch {
+    pub(crate) fn retired(&self) -> bool {
+        self.retired.load(core::sync::atomic::Ordering::Acquire)
+    }
+    pub(crate) async fn wait_retired(&self) {
+        loop {
+            let changed = self.changed.listen();
+            if self.retired() {
+                return;
+            }
+            changed.await;
+        }
+    }
+}
+
 /// Track writes, deletes, and storage reads for one tree.
 /// Clones share the same counters; neither the counters nor their ownership
 /// mechanism are exposed to callers.
@@ -221,20 +252,47 @@ impl TreeCoordination {
         self.state.owner.wait_closed().await;
     }
 
+    pub(crate) fn epoch(&self) -> Arc<TreeEpoch> {
+        self.state.inner.lock().epoch.clone()
+    }
+
     pub(crate) fn admit_mutation(
         &self,
         exclusive: bool,
+        delete: bool,
+        expected: Option<&TreeEpoch>,
     ) -> Option<(super::mutation::admission::Admitted, TrackedMutation)> {
-        self.state
-            .owner
-            .admission
-            .admit(self.state.id, exclusive, || self.track_mutation())
+        let (admitted, (tracked, retired)) =
+            self.state
+                .owner
+                .admission
+                .admit(self.state.id, exclusive, || {
+                    let mut state = self.state.inner.lock();
+                    if expected.is_some_and(TreeEpoch::retired) {
+                        return None;
+                    }
+                    let retired = delete.then(|| {
+                        let old = core::mem::take(&mut state.epoch);
+                        old.retired
+                            .store(true, core::sync::atomic::Ordering::Release);
+                        (old, core::mem::take(&mut state.watchers))
+                    });
+                    Some((self.track_locked(&mut state), retired))
+                })?;
+        if let Some((epoch, watches)) = retired {
+            epoch.changed.notify(usize::MAX);
+            drop(watches);
+        }
+        Some((admitted, tracked))
     }
 
-    /// Mark a write or delete as pending, before starting its storage work.
-    /// This only tracks the operation; it neither authorizes nor performs it.
+    /// Track an inline mutation in storage coordination tests.
+    #[cfg(test)]
     pub(crate) fn track_mutation(&self) -> TrackedMutation {
-        let mut state = self.state.inner.lock();
+        self.track_locked(&mut self.state.inner.lock())
+    }
+
+    fn track_locked(&self, state: &mut TreeInner) -> TrackedMutation {
         state.active_mutations += 1;
         state.revision = state.revision.wrapping_add(1);
         TrackedMutation {
@@ -300,6 +358,11 @@ impl TrackedMutation {
     pub(crate) fn observed(&self) -> bool {
         !self.coordination.state.inner.lock().watchers.is_empty()
     }
+    /// Settle a rejected precondition without notifying watches of a write.
+    pub(crate) fn skip(mut self) {
+        self.complete(Some(&[]));
+    }
+
     /// Mark store work complete and queue persisted items (or a rescan request).
     /// Live-node completion is called only by the store integration, under the
     /// store lock. Drop also settles abandoned work, but closes coordination first
@@ -348,6 +411,7 @@ pub(crate) struct Watch {
     tree: Arc<TreeState>,
     id: WatchId,
     receiver: async_channel::Receiver<()>,
+    pub(crate) epoch: Arc<TreeEpoch>,
 }
 impl Watch {
     pub(crate) async fn notified(&self) {

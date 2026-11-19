@@ -646,10 +646,11 @@ impl<
             }
         };
 
-        let was_new = self
-            .insert_commit_locally(&putter, verified_meta)
-            .await
-            .map_err(IoError::from)?;
+        let was_new = match self.insert_commit_locally(&putter, verified_meta).await {
+            Ok(was_new) => was_new,
+            Err(MutationError::Superseded) => return Ok(None),
+            Err(error) => return Err(IoError::from(error)),
+        };
 
         // Report heads only after the commit is verified, authorized, and
         // stored. Other paths are weaker: `HeadsUpdate` reports without an
@@ -801,10 +802,11 @@ impl<
             }
         };
 
-        let was_new = self
-            .insert_fragment_locally(&putter, verified_meta)
-            .await
-            .map_err(IoError::from)?;
+        let was_new = match self.insert_fragment_locally(&putter, verified_meta).await {
+            Ok(was_new) => was_new,
+            Err(MutationError::Superseded) => return Ok(None),
+            Err(error) => return Err(IoError::from(error)),
+        };
 
         // Heads reported after verification and storage; see `recv_commit`.
         self.heads_notifier.notify(id, *from, sender_heads).await;
@@ -1191,11 +1193,14 @@ impl<
         id: SedimentreeId,
         diff: SyncDiff,
     ) -> Result<Option<FanOut<Conn, Async>>, IoError<Async, E::Storage, Conn, SyncMessage>> {
+        let fetcher = self.storage.local_fetcher(id);
+        let epoch = fetcher.coordination().epoch();
         let ingested = ingest::recv_batch_sync_response(
             &self.minimized_tree_store,
             &self.storage,
             from,
-            id,
+            fetcher,
+            epoch,
             diff,
         )
         .await?;

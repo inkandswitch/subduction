@@ -10,7 +10,7 @@
 //! [`SyncHandler`]: crate::handler::sync::SyncHandler
 //! [`Sedimentree`]: sedimentree_core::sedimentree::Sedimentree
 
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 use future_form::FutureForm;
 use sedimentree_core::{
     blob::Blob,
@@ -30,7 +30,11 @@ use crate::{
     peer::id::PeerId,
     policy::storage::StoragePolicy,
     storage::{
-        fetcher::Fetcher, powerbox::StoragePowerbox, putter::Putter, state::cache::Resident,
+        fetcher::Fetcher,
+        mutation::MutationError,
+        powerbox::StoragePowerbox,
+        putter::Putter,
+        state::{TreeEpoch, cache::Resident},
         traits::Storage,
     },
 };
@@ -90,9 +94,11 @@ pub(crate) async fn recv_batch_sync_response<
     sedimentrees: &Trees,
     storage: &StoragePowerbox<Store, Auth, Async>,
     from: &PeerId,
-    id: SedimentreeId,
+    fetcher: Fetcher<Async, Store>,
+    epoch: Arc<TreeEpoch>,
     diff: SyncDiff,
 ) -> Result<Ingested, IoError<Async, Store, Conn, WireMsg>> {
+    let id = fetcher.sedimentree_id();
     tracing::info!(
         tree = ?id,
         peer = %from,
@@ -132,7 +138,10 @@ pub(crate) async fn recv_batch_sync_response<
 
         #[allow(clippy::map_entry)]
         if !putter_cache.contains_key(&author_id) {
-            match storage.get_putter(*from, author, id).await {
+            match storage
+                .get_putter_in_epoch(*from, author, fetcher.clone(), epoch.clone())
+                .await
+            {
                 Ok(p) => {
                     putter_cache.insert(author_id, p);
                 }
@@ -182,7 +191,10 @@ pub(crate) async fn recv_batch_sync_response<
 
         #[allow(clippy::map_entry)]
         if !putter_cache.contains_key(&author_id) {
-            match storage.get_putter(*from, author, id).await {
+            match storage
+                .get_putter_in_epoch(*from, author, fetcher.clone(), epoch.clone())
+                .await
+            {
                 Ok(p) => {
                     putter_cache.insert(author_id, p);
                 }
@@ -264,14 +276,18 @@ pub(crate) async fn recv_batch_sync_response<
                 .filter(|v| seen_fragments.insert(v.payload().head()))
                 .map(|v| (v.signed().clone(), v.blob().clone())),
         );
-        putter
-            .save_batch(commits, fragments)
-            .await
-            .map_err(IoError::from)?;
-        ingested.stored_content = true;
+        match putter.save_batch(commits, fragments).await {
+            Ok(_) => ingested.stored_content = true,
+            Err(MutationError::Superseded) => return Ok(Ingested::default()),
+            Err(error) => return Err(IoError::from(error)),
+        }
     }
 
-    Ok(ingested)
+    Ok(if epoch.retired() {
+        Ingested::default()
+    } else {
+        ingested
+    })
 }
 
 /// Insert a verified commit into storage and the in-memory tree.

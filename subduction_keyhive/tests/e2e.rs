@@ -463,6 +463,7 @@ impl TestNodeExt for TestNode {
                 ),
                 AddOptions {
                     sync: WriteSync::Forward,
+                    ..Default::default()
                 },
             )
             .await?;
@@ -532,6 +533,7 @@ async fn outsider_syncs(
             ),
             AddOptions {
                 sync: WriteSync::Forward,
+                ..Default::default()
             },
         )
         .await?;

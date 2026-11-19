@@ -845,6 +845,7 @@ fn bench_single_commit_sync(c: &mut Criterion) {
                             commit_record(sed_id, head, BTreeSet::new(), blob),
                             subduction_core::subduction::AddOptions {
                                 sync: subduction_core::subduction::WriteSync::Forward,
+                                ..Default::default()
                             },
                         )
                         .await
@@ -900,6 +901,7 @@ fn bench_batch_sync(c: &mut Criterion) {
                                     commit_record(sed_id, head, BTreeSet::new(), blob),
                                     subduction_core::subduction::AddOptions {
                                         sync: subduction_core::subduction::WriteSync::Forward,
+                                        ..Default::default()
                                     },
                                 )
                                 .await
@@ -960,6 +962,7 @@ fn bench_large_blob_sync(c: &mut Criterion) {
                                 commit_record(sed_id, head, BTreeSet::new(), blob),
                                 subduction_core::subduction::AddOptions {
                                     sync: subduction_core::subduction::WriteSync::Forward,
+                                    ..Default::default()
                                 },
                             )
                             .await
@@ -1028,6 +1031,7 @@ fn bench_bidirectional_sync(c: &mut Criterion) {
                                 commit_record(sed_id, head, BTreeSet::new(), blob),
                                 subduction_core::subduction::AddOptions {
                                     sync: subduction_core::subduction::WriteSync::Forward,
+                                    ..Default::default()
                                 },
                             )
                             .await
@@ -1111,6 +1115,7 @@ fn bench_incremental_sync(c: &mut Criterion) {
                         commit_record(sed_id, head, BTreeSet::new(), blob),
                         subduction_core::subduction::AddOptions {
                             sync: subduction_core::subduction::WriteSync::Forward,
+                            ..Default::default()
                         },
                     )
                     .await
@@ -1164,6 +1169,7 @@ fn bench_concurrent_clients(c: &mut Criterion) {
                                         commit_record(sed_id, head, BTreeSet::new(), blob),
                                         subduction_core::subduction::AddOptions {
                                             sync: subduction_core::subduction::WriteSync::Forward,
+                                            ..Default::default()
                                         },
                                     )
                                     .await
@@ -1241,6 +1247,7 @@ fn bench_concurrent_clients_fs(c: &mut Criterion) {
                                         commit_record(sed_id, head, BTreeSet::new(), blob),
                                         subduction_core::subduction::AddOptions {
                                             sync: subduction_core::subduction::WriteSync::Forward,
+                                            ..Default::default()
                                         },
                                     )
                                     .await
