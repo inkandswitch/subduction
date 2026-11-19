@@ -273,6 +273,60 @@ async fn aborted_watch_driver_wakes_pending_read_and_does_not_end_mutation_admis
         .expect("other work still admitted");
 }
 
+#[tokio::test]
+async fn barrier_captures_only_admitted_mutations_on_the_selected_tree() {
+    let backend = MemoryStorage::new();
+    let node = watched_node(backend.clone());
+    let (started, release) = backend.gate_next_commit();
+    let putter = node.storage.local_putter(ID);
+    let mut write = Box::pin(putter.save_commit(item(1).await));
+    assert!(write.as_mut().now_or_never().is_none());
+    started.recv().await.expect("write has reached storage");
+
+    let other = SedimentreeId::new([84; 32]);
+    assert!(
+        node.mutation_barrier(Some(&[other]))
+            .wait()
+            .await
+            .is_empty()
+    );
+    node.storage
+        .local_putter(other)
+        .save_sedimentree_id()
+        .await
+        .expect("unrelated storage is not blocked");
+    let mut flush = Box::pin(node.mutation_barrier(Some(&[ID])).wait());
+    assert!(flush.as_mut().now_or_never().is_none());
+
+    release
+        .send(Err(failure()))
+        .await
+        .expect("fail persistence");
+    assert!(write.await.is_err());
+    assert_eq!(flush.await.first().expect("persistence failure").tree, ID);
+    assert!(node.mutation_barrier(None).wait().await.is_empty());
+}
+
+#[tokio::test]
+async fn deletion_drains_already_admitted_writes() {
+    let backend = MemoryStorage::new();
+    let node = watched_node(backend.clone());
+    let (started, release) = backend.gate_next_commit();
+    let putter = node.storage.local_putter(ID);
+    let mut write = Box::pin(putter.save_commit(item(1).await));
+    assert!(write.as_mut().now_or_never().is_none());
+    started.recv().await.expect("write has reached storage");
+    let mut delete = Box::pin(node.remove_sedimentree(ID));
+    assert!(delete.as_mut().now_or_never().is_none());
+    drop(write);
+    let mut flush = Box::pin(node.mutation_barrier(Some(&[ID])).wait());
+    assert!(flush.as_mut().now_or_never().is_none());
+    release.send(Ok(())).await.expect("settle write");
+    assert!(flush.await.is_empty());
+    delete.await.expect("delete after persistence");
+    assert!(node.get_heads(ID).await.expect("read heads").is_none());
+}
+
 const ID: SedimentreeId = SedimentreeId::new([83; 32]);
 
 async fn item(n: u8) -> VerifiedMeta<LooseCommit> {

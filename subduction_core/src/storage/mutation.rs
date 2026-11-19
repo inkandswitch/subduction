@@ -6,6 +6,9 @@
 //! spawner, not another executor or registry, and spawns one task per mutation.
 //! Every powerbox is constructed with its worker; mutations never execute inline.
 
+pub(crate) mod admission;
+pub use admission::{MutationBarrier, PersistenceFailure};
+
 use super::{fetcher::Fetcher, state::TrackedMutation, traits::Storage};
 use alloc::{sync::Arc, vec::Vec};
 use future_form::FutureForm;
@@ -154,6 +157,7 @@ impl Operation {
 pub(crate) struct Request<Async: FutureForm, Store: Storage<Async>> {
     pub(crate) fetcher: Fetcher<Async, Store>,
     pub(crate) operation: Operation,
+    pub(crate) admitted: admission::Admitted,
     /// Taken at submission, so admission covers the request while it waits.
     pub(crate) tracked: TrackedMutation,
     pub(crate) reply: async_channel::Sender<Result<usize, MutationError<Store::Error>>>,
@@ -227,11 +231,15 @@ pub(crate) async fn apply<Async: FutureForm, Store: Storage<Async>>(
     // Admission covers submission too. A rejected, never-run request must
     // close validity even if its waiter disappears immediately: dropping
     // `tracked` unsettled does that.
-    let tracked = coordination.track_mutation();
+    let exclusive = matches!(operation, Operation::DeleteTree);
+    let Some((admitted, tracked)) = coordination.admit_mutation(exclusive) else {
+        return Err(MutationError::Closed);
+    };
     submission.start_worker();
     let request = Request {
         fetcher,
         operation,
+        admitted,
         tracked,
         reply,
     };
