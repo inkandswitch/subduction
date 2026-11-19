@@ -37,7 +37,7 @@ pub struct StoragePowerbox<Store: Storage<Async>, Auth, Async: FutureForm = Send
     storage: Arc<Store>,
     policy: Arc<Auth>,
     pub(crate) state: Arc<super::state::StorageState>,
-    submission: Submission<Async, Store>,
+    pub(crate) submission: Submission<Async, Store>,
 }
 impl<Store: Storage<Async>, Auth, Async: FutureForm> StoragePowerbox<Store, Auth, Async> {
     /// Construct a powerbox with a handle to the node's mutation worker.
@@ -121,6 +121,7 @@ impl<Store: Storage<Async>, Auth, Async: FutureForm> StoragePowerbox<Store, Auth
         Ok(Putter::new(fetcher, self.submission.clone()))
     }
     /// The node trusts its own writes; remote writes must use `get_putter`.
+    #[cfg(test)]
     pub(crate) fn local_putter(&self, id: SedimentreeId) -> Putter<Async, Store> {
         Putter::new(self.local_fetcher(id), self.submission.clone())
     }

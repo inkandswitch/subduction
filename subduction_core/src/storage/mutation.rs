@@ -9,8 +9,13 @@
 pub(crate) mod admission;
 pub use admission::{MutationBarrier, PersistenceFailure};
 
-use super::{fetcher::Fetcher, state::TrackedMutation, traits::Storage};
-use alloc::{sync::Arc, vec::Vec};
+use super::{fetcher::Fetcher, state::TreeCoordination, traits::Storage};
+use crate::minimized_tree_store::MinimizedTreeStore;
+use alloc::{
+    string::{String, ToString},
+    sync::Arc,
+    vec::Vec,
+};
 use future_form::FutureForm;
 use sedimentree_core::{
     fragment::Fragment,
@@ -32,6 +37,15 @@ pub enum MutationError<E> {
     /// An intervening local deletion retired the operation's tree generation.
     #[error("storage mutation superseded by deletion")]
     Superseded,
+    /// A local delete is in progress for this tree.
+    #[error("local deletion in progress")]
+    Deleting,
+    /// A preceding overlapping write failed; this operation may have persisted.
+    #[error("an earlier store to this document failed: {0}")]
+    Earlier(String),
+    /// Local input could not be prepared for persistence.
+    #[error(transparent)]
+    BlobMismatch(subduction_crypto::verified_meta::BlobMismatch),
 }
 impl<E> From<E> for MutationError<E> {
     fn from(error: E) -> Self {
@@ -189,14 +203,179 @@ impl Operation {
     }
 }
 
-/// A request to the node's mutation worker.
-pub(crate) struct Request<Async: FutureForm, Store: Storage<Async>> {
+#[allow(
+    clippy::large_enum_variant,
+    reason = "keep verified inbound operations allocation-free at submission"
+)]
+pub(crate) enum Request<Async: FutureForm, Error: 'static> {
+    Ready(Operation),
+    Prepare {
+        exclusive: bool,
+        work: Async::Future<'static, Result<Operation, MutationError<Error>>>,
+        committed: Async::Future<'static, ()>,
+    },
+}
+impl<Async: FutureForm, Error: 'static> Request<Async, Error> {
+    pub(crate) const fn exclusive(&self) -> bool {
+        match self {
+            Self::Ready(operation) => operation.exclusive(),
+            Self::Prepare { exclusive, .. } => *exclusive,
+        }
+    }
+    pub(crate) const fn requires_absent(&self) -> bool {
+        match self {
+            Self::Ready(operation) => operation.requires_absent(),
+            Self::Prepare { exclusive, .. } => *exclusive,
+        }
+    }
+    pub(crate) const fn delete(&self) -> bool {
+        matches!(self, Self::Ready(Operation::DeleteTree))
+    }
+    pub(crate) const fn local(&self) -> bool {
+        matches!(self, Self::Prepare { .. })
+    }
+}
+
+/// A request already admitted to its tree's persistence lane.
+pub(crate) struct Queued<Async: FutureForm, Store: Storage<Async>> {
     pub(crate) fetcher: Fetcher<Async, Store>,
-    pub(crate) operation: Operation,
+    pub(crate) request: Request<Async, Store::Error>,
     pub(crate) admitted: admission::Admitted,
-    /// Taken at submission, so admission covers the request while it waits.
-    pub(crate) tracked: TrackedMutation,
     pub(crate) reply: async_channel::Sender<Result<usize, MutationError<Store::Error>>>,
+    pub(crate) active: CloseOnLoss,
+}
+
+impl<Async: FutureForm, Store: Storage<Async>> Queued<Async, Store> {
+    pub(crate) async fn execute<Trees: MinimizedTreeStore<Async>>(
+        self,
+        minimized_tree_store: Trees,
+    ) {
+        let Self {
+            fetcher,
+            request: operation,
+            mut admitted,
+            reply: sender,
+            mut active,
+        } = self;
+        let local = operation.local();
+        let delete = operation.delete();
+        let conditional = operation.requires_absent();
+        if !admitted.turn().await {
+            drop(sender.try_send(Err(MutationError::Closed)));
+            return;
+        }
+        let condition = if conditional {
+            fetcher.contains_sedimentree_id().await
+        } else {
+            Ok(false)
+        };
+        let prepared = match condition {
+            Ok(true) => {
+                drop(sender.try_send(Ok(0)));
+                active.completed();
+                admitted.settle(None, None);
+                return;
+            }
+            Ok(false) => match operation {
+                Request::Ready(operation) => Ok((operation, None)),
+                Request::Prepare {
+                    work, committed, ..
+                } => work.await.map(|op| (op, Some(committed))),
+            },
+            Err(error) => Err(MutationError::Storage(error)),
+        };
+        let (operation, committed) = match prepared {
+            Ok(operation) => operation,
+            Err(error) => {
+                let earlier = admitted.wait_to_acknowledge().await;
+                let message = ToString::to_string(&error);
+                drop(sender.try_send(Err(error)));
+                active.completed();
+                admitted.settle(Some(message), earlier);
+                return;
+            }
+        };
+        let tracked = fetcher.coordination().track_mutation();
+        let update = operation.update();
+        // Avoid notification clones when nobody observes this tree.
+        // A watcher joining mid-write waits for settlement, then scans.
+        let items = if tracked.observed() {
+            operation.items()
+        } else {
+            None
+        };
+        let result = tracked
+            .persist(
+                &minimized_tree_store,
+                async {
+                    let result = operation
+                        .persist::<Async, Store>(fetcher.storage(), fetcher.sedimentree_id())
+                        .await?;
+                    // A successful conditional save is distinct from
+                    // conflict even if the backend returns zero.
+                    Ok(if conditional { result.max(1) } else { result })
+                },
+                update,
+                items,
+            )
+            .await
+            .map_err(MutationError::Storage);
+        let error = result.as_ref().err().map(ToString::to_string);
+        if result.is_ok()
+            && let Some(committed) = committed
+        {
+            committed.await;
+        }
+        let earlier = admitted.wait_to_acknowledge().await;
+        let ack = if local && result.is_ok() {
+            earlier
+                .clone()
+                .map_or(result, |error| Err(MutationError::Earlier(error)))
+        } else {
+            result
+        };
+        drop(sender.try_send(ack));
+        active.completed();
+        admitted.settle(error, if delete { None } else { earlier });
+    }
+}
+
+// A request can be lost before the storage phase installs its tracked write.
+// Close validity on driver loss without marking the tree busy during signing.
+pub(crate) struct CloseOnLoss(Option<TreeCoordination>);
+
+impl CloseOnLoss {
+    pub(crate) fn completed(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CloseOnLoss {
+    fn drop(&mut self) {
+        if let Some(coordination) = &self.0 {
+            coordination.close();
+        }
+    }
+}
+
+// Dropping the last channel receiver closes the channel, but senders may
+// still retain queued messages. Return those requests to their loss guards
+// immediately, so neither acknowledgments nor flush can be stranded.
+pub(crate) struct MutationInbox<T>(pub(crate) async_channel::Receiver<T>);
+
+impl<T> core::ops::Deref for MutationInbox<T> {
+    type Target = async_channel::Receiver<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> Drop for MutationInbox<T> {
+    fn drop(&mut self) {
+        self.0.close();
+        while self.0.try_recv().is_ok() {}
+    }
 }
 
 /// Starts a not-yet-running worker on the node's spawner.
@@ -211,7 +390,7 @@ pub(crate) type SpawnWorker<Async> =
 /// The worker starts on the first submission, so building a node does not
 /// need a running executor.
 pub(crate) struct Submission<Async: FutureForm, Store: Storage<Async>> {
-    requests: async_channel::Sender<Request<Async, Store>>,
+    requests: async_channel::Sender<Queued<Async, Store>>,
     start: Arc<Start<Async>>,
 }
 
@@ -224,7 +403,7 @@ impl<Async: FutureForm, Store: Storage<Async>> Submission<Async, Store> {
     /// A handle to `worker`, which must serve the receiving end of
     /// `requests`. `spawn` starts it on the first submission.
     pub(crate) fn new(
-        requests: async_channel::Sender<Request<Async, Store>>,
+        requests: async_channel::Sender<Queued<Async, Store>>,
         worker: Async::Future<'static, ()>,
         spawn: Arc<SpawnWorker<Async>>,
     ) -> Self {
@@ -235,6 +414,43 @@ impl<Async: FutureForm, Store: Storage<Async>> Submission<Async, Store> {
                 spawn,
             }),
         }
+    }
+
+    pub(crate) fn submit(
+        &self,
+        fetcher: Fetcher<Async, Store>,
+        request: Request<Async, Store::Error>,
+    ) -> async_channel::Receiver<Result<usize, MutationError<Store::Error>>> {
+        let (reply, receiver) = async_channel::bounded(1);
+        let coordination = fetcher.coordination().clone();
+        let admitted = match coordination.admit_mutation(
+            request.exclusive(),
+            request.delete(),
+            request.local(),
+            fetcher.expected_epoch.as_deref(),
+        ) {
+            Ok(admitted) => admitted,
+            Err(rejected) => {
+                let error = match rejected {
+                    admission::Rejected::Closed => MutationError::Closed,
+                    admission::Rejected::Deleting => MutationError::Deleting,
+                    admission::Rejected::Superseded => MutationError::Superseded,
+                };
+                drop(reply.try_send(Err(error)));
+                return receiver;
+            }
+        };
+        let queued = Queued {
+            fetcher,
+            request,
+            admitted,
+            reply,
+            active: CloseOnLoss(Some(coordination)),
+        };
+        if self.requests.try_send(queued).is_ok() {
+            self.start_worker();
+        }
+        receiver
     }
 
     fn start_worker(&self) {
@@ -259,37 +475,9 @@ pub(crate) async fn apply<Async: FutureForm, Store: Storage<Async>>(
     fetcher: Fetcher<Async, Store>,
     operation: Operation,
 ) -> Result<usize, MutationError<Store::Error>> {
-    if fetcher.coordination().closed() {
-        return Err(MutationError::Closed);
-    }
-    let coordination = fetcher.coordination().clone();
-    let (reply, receiver) = async_channel::bounded(1);
-    // Admission covers submission too. A rejected, never-run request must
-    // close validity even if its waiter disappears immediately: dropping
-    // `tracked` unsettled does that.
-    let exclusive = operation.exclusive();
-    let delete = matches!(operation, Operation::DeleteTree);
-    let expected = fetcher.expected_epoch.as_deref();
-    let Some((admitted, tracked)) = coordination.admit_mutation(exclusive, delete, expected) else {
-        return Err(if expected.is_some_and(super::state::TreeEpoch::retired) {
-            MutationError::Superseded
-        } else {
-            MutationError::Closed
-        });
-    };
-    submission.start_worker();
-    let request = Request {
-        fetcher,
-        operation,
-        admitted,
-        tracked,
-        reply,
-    };
-    if submission.requests.try_send(request).is_ok()
-        && let Ok(result) = receiver.recv().await
-    {
-        return result;
-    }
-    coordination.close();
-    Err(MutationError::Closed)
+    submission
+        .submit(fetcher, Request::Ready(operation))
+        .recv()
+        .await
+        .unwrap_or(Err(MutationError::Closed))
 }

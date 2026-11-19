@@ -74,7 +74,7 @@ pub trait Storage<Async: FutureForm + ?Sized> {
     /// [`HasStorage::StorageError`] mirrors these bounds; change both together.
     ///
     /// [`HasStorage::StorageError`]: crate::effects::storage::HasStorage::StorageError
-    type Error: core::error::Error;
+    type Error: core::error::Error + 'static;
 
     // ==================== Sedimentree IDs ====================
 

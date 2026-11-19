@@ -399,21 +399,20 @@ impl NodeHandle {
     pub fn watch(&self) -> watch::Receiver<NodeStatus> {
         self.inner.status.subscribe()
     }
-    /// Persist a mixed batch locally. Cancellation is not rollback.
+    /// Admit a validated mixed batch before returning the acknowledgment
+    /// future. Persistence is owned by the node; dropping the future is not
+    /// rollback. Background forwarding is optional.
     ///
     /// # Errors
-    /// Returns lifecycle, blob-validation, or storage errors; partial writes may remain.
-    pub async fn add(
+    /// Returns lifecycle or persistence errors, never a network result.
+    pub fn add(
         &self,
         id: SedimentreeId,
         batch: impl Into<Batch>,
         options: AddOptions,
-    ) -> Result<(), Error> {
-        let batch = batch.into();
-        self.operation(move |core| {
-            Box::pin(async move { core.add_records(id, batch, options).await })
-        })
-        .await
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'static {
+        let stored = self.with_open_core(|core| core.add_records(id, batch.into(), options));
+        async move { stored?.await }
     }
     /// Snapshot stored blobs. An empty tree returns an empty vector.
     ///
@@ -429,17 +428,15 @@ impl NodeHandle {
     /// # Errors
     /// Returns a lifecycle error if admission is closed. Persistence failures
     /// in the captured operations are reported in the returned vector.
-    pub async fn flush(
+    pub fn flush(
         &self,
         ids: Option<&[SedimentreeId]>,
-    ) -> Result<Vec<subduction_core::storage::mutation::PersistenceFailure>, Error> {
-        let ids = ids.map(<[SedimentreeId]>::to_vec);
-        let barrier = self
-            .operation(move |core| {
-                Box::pin(async move { Ok(core.mutation_barrier(ids.as_deref())) })
-            })
-            .await?;
-        Ok(barrier.wait().await)
+    ) -> impl Future<
+        Output = Result<Vec<subduction_core::storage::mutation::PersistenceFailure>, Error>,
+    > + Send
+    + 'static {
+        let barrier = self.with_open_core(|core| core.mutation_barrier(ids));
+        async move { Ok(barrier?.wait().await) }
     }
 
     /// Reconsider automatic synchronization for an open document.
@@ -530,6 +527,22 @@ impl NodeHandle {
             .collect::<Result<Vec<_>, _>>()
             .map(|_| ())
     }
+    fn with_open_core<T>(&self, work: impl FnOnce(&dyn Core) -> T) -> Result<T, Error> {
+        let admission = self
+            .inner
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.inner.stop.is_cancelled() {
+            return Err(Error::new(ErrorKind::Closed, "node closing"));
+        }
+        admission
+            .core
+            .as_deref()
+            .map(work)
+            .ok_or_else(|| Error::new(ErrorKind::Closed, "node closed"))
+    }
+
     async fn operation<T: Send + 'static>(
         &self,
         operation: impl FnOnce(Arc<dyn Core>) -> BoxFuture<'static, Result<T, Error>> + Send + 'static,

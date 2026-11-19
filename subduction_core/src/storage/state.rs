@@ -152,6 +152,9 @@ impl StorageState {
         let tree = self.trees.lock().get(&id).and_then(Weak::upgrade);
         tree.is_some_and(|tree| !tree.inner.lock().watchers.is_empty())
     }
+    pub(crate) fn watch_unless_deleting(self: &Arc<Self>, id: SedimentreeId) -> Option<Watch> {
+        self.admission.unless_deleting(id, || self.watch(id))
+    }
     pub(crate) fn watch(self: &Arc<Self>, id: SedimentreeId) -> Watch {
         let tree = self.tree(id).state;
         let (notify, receiver) = async_channel::bounded(1);
@@ -239,10 +242,6 @@ pub(crate) struct TreeCoordination {
     state: Arc<TreeState>,
 }
 impl TreeCoordination {
-    /// Whether the shared storage mutation driver has been closed.
-    pub(crate) fn closed(&self) -> bool {
-        self.state.owner.closed()
-    }
     /// Stop accepting mutations through any capability from this powerbox.
     pub(crate) fn close(&self) {
         self.state.owner.close();
@@ -256,38 +255,42 @@ impl TreeCoordination {
         self.state.inner.lock().epoch.clone()
     }
 
+    pub(crate) fn in_epoch<T>(&self, epoch: &TreeEpoch, work: impl FnOnce() -> T) -> Option<T> {
+        let state = self.state.inner.lock();
+        core::ptr::eq(state.epoch.as_ref(), epoch).then(work)
+    }
+
     pub(crate) fn admit_mutation(
         &self,
         exclusive: bool,
         delete: bool,
+        local: bool,
         expected: Option<&TreeEpoch>,
-    ) -> Option<(super::mutation::admission::Admitted, TrackedMutation)> {
-        let (admitted, (tracked, retired)) =
+    ) -> Result<super::mutation::admission::Admitted, super::mutation::admission::Rejected> {
+        let (admitted, retired) =
             self.state
                 .owner
                 .admission
-                .admit(self.state.id, exclusive, || {
+                .admit(self.state.id, exclusive, delete, local, || {
                     let mut state = self.state.inner.lock();
                     if expected.is_some_and(TreeEpoch::retired) {
                         return None;
                     }
-                    let retired = delete.then(|| {
+                    Some(delete.then(|| {
                         let old = core::mem::take(&mut state.epoch);
                         old.retired
                             .store(true, core::sync::atomic::Ordering::Release);
                         (old, core::mem::take(&mut state.watchers))
-                    });
-                    Some((self.track_locked(&mut state), retired))
+                    }))
                 })?;
         if let Some((epoch, watches)) = retired {
             epoch.changed.notify(usize::MAX);
             drop(watches);
         }
-        Some((admitted, tracked))
+        Ok(admitted)
     }
 
-    /// Track an inline mutation in storage coordination tests.
-    #[cfg(test)]
+    /// Begin the coordinated storage phase of an admitted mutation.
     pub(crate) fn track_mutation(&self) -> TrackedMutation {
         self.track_locked(&mut self.state.inner.lock())
     }
@@ -358,11 +361,6 @@ impl TrackedMutation {
     pub(crate) fn observed(&self) -> bool {
         !self.coordination.state.inner.lock().watchers.is_empty()
     }
-    /// Settle a rejected precondition without notifying watches of a write.
-    pub(crate) fn skip(mut self) {
-        self.complete(Some(&[]));
-    }
-
     /// Mark store work complete and queue persisted items (or a rescan request).
     /// Live-node completion is called only by the store integration, under the
     /// store lock. Drop also settles abandoned work, but closes coordination first

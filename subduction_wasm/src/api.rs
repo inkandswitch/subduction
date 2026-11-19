@@ -25,6 +25,7 @@ use sedimentree_wasm::pojo as p;
 use subduction_core::{
     connection::stats::SyncStats,
     peer::id::PeerId,
+    storage::mutation::MutationError,
     subduction::{AddError, AddOptions, Batch, WriteSync},
 };
 use subduction_ephemeral::topic::Topic;
@@ -75,6 +76,31 @@ impl SubductionApi {
         }
     }
 
+    // The work constructor runs in this call stack. Unlike a network operation,
+    // native persistence has already acquired its lane before a JS task runs.
+    fn persist<T, R, F>(
+        &self,
+        parse: impl FnOnce() -> Result<T, JsValue>,
+        work: impl FnOnce(T) -> F,
+    ) -> js_sys::Promise
+    where
+        R: Output + 'static,
+        F: Future<Output = Result<R, JsValue>> + 'static,
+    {
+        match self
+            .0
+            .runtime
+            .ensure_open()
+            .and_then(|()| parse())
+            .and_then(|input| {
+                self.0.runtime.ensure_open()?;
+                Ok(work(input))
+            }) {
+            Ok(work) => future_to_promise(async move { work.await.map(Output::output) }),
+            Err(error) => js_sys::Promise::reject(&error),
+        }
+    }
+
     fn topics(&self, input: &JsValue, subscribe: bool) -> js_sys::Promise {
         self.admit(
             || {
@@ -113,6 +139,20 @@ const KEYHIVE_ACCESS_METHODS: &[&str] = &[
     "toArchive",
     "ingestArchive",
 ];
+
+pub(crate) fn mutation_error(
+    error: &MutationError<sedimentree_wasm::storage::JsStorageError>,
+) -> JsValue {
+    let name = match error {
+        MutationError::Deleting | MutationError::Superseded => "DocumentDeletedError",
+        MutationError::Closed => "SubductionClosedError",
+        MutationError::Earlier(_) => "EarlierWriteError",
+        MutationError::Storage(_) | MutationError::BlobMismatch(_) => "WriteError",
+    };
+    let js = js_sys::Error::new(&error.to_string());
+    js.set_name(name);
+    js.into()
+}
 
 #[wasm_bindgen(js_class = Subduction)]
 impl SubductionApi {
@@ -234,7 +274,7 @@ impl SubductionApi {
     /// Persist a batch locally, optionally scheduling background forwarding.
     #[wasm_bindgen(js_name = add)]
     pub fn add(&self, id: &JsValue, batch: &JsValue, options: &JsValue) -> js_sys::Promise {
-        self.admit(
+        self.persist(
             || {
                 let id = p::tree(id, "id")?;
                 p::record(batch, "batch")?;
@@ -275,7 +315,7 @@ impl SubductionApi {
                     AddOptions { sync, if_absent },
                 ))
             },
-            |node, (id, batch, options)| async move { node.add(id, batch, options).await },
+            |(id, batch, options)| self.0.add(id, batch, options),
         )
     }
     /// Wait for already-admitted native storage work, including peer writes.
@@ -311,9 +351,17 @@ impl SubductionApi {
     /// Remove a tree and its associated local data.
     #[wasm_bindgen(js_name = removeSedimentree)]
     pub fn remove_sedimentree(&self, id: &JsValue) -> js_sys::Promise {
-        self.admit(
+        self.persist(
             || p::tree(id, "id"),
-            |node, id| async move { node.remove_sedimentree(&id).await },
+            |id| {
+                let removed = self.0.core.remove_sedimentree(id);
+                async move {
+                    removed
+                        .await
+                        .map_err(crate::error::WasmIoError::from)
+                        .map_err(Into::into)
+                }
+            },
         )
     }
     /// Read a local blob by digest, returning independent bytes.
@@ -739,22 +787,18 @@ fn built(value: &JsValue, path: &str) -> Result<bool, JsValue> {
     js_sys::Reflect::has(value, &JsValue::from_str("metadata"))
 }
 
-pub(super) fn add_error(error: &AddError<sedimentree_wasm::storage::JsStorageError>) -> JsValue {
-    if matches!(
-        error,
-        AddError::WrongTree | AddError::BlobMismatch(_) | AddError::EmptyBatch
-    ) {
-        return p::invalid("batch", &error.to_string());
-    }
-    let js = js_sys::Error::new(&error.to_string());
-    js.set_name(match error {
-        AddError::AlreadyExists => "AlreadyExistsError",
-        AddError::Mutation(subduction_core::storage::mutation::MutationError::Superseded) => {
-            "DocumentDeletedError"
+pub(crate) fn add_error(error: &AddError<sedimentree_wasm::storage::JsStorageError>) -> JsValue {
+    match error {
+        AddError::Mutation(error) => mutation_error(error),
+        AddError::EmptyBatch | AddError::WrongTree | AddError::BlobMismatch(_) => {
+            p::invalid("batch", &error.to_string())
         }
-        _ => "WriteError",
-    });
-    js.into()
+        AddError::AlreadyExists => {
+            let js = js_sys::Error::new(&error.to_string());
+            js.set_name("AlreadyExistsError");
+            js.into()
+        }
+    }
 }
 
 fn write_sync(options: &JsValue) -> Result<WriteSync, JsValue> {
