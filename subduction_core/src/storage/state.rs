@@ -94,7 +94,10 @@
 
 pub(crate) mod cache;
 
-use crate::watch::{CheckpointedBuffer, Delivery, PeerState, StoredItem, WatchEvent};
+use crate::{
+    subduction::watch_driver::Settlement,
+    watch::{CheckpointedBuffer, Delivery, PeerState, StoredItem},
+};
 use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
@@ -400,8 +403,14 @@ impl Drop for TrackedMutation {
     }
 }
 #[derive(Debug)]
+pub(crate) enum WatchCheckpoint {
+    PeerStates(Vec<PeerState>),
+    Lookup(Settlement),
+}
+
+#[derive(Debug)]
 struct WatchState {
-    changes: CheckpointedBuffer<StoredItem, Vec<PeerState>>,
+    changes: CheckpointedBuffer<StoredItem, WatchCheckpoint>,
     notify: async_channel::Sender<()>,
 }
 /// One watcher, registered before scanning and unregistered when its driver drops.
@@ -440,11 +449,33 @@ impl Watch {
         watch.changes.snapshot_accepted();
         true
     }
-    /// Snapshot markers follow accepted writes and recovery.
+    /// Checkpoints follow accepted writes and recovery.
+    pub(crate) fn lookup_settled(&self, settled: Settlement) {
+        self.update(|changes| {
+            // Each startup revision produces at most one settlement. Drop
+            // obsolete ones without coalescing lookup and peer progress.
+            changes.retain_checkpoints(|entry| match entry {
+                WatchCheckpoint::PeerStates(_) => true,
+                WatchCheckpoint::Lookup(settled) => settled.valid(),
+            });
+            if settled.valid() {
+                changes.push_checkpoint(WatchCheckpoint::Lookup(settled));
+            }
+        });
+    }
+
     pub(crate) fn peer_states(&self, peers: Vec<PeerState>) {
+        self.update(|changes| {
+            changes.checkpoint(WatchCheckpoint::PeerStates(peers), |entry| {
+                matches!(entry, WatchCheckpoint::PeerStates(_))
+            });
+        });
+    }
+
+    fn update(&self, update: impl FnOnce(&mut CheckpointedBuffer<StoredItem, WatchCheckpoint>)) {
         let mut state = self.tree.inner.lock();
         let notify = state.watchers.get_mut(&self.id).map(|watch| {
-            watch.changes.checkpoint(peers);
+            update(&mut watch.changes);
             watch.notify.clone()
         });
         drop(state);
@@ -452,22 +483,15 @@ impl Watch {
             let _ = notify.try_send(());
         }
     }
-    pub(crate) fn take(&self) -> Option<WatchEvent> {
-        Some(
-            match self
-                .tree
-                .inner
-                .lock()
-                .watchers
-                .get_mut(&self.id)?
-                .changes
-                .take()?
-            {
-                Delivery::Checkpoint(peers) => WatchEvent::PeerStates { peers },
-                Delivery::Change(item) => WatchEvent::Item(item),
-                Delivery::NeedSnapshot => WatchEvent::RescanRequired,
-            },
-        )
+
+    pub(crate) fn take(&self) -> Option<Delivery<StoredItem, WatchCheckpoint>> {
+        self.tree
+            .inner
+            .lock()
+            .watchers
+            .get_mut(&self.id)?
+            .changes
+            .take()
     }
 }
 impl Drop for Watch {

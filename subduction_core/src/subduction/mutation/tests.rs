@@ -92,7 +92,9 @@ async fn next_data(
 ) -> Option<Result<crate::watch::WatchEvent, crate::watch::LoadError>> {
     loop {
         match stream.next().await {
-            Some(Ok(crate::watch::WatchEvent::PeerStates { .. })) => {}
+            Some(Ok(
+                crate::watch::WatchEvent::PeerStates { .. } | crate::watch::WatchEvent::Lookup(_),
+            )) => {}
             event => return event,
         }
     }
@@ -158,7 +160,9 @@ async fn watching_waits_for_cancelled_mutations_to_settle_then_publishes_or_reco
                 match observed_event(&mut stream).await {
                     WatchEvent::Item(_) => count += 1,
                     WatchEvent::StorageChecked => break,
-                    WatchEvent::PeerStates { .. } | WatchEvent::RescanRequired => {
+                    WatchEvent::Lookup(_)
+                    | WatchEvent::PeerStates { .. }
+                    | WatchEvent::RescanRequired => {
                         panic!("ordered recovery")
                     }
                 }

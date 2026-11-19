@@ -184,7 +184,7 @@ async fn peer_missing_document_can_publish_it_later_without_reconnecting() {
         WatchEvent::StorageChecked
     ));
     assert!(matches!(
-        stream.next().await,
+        crate::next_non_lookup(&mut stream).await,
         Some(Ok(WatchEvent::PeerStates { .. }))
     ));
     tokio::time::timeout(Duration::from_secs(1), async {

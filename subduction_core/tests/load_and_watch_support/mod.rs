@@ -1,9 +1,9 @@
 mod connection_watch;
 mod finite_fetch;
+mod lookup;
 mod peer_states;
 
 use future_form::Sendable;
-use futures::StreamExt;
 use sedimentree_core::{
     blob::Blob, depth::CountLeadingZeroBytes, id::SedimentreeId, loose_commit::id::CommitId,
 };
@@ -106,6 +106,7 @@ async fn first_available_peer_finishes_before_wedged_peer_and_keeps_streaming() 
             // An empty peer may complete while another response is arriving;
             // it must not cancel the supplier's unfinished round.
             WatchEvent::PeerStates { .. } => {}
+            WatchEvent::Lookup(_) => unreachable!("filtered by the test reader"),
             event @ (WatchEvent::StorageChecked | WatchEvent::RescanRequired) => {
                 panic!("unexpected {event:?}")
             }
@@ -134,6 +135,7 @@ async fn first_available_peer_finishes_before_wedged_peer_and_keeps_streaming() 
             // The empty peer's round can finish after the supplier's synced snapshot,
             // too. Completion ordering across peers is not guaranteed.
             WatchEvent::PeerStates { .. } => {}
+            WatchEvent::Lookup(_) => unreachable!("filtered by the test reader"),
             event @ (WatchEvent::Item(_)
             | WatchEvent::StorageChecked
             | WatchEvent::RescanRequired) => panic!("unexpected {event:?}"),
@@ -233,6 +235,7 @@ async fn overflowing_peer_response_recovers_before_synced_snapshot() {
                 assert_eq!(count, 260);
                 checked = true;
             }
+            WatchEvent::Lookup(_) => unreachable!("filtered by the test reader"),
             WatchEvent::PeerStates { peers } => {
                 assert!(crate::is_synced(&peers, b.peer_id()));
                 assert!(recovered && checked);
@@ -351,7 +354,9 @@ async fn configured_timeout_does_not_interrupt_recovery_delivery() {
         match super::next(&mut stream).await {
             WatchEvent::Item(_) => count += 1,
             WatchEvent::StorageChecked => break,
-            event @ (WatchEvent::PeerStates { .. } | WatchEvent::RescanRequired) => {
+            event @ (WatchEvent::PeerStates { .. }
+            | WatchEvent::RescanRequired
+            | WatchEvent::Lookup(_)) => {
                 panic!("unexpected recovery event: {event:?}")
             }
         }
@@ -605,7 +610,7 @@ async fn nonsupplier_snapshot_keeps_other_round_alive(rejected_offer: bool) {
         WatchEvent::StorageChecked
     ));
     assert!(matches!(
-        updates.next().await,
+        crate::next_non_lookup(&mut updates).await,
         Some(Ok(WatchEvent::PeerStates { .. }))
     ));
     let SyncMessage::BatchSyncRequest(first) =
@@ -742,7 +747,7 @@ async fn all_peers_start_without_a_concurrency_cap_or_peer_deadline() {
         WatchEvent::StorageChecked
     ));
     assert!(matches!(
-        stream.next().await,
+        crate::next_non_lookup(&mut stream).await,
         Some(Ok(WatchEvent::PeerStates { .. }))
     ));
     let mut requests = Vec::new();

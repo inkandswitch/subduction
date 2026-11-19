@@ -62,7 +62,7 @@ async fn store(node: &Arc<Node>, n: u64, size: usize) {
 async fn next_data(stream: &mut WatchStream) -> Option<Result<WatchEvent, LoadError>> {
     loop {
         match stream.next().await {
-            Some(Ok(WatchEvent::PeerStates { .. })) => {}
+            Some(Ok(WatchEvent::PeerStates { .. } | WatchEvent::Lookup(_))) => {}
             event => return event,
         }
     }
@@ -81,7 +81,9 @@ async fn checked(stream: &mut WatchStream) -> usize {
             WatchEvent::Item(_) => count += 1,
             WatchEvent::StorageChecked => return count,
             WatchEvent::RescanRequired => count = 0,
-            WatchEvent::PeerStates { .. } => unreachable!("filtered"),
+            WatchEvent::PeerStates { .. } | WatchEvent::Lookup(_) => {
+                unreachable!("filtered by the test reader")
+            }
         }
     }
 }
@@ -120,7 +122,9 @@ async fn registration_before_scheduling_covers_an_immediate_write() {
         match next(&mut stream).await {
             WatchEvent::Item(_) => break,
             WatchEvent::StorageChecked | WatchEvent::RescanRequired => {}
-            WatchEvent::PeerStates { .. } => unreachable!("filtered"),
+            WatchEvent::PeerStates { .. } | WatchEvent::Lookup(_) => {
+                unreachable!("filtered by the test reader")
+            }
         }
     }
 }
@@ -202,7 +206,9 @@ async fn a_slow_consumer_recovers_after_count_overflow() {
         match next(&mut stream).await {
             WatchEvent::RescanRequired => break,
             WatchEvent::Item(_) => {}
-            WatchEvent::PeerStates { .. } => unreachable!("filtered"),
+            WatchEvent::PeerStates { .. } | WatchEvent::Lookup(_) => {
+                unreachable!("filtered by the test reader")
+            }
             WatchEvent::StorageChecked => {
                 panic!("recovery must precede its marker")
             }

@@ -8,7 +8,7 @@ use sedimentree_core::{
 };
 use std::{collections::BTreeSet, time::Duration};
 use subduction_core::{
-    policy::open::OpenPolicy, storage::memory::MemoryStorage, subduction::AddOptions,
+    policy::open::OpenPolicy, storage::memory::MemoryStorage, subduction::AddOptions, watch::Lookup,
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use subduction_tokio::{ErrorKind, LoadError, Node, WatchEvent};
@@ -45,7 +45,17 @@ async fn local_loading_stream_lives_until_closed_or_node_shutdown() {
     ));
     assert!(matches!(
         updates.next().await,
+        Some(Ok(WatchEvent::Lookup(Lookup::Local { heads })))
+            if heads == vec![CommitId::new([23; 32])]
+    ));
+    assert!(matches!(
+        updates.next().await,
         Some(Ok(WatchEvent::PeerStates { peers })) if peers.is_empty()
+    ));
+    assert!(matches!(
+        updates.next().await,
+        Some(Ok(WatchEvent::Lookup(Lookup::Settled { heads, peers })))
+            if heads == vec![CommitId::new([23; 32])] && peers.is_empty()
     ));
     let mut other = node.load_and_watch(id).await.unwrap();
     other.close();

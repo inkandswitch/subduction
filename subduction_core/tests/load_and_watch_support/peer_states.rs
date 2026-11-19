@@ -1,6 +1,5 @@
-//! Consume the unfiltered public stream: complete snapshots and data barriers.
+//! Complete peer snapshots and their ordering relative to data barriers.
 use super::{Node, connect, node};
-use futures::StreamExt;
 use sedimentree_core::{blob::Blob, id::SedimentreeId, loose_commit::id::CommitId};
 use std::{collections::BTreeSet, time::Duration};
 use subduction_core::{
@@ -12,7 +11,7 @@ use subduction_core::{
 
 const ID: SedimentreeId = SedimentreeId::new([151; 32]);
 async fn next(stream: &mut WatchStream) -> WatchEvent {
-    tokio::time::timeout(Duration::from_secs(5), stream.next())
+    tokio::time::timeout(Duration::from_secs(5), crate::next_non_lookup(stream))
         .await
         .expect("event deadline")
         .expect("ongoing watch")
@@ -58,9 +57,12 @@ async fn initial_empty_snapshot_then_arrival_empty_check_disconnect_and_reconnec
     ));
     states(&mut stream, &[]).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(30), stream.next())
-            .await
-            .is_err()
+        tokio::time::timeout(
+            Duration::from_millis(30),
+            crate::next_non_lookup(&mut stream)
+        )
+        .await
+        .is_err()
     );
     connect(&a, &b).await;
     states(&mut stream, &[(b.peer_id(), PeerSyncState::Syncing)]).await;
@@ -85,9 +87,12 @@ async fn initial_empty_snapshot_then_arrival_empty_check_disconnect_and_reconnec
     .expect("push");
     assert!(matches!(next(&mut stream).await, WatchEvent::Item(_)));
     assert!(
-        tokio::time::timeout(Duration::from_millis(30), stream.next())
-            .await
-            .is_err()
+        tokio::time::timeout(
+            Duration::from_millis(30),
+            crate::next_non_lookup(&mut stream)
+        )
+        .await
+        .is_err()
     );
 
     a.disconnect_from_peer(&b.peer_id())
@@ -119,9 +124,12 @@ async fn snapshot_deduplicates_connections_and_does_not_wait_for_redundant_stall
     ));
     states(&mut stream, &[(b.peer_id(), PeerSyncState::Syncing)]).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(30), stream.next())
-            .await
-            .is_err()
+        tokio::time::timeout(
+            Duration::from_millis(30),
+            crate::next_non_lookup(&mut stream)
+        )
+        .await
+        .is_err()
     );
     connect(&a, &b).await;
     assert!(matches!(next(&mut stream).await, WatchEvent::Item(_)));
@@ -203,6 +211,7 @@ async fn synced_snapshot_follows_overflow_replay_even_with_backpressure() {
             }
             WatchEvent::Item(_) => count += 1,
             WatchEvent::StorageChecked => storage_checked = true,
+            WatchEvent::Lookup(_) => unreachable!("filtered by the test reader"),
             WatchEvent::PeerStates { peers }
                 if peers
                     == vec![PeerState {

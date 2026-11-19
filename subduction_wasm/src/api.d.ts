@@ -84,6 +84,10 @@ export class Subduction {
     sedimentreeIds(): Promise<SedimentreeId[]>;
     getConnectedPeerIds(): Promise<PeerId[]>;
     commitDepth(id: CommitId): number;
+    /** Declare an initial attempt; settle after authentication and registration,
+     * failure, or cancellation. Register all attempts before opening a watch. */
+    beginFirstConnectionAttempt(): () => void;
+    /** Replay stored data and follow records, peer snapshots, and lookup progress. */
     loadAndWatch(id: SedimentreeId, options?: LoadAndWatchOptions): WatchStream;
     syncWithPeer(peer: PeerId, id: SedimentreeId, options?: SyncOptions): Promise<PeerSyncResult>;
     syncWithAllPeers(id: SedimentreeId, options?: SyncOptions): Promise<PeerResults>;

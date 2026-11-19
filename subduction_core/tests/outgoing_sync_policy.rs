@@ -370,10 +370,17 @@ async fn peer_states_distinguish_not_found_remote_refusal_and_transport_failure(
                 }))
                 .await?;
         }
-        // Empty and failed rounds are represented directly in the snapshot.
-        let event = tokio::time::timeout(WAIT, updates.next())
-            .await?
-            .expect("ongoing watch")?;
+        // Empty and failed rounds produce a snapshot without any new records.
+        let event = tokio::time::timeout(WAIT, async {
+            loop {
+                let event = updates.next().await;
+                if !matches!(event, Some(Ok(WatchEvent::Lookup(_)))) {
+                    break event;
+                }
+            }
+        })
+        .await?
+        .expect("ongoing watch")?;
         let WatchEvent::PeerStates { peers } = event else {
             panic!("expected snapshot: {event:?}");
         };

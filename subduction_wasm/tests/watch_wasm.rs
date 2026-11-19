@@ -41,16 +41,21 @@ extern "C" {
 }
 
 #[wasm_bindgen(inline_js = r#"
-// Existing data/cancellation tests ignore peer snapshots. Dedicated tests below
-// use nextUpdate to consume the complete public event stream.
+// Data/cancellation tests ignore peer snapshots and lookup markers. Peer
+// ordering tests below use nextUpdate to keep the snapshots.
 export async function nextEvent(iterator) {
     if (iterator[Symbol.asyncIterator]() !== iterator) throw new Error('not an async iterator');
     while (true) {
         const result = await iterator.next();
-        if (result.done || result.value.type !== 'peerStates') return result;
+        if (result.done || (result.value.type !== 'peerStates' && !result.value.type.startsWith('lookup'))) return result;
     }
 }
-export function nextUpdate(iterator) { return iterator.next(); }
+export async function nextUpdate(iterator) {
+    while (true) {
+        const result = await iterator.next();
+        if (result.done || !result.value.type.startsWith('lookup')) return result;
+    }
+}
 export function closeIterator(iterator) { iterator.close(); }
 export function reentrantNext(iterator) {
     const original = Object.getOwnPropertyDescriptor(Object.prototype, 'type');

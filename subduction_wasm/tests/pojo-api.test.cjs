@@ -154,6 +154,26 @@ test('flush, delete and close capture a valid call even while its signer is stal
     } finally { release(); watch.close(); }
 });
 
+test('watches report ordered local, settled, and ready lookup markers with plain values', async t => {
+    const n = node(t);
+    const finish = n.beginFirstConnectionAttempt();
+    const watch = n.loadAndWatch(id(1));
+    try {
+        assert.deepEqual((await watch.next()).value, { type: 'storageChecked' });
+        assert.deepEqual((await watch.next()).value, { type: 'lookupLocal', heads: [] });
+        assert.deepEqual((await watch.next()).value, { type: 'peerStates', peers: [] });
+        finish(); finish();
+        const settled = (await deadline(watch.next())).value;
+        plain(settled);
+        assert.deepEqual(settled, { type: 'lookupSettled', heads: [], peers: [] });
+        await n.add(id(1), { commits: [input()] });
+        assert.equal((await deadline(watch.next())).value.type, 'commit');
+        assert.deepEqual((await deadline(watch.next())).value, { type: 'lookupReady', heads: [id(2)] });
+        watch.close();
+        assert.deepEqual(await watch.next(), { done: true });
+    } finally { finish(); watch.close(); }
+});
+
 test('arguments are captured before any async work and frozen input is optional', async t => {
     const n = node(t);
     const commit = input();
@@ -255,10 +275,12 @@ test('peer snapshots are complete plain objects and synced follows accepted data
     const a = node(t), b = node(t);
     const stream = a.loadAndWatch(id(1));
     const next = async () => {
-        const result = await deadline(stream.next());
-        assert.equal(result.done, false);
-        plain(result.value);
-        return result.value;
+        for (;;) {
+            const result = await deadline(stream.next());
+            assert.equal(result.done, false);
+            plain(result.value);
+            if (!result.value.type.startsWith('lookup')) return result.value;
+        }
     };
     try {
         assert.deepEqual(await next(), { type: 'storageChecked' });

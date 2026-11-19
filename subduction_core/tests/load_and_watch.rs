@@ -11,12 +11,20 @@ use subduction_core::{
     timeout::call::CallTimeout,
     watch::{LoadError, PeerState, PeerSyncState, StoredItem, WatchEvent, WatchStream},
 };
-// Ignore peer snapshots in legacy data-delivery assertions. Dedicated peer-state
-// tests consume the unfiltered stream and check snapshot ordering explicitly.
+// Data-only assertions ignore peer snapshots and lookup markers. Dedicated
+// progress tests check their ordering explicitly.
 async fn next_data(stream: &mut WatchStream) -> Option<Result<WatchEvent, LoadError>> {
     loop {
         match stream.next().await {
-            Some(Ok(WatchEvent::PeerStates { .. })) => {}
+            Some(Ok(WatchEvent::PeerStates { .. } | WatchEvent::Lookup(_))) => {}
+            event => return event,
+        }
+    }
+}
+async fn next_non_lookup(stream: &mut WatchStream) -> Option<Result<WatchEvent, LoadError>> {
+    loop {
+        match stream.next().await {
+            Some(Ok(WatchEvent::Lookup(_))) => {}
             event => return event,
         }
     }
@@ -29,7 +37,7 @@ fn is_synced(peers: &[PeerState], peer: PeerId) -> bool {
 // Data/round-order assertions ignore snapshots that only announce pending work.
 async fn next_progress(stream: &mut WatchStream) -> Option<Result<WatchEvent, LoadError>> {
     loop {
-        match stream.next().await {
+        match next_non_lookup(stream).await {
             Some(Ok(WatchEvent::PeerStates { peers }))
                 if !peers.iter().any(|p| p.status == PeerSyncState::Synced) => {}
             event => return event,

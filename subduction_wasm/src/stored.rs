@@ -9,7 +9,9 @@ use core::cell::{Cell, RefCell};
 use futures::{StreamExt, future::AbortHandle};
 use js_sys::{Object, Promise, Reflect, Uint8Array};
 use sedimentree_wasm::pojo;
-use subduction_core::watch::{LoadError, PeerSyncState, StoredItem, WatchEvent, WatchStream};
+use subduction_core::watch::{
+    LoadError, Lookup, LookupOutcome, PeerSyncState, StoredItem, WatchEvent, WatchStream,
+};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(typescript_custom_section)]
@@ -28,6 +30,10 @@ export interface PeerState {
     status: PeerSyncState;
 }
 
+export interface LookupPeer {
+    peerId: PeerId;
+    outcome: "supplied" | "empty" | "unavailable" | "excluded";
+}
 export type WatchEvent =
     | { type: "commit"; metadata: CommitMetadata; blob: Uint8Array }
     | { type: "fragment"; metadata: FragmentMetadata; blob: Uint8Array }
@@ -36,7 +42,11 @@ export type WatchEvent =
      * Accepted data and required recovery precede a peer becoming synced.
      * Covers direct rounds, not upstream forwarding or global document absence. */
     | { type: "peerStates"; peers: PeerState[] }
-    | { type: "rescanRequired" };
+    | { type: "rescanRequired" }
+    | { type: "lookupLocal"; heads: CommitId[] }
+    | { type: "lookupReady"; heads: CommitId[] }
+    /** Empty is not proof of absence. The watch remains live. */
+    | { type: "lookupSettled"; heads: CommitId[]; peers: LookupPeer[] };
 
 export interface LoadAndWatchOptions {
     /** Cancel observation and outstanding sync attempts. Pending reads reject with signal.reason. */
@@ -258,6 +268,35 @@ fn iterator_result(event: Option<WatchEvent>) -> Result<JsValue, JsValue> {
                 }
                 set(&value, "peers", &entries)?;
                 "peerStates"
+            }
+            WatchEvent::Lookup(lookup) => {
+                let (kind, heads) = match lookup {
+                    Lookup::Local { heads } => ("lookupLocal", heads),
+                    Lookup::Ready { heads } => ("lookupReady", heads),
+                    Lookup::Settled { heads, peers } => {
+                        let entries = js_sys::Array::new();
+                        for peer in peers {
+                            let outcome = match peer.outcome {
+                                LookupOutcome::Supplied => "supplied",
+                                LookupOutcome::Empty => "empty",
+                                LookupOutcome::Unavailable => "unavailable",
+                                LookupOutcome::Excluded => "excluded",
+                            };
+                            entries.push(&pojo::object(&[
+                                ("peerId", pojo::hex(peer.peer_id.as_bytes()).into()),
+                                ("outcome", outcome.into()),
+                            ]));
+                        }
+                        set(&value, "peers", &entries)?;
+                        ("lookupSettled", heads)
+                    }
+                };
+                let heads: js_sys::Array = heads
+                    .into_iter()
+                    .map(|head| JsValue::from(pojo::hex(head.as_bytes())))
+                    .collect();
+                set(&value, "heads", &heads)?;
+                kind
             }
             WatchEvent::RescanRequired => "rescanRequired",
         };

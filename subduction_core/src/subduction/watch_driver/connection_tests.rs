@@ -1,5 +1,5 @@
 #![allow(clippy::expect_used)]
-use super::{RoundOutcome, connection_rounds};
+use super::{LoadProgress, RoundOutcome, Startup, connection_rounds};
 use crate::{
     peer::id::PeerId,
     watch::{LoadError, PeerState, PeerSyncState},
@@ -9,14 +9,28 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use futures::{FutureExt, Stream, StreamExt};
 use std::{sync::Mutex, time::Duration};
 
-async fn next<S: Stream<Item = Result<Vec<PeerState>, LoadError>> + Unpin>(
+// These tests assert on connection snapshots, not lookup markers.
+async fn next_peer_progress<S: Stream<Item = Result<LoadProgress, LoadError>> + Unpin>(
+    stream: &mut S,
+) -> Option<Result<LoadProgress, LoadError>> {
+    loop {
+        let progress = stream.next().await?;
+        if !matches!(&progress, Ok(progress) if progress.peers.is_none()) {
+            return Some(progress);
+        }
+    }
+}
+
+async fn next<S: Stream<Item = Result<LoadProgress, LoadError>> + Unpin>(
     stream: &mut S,
 ) -> Vec<PeerState> {
-    tokio::time::timeout(Duration::from_secs(1), stream.next())
+    tokio::time::timeout(Duration::from_secs(1), next_peer_progress(stream))
         .await
         .expect("progress deadline")
         .expect("ongoing stream")
         .expect("progress")
+        .peers
+        .expect("peer snapshot")
 }
 fn states(progress: &[PeerState], expected: &[(PeerId, PeerSyncState)]) {
     assert_eq!(
@@ -30,12 +44,13 @@ fn states(progress: &[PeerState], expected: &[(PeerId, PeerSyncState)]) {
 
 #[tokio::test]
 async fn arrival_during_snapshot_cannot_lose_its_wakeup() {
-    let changed = Arc::new(event_listener::Event::new());
+    let startup = Arc::new(Startup::default());
+    let changed = &startup.changed;
     let current = Mutex::new(vec![]);
     let first = AtomicBool::new(true);
     let (release, wait) = async_channel::bounded(1);
     let mut rounds = Box::pin(connection_rounds(
-        changed.clone(),
+        startup.clone(),
         || async {
             let snapshot = current.lock().expect("snapshot").clone();
             if first.swap(false, Ordering::SeqCst) {
@@ -45,7 +60,7 @@ async fn arrival_during_snapshot_cannot_lose_its_wakeup() {
         },
         |(), _: Arc<()>| async { Ok(RoundOutcome::Synced(false)) },
     ));
-    assert!(rounds.next().now_or_never().is_none());
+    assert!(next_peer_progress(&mut rounds).now_or_never().is_none());
     assert_eq!(changed.total_listeners(), 1);
     let peer = PeerId::new([1; 32]);
     current
@@ -62,12 +77,13 @@ async fn arrival_during_snapshot_cannot_lose_its_wakeup() {
 
 #[tokio::test]
 async fn completed_generation_is_not_retried_but_replacement_is() {
-    let changed = Arc::new(event_listener::Event::new());
+    let startup = Arc::new(Startup::default());
+    let changed = &startup.changed;
     let peer = PeerId::new([2; 32]);
     let current = Mutex::new(vec![(peer, (), Arc::new(()))]);
     let started = AtomicUsize::new(0);
     let mut rounds = Box::pin(connection_rounds(
-        changed.clone(),
+        startup.clone(),
         || async { current.lock().expect("snapshot").clone() },
         |(), _| {
             let started = &started;
@@ -79,9 +95,9 @@ async fn completed_generation_is_not_retried_but_replacement_is() {
     ));
     states(&next(&mut rounds).await, &[(peer, PeerSyncState::Syncing)]);
     states(&next(&mut rounds).await, &[(peer, PeerSyncState::Synced)]);
-    assert!(rounds.next().now_or_never().is_none());
+    assert!(next_peer_progress(&mut rounds).now_or_never().is_none());
     changed.notify(usize::MAX);
-    assert!(rounds.next().now_or_never().is_none());
+    assert!(next_peer_progress(&mut rounds).now_or_never().is_none());
     assert_eq!(started.load(Ordering::SeqCst), 1);
     *current.lock().expect("replace") = vec![(peer, (), Arc::new(()))];
     changed.notify(usize::MAX);
@@ -99,13 +115,14 @@ impl Drop for CountDrop<'_> {
 
 #[tokio::test]
 async fn removal_and_stream_drop_cancel_rounds_and_release_listener() {
-    let changed = Arc::new(event_listener::Event::new());
+    let startup = Arc::new(Startup::default());
+    let changed = &startup.changed;
     let peer = PeerId::new([3; 32]);
     let current = Mutex::new(vec![(peer, (), Arc::new(()))]);
     let started = AtomicUsize::new(0);
     let dropped = AtomicUsize::new(0);
     let mut rounds = Box::pin(connection_rounds(
-        changed.clone(),
+        startup.clone(),
         || async { current.lock().expect("snapshot").clone() },
         |(), _| async {
             let _guard = CountDrop(&dropped);
@@ -114,12 +131,12 @@ async fn removal_and_stream_drop_cancel_rounds_and_release_listener() {
         },
     ));
     states(&next(&mut rounds).await, &[(peer, PeerSyncState::Syncing)]);
-    assert!(rounds.next().now_or_never().is_none());
+    assert!(next_peer_progress(&mut rounds).now_or_never().is_none());
     assert_eq!(started.load(Ordering::SeqCst), 1);
     current.lock().expect("remove").clear();
     changed.notify(usize::MAX);
     states(&next(&mut rounds).await, &[]);
-    assert!(rounds.next().now_or_never().is_none());
+    assert!(next_peer_progress(&mut rounds).now_or_never().is_none());
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
     current
         .lock()
@@ -127,7 +144,7 @@ async fn removal_and_stream_drop_cancel_rounds_and_release_listener() {
         .push((peer, (), Arc::new(())));
     changed.notify(usize::MAX);
     states(&next(&mut rounds).await, &[(peer, PeerSyncState::Syncing)]);
-    assert!(rounds.next().now_or_never().is_none());
+    assert!(next_peer_progress(&mut rounds).now_or_never().is_none());
     assert_eq!(started.load(Ordering::SeqCst), 2);
     drop(rounds);
     assert_eq!(dropped.load(Ordering::SeqCst), 2);
@@ -136,10 +153,11 @@ async fn removal_and_stream_drop_cancel_rounds_and_release_listener() {
 
 #[tokio::test]
 async fn distinct_peers_are_sorted_and_all_outcomes_are_reported() {
-    let changed = Arc::new(event_listener::Event::new());
+    let startup = Arc::new(Startup::default());
+    let changed = &startup.changed;
     let current = Mutex::new(vec![]);
     let mut rounds = Box::pin(connection_rounds(
-        changed.clone(),
+        startup.clone(),
         || async { current.lock().expect("snapshot").clone() },
         |result, _: Arc<()>| async move { Ok(result) },
     ));
@@ -174,13 +192,14 @@ async fn distinct_peers_are_sorted_and_all_outcomes_are_reported() {
 
 #[tokio::test]
 async fn one_synced_connection_covers_peer_but_disconnecting_it_uncovers_pending_attempt() {
-    let changed = Arc::new(event_listener::Event::new());
+    let startup = Arc::new(Startup::default());
+    let changed = &startup.changed;
     let peer = PeerId::new([4; 32]);
     let stalled = Arc::new(());
     let good = Arc::new(());
     let current = Mutex::new(vec![(peer, false, stalled.clone())]);
     let mut rounds = Box::pin(connection_rounds(
-        changed.clone(),
+        startup.clone(),
         || async { current.lock().expect("snapshot").clone() },
         |respond, _| async move {
             if !respond {
@@ -190,7 +209,7 @@ async fn one_synced_connection_covers_peer_but_disconnecting_it_uncovers_pending
         },
     ));
     states(&next(&mut rounds).await, &[(peer, PeerSyncState::Syncing)]);
-    assert!(rounds.next().now_or_never().is_none());
+    assert!(next_peer_progress(&mut rounds).now_or_never().is_none());
     current.lock().expect("add").push((peer, true, good));
     changed.notify(usize::MAX);
     states(&next(&mut rounds).await, &[(peer, PeerSyncState::Synced)]);
@@ -204,11 +223,11 @@ async fn one_synced_connection_covers_peer_but_disconnecting_it_uncovers_pending
 
 #[tokio::test]
 async fn completion_cannot_certify_a_replacement_registered_during_the_round() {
-    let changed = Arc::new(event_listener::Event::new());
+    let startup = Arc::new(Startup::default());
     let peer = PeerId::new([5; 32]);
     let current = Mutex::new(vec![(peer, true, Arc::new(()))]);
     let mut rounds = Box::pin(connection_rounds(
-        changed.clone(),
+        startup.clone(),
         || async { current.lock().expect("snapshot").clone() },
         |replace, _| {
             let current = &current;
@@ -223,14 +242,15 @@ async fn completion_cannot_certify_a_replacement_registered_during_the_round() {
     ));
     states(&next(&mut rounds).await, &[(peer, PeerSyncState::Syncing)]);
     assert!(
-        rounds.next().now_or_never().is_none(),
+        next_peer_progress(&mut rounds).now_or_never().is_none(),
         "no synced result from retired generation"
     );
 }
 
 #[tokio::test]
 async fn pending_attempts_outweigh_failures_and_failures_outweigh_exclusions() {
-    let changed = Arc::new(event_listener::Event::new());
+    let startup = Arc::new(Startup::default());
+    let changed = &startup.changed;
     let peer = PeerId::new([6; 32]);
     let failed = Arc::new(());
     let current = Mutex::new(vec![
@@ -240,7 +260,7 @@ async fn pending_attempts_outweigh_failures_and_failures_outweigh_exclusions() {
     ]);
     let (finish, pending) = async_channel::bounded(1);
     let mut rounds = Box::pin(connection_rounds(
-        changed.clone(),
+        startup.clone(),
         || async { current.lock().expect("snapshot").clone() },
         |result, _| {
             let pending = pending.clone();
@@ -254,7 +274,7 @@ async fn pending_attempts_outweigh_failures_and_failures_outweigh_exclusions() {
     ));
     states(&next(&mut rounds).await, &[(peer, PeerSyncState::Syncing)]);
     assert!(
-        rounds.next().now_or_never().is_none(),
+        next_peer_progress(&mut rounds).now_or_never().is_none(),
         "a failure cannot hide a pending attempt"
     );
     finish.send(RoundOutcome::Excluded).await.expect("finish");

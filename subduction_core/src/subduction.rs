@@ -64,8 +64,10 @@ pub(crate) mod ingest;
 mod mutation;
 pub(crate) mod peers;
 mod snapshot;
-mod watch_driver;
+pub(crate) mod startup;
+pub(crate) mod watch_driver;
 pub use peers::{SendPushes, upstream_peers};
+pub use startup::FirstConnectionAttempt;
 use watch_driver::RoundOutcome;
 pub(crate) mod spawn_guard;
 pub mod upstream_fetch;
@@ -184,7 +186,7 @@ pub struct Subduction<
 
     /// Broadcast wakeups for active loaders to reconcile connection generations.
     forwarding: Arc<forwarding::Forwarding>,
-    connections_changed: Arc<event_listener::Event>,
+    startup: Arc<startup::Startup>,
 
     /// Per-connection multiplexers for request-response correlation.
     ///
@@ -433,6 +435,7 @@ where
         let (abort_manager_handle, abort_manager_reg) = AbortHandle::new_pair();
         let (abort_listener_handle, abort_listener_reg) = AbortHandle::new_pair();
 
+        let startup = Arc::new(startup::Startup::default());
         let sd = Arc::new(Self {
             handler,
             discovery_id,
@@ -442,8 +445,8 @@ where
             depth_metric,
             minimized_tree_store,
             connections,
+            startup,
             forwarding: Arc::default(),
-            connections_changed: Arc::new(event_listener::Event::new()),
             multiplexers: Arc::new(Mutex::new(MultiplexerMap::new())),
             subscriptions,
             storage,
@@ -673,6 +676,7 @@ where
     /// await), the listener drains its outstanding spawned `Handler::handle`
     /// dispatch tasks before exiting. Idempotent.
     pub fn shutdown(&self) {
+        self.startup.close();
         self.forwarding.close();
         self.storage.state.close();
         self.manager_channel.close();
@@ -711,14 +715,13 @@ where
                     .into_values()
                     .flat_map(NonEmpty::into_iter)
                     .collect();
+                self.startup.connections_changing();
                 (conns, multiplexers.detach_all())
             };
             // Clear here so that we don't erase new connections established
             // whilst we're draining old connections.
             self.subscriptions.lock().await.clear();
             self.outgoing_subscriptions.lock().await.clear();
-            self.connections_changed.notify(usize::MAX);
-            self.forwarding.connected();
             (conns, muxes)
         };
 
@@ -773,8 +776,8 @@ where
             let mut connections = self.connections.lock().await;
             let mut multiplexers = self.multiplexers.lock().await;
             connections.remove(peer_id).map(|conns| {
+                self.startup.connections_changing();
                 let muxes = multiplexers.detach_peer(peer_id);
-                self.connections_changed.notify(usize::MAX);
                 (conns, muxes)
             })
         };
@@ -889,8 +892,11 @@ where
         }
 
         let mux = Arc::new(Multiplexer::new(peer_id, self.default_roundtrip_timeout));
-        self.multiplexers.lock().await.insert(conn.clone(), mux);
-        self.connections_changed.notify(usize::MAX);
+        {
+            let mut multiplexers = self.multiplexers.lock().await;
+            self.startup.connections_changing();
+            multiplexers.insert(conn.clone(), mux);
+        }
         self.forwarding.connected();
 
         true
@@ -943,12 +949,12 @@ where
                     return None;
                 }
             };
+            self.startup.connections_changing();
             let detached = if last {
                 multiplexers.detach_peer(&peer_id)
             } else {
                 multiplexers.detach_connection(conn)
             };
-            self.connections_changed.notify(usize::MAX);
             (last, detached)
         };
 
@@ -1139,6 +1145,9 @@ where
     /// not end observation. `StorageChecked` marks a checked local view, not global
     /// synchronization. Cached contents may be partial or stale, so they do not
     /// skip peer work. Empty successful rounds also mark their peer as `Synced`.
+    /// Lookup markers report local heads, readiness, and search or settlement
+    /// throughout the watch. Initial connection attempts can delay settlement
+    /// but do not block delivery of history.
     ///
     /// Opening schedules the local scan. Once it succeeds, peer rounds run even
     /// if the caller never polls the stream. Slow readers can miss intermediate
@@ -1154,6 +1163,13 @@ where
         'a: 'static,
     {
         Async::start_watch(self.clone(), id)
+    }
+
+    /// Register an expected initial connection before starting the connector.
+    /// Register the full initial set before opening watches. Returns no handle
+    /// after shutdown. Unknown inbound peers and retries need not register.
+    pub fn begin_first_connection_attempt(&self) -> Option<FirstConnectionAttempt> {
+        self.startup.begin()
     }
 
     /// Get all blobs associated with a given sedimentree ID from local storage.
@@ -3140,6 +3156,7 @@ impl<
 > Drop for Subduction<'a, Async, E, Conn, Hdl, Metric>
 {
     fn drop(&mut self) {
+        self.startup.close();
         self.forwarding.close();
         self.storage.state.close();
         self.abort_manager_handle.abort();
@@ -3702,7 +3719,7 @@ where
         let Some(watch) = watch else {
             let (abort, _) = AbortHandle::new_pair();
             drop(sender.try_send(Err(crate::watch::LoadError::Deleted)));
-            return crate::watch::WatchStream::new(receiver, abort, Arc::default());
+            return WatchStream::new(receiver, abort, Arc::default());
         };
         let epoch = watch.epoch.clone();
         let spawner = node.spawner.clone();
@@ -3712,7 +3729,7 @@ where
             let result = {
                 let node = &node;
                 let rounds = watch_driver::connection_rounds(
-                    node.connections_changed.clone(),
+                    node.startup.clone(),
                     || async {
                         node.multiplexers
                             .lock()
@@ -3725,7 +3742,8 @@ where
                     |conn, mux| async move { node.sync_stored_connection(conn, mux, id).await },
                 );
 
-                let work = watch_driver::follow(&fetcher, &watch, &sender, rounds);
+                let mut output = watch_driver::Output::new(&sender, &node.depth_metric);
+                let work = watch_driver::follow(&fetcher, &watch, &mut output, rounds);
                 let stopped = async {
                     let closed = fetcher.coordination().wait_closed();
                     let deleted = watch.epoch.wait_retired();
@@ -3747,7 +3765,8 @@ where
                 *driver_terminal.lock() = Some(error);
             }
         }));
-        WatchStream::new(receiver, abort, terminal).with_epoch(epoch)
+        WatchStream::new(receiver, abort, terminal)
+            .with_epoch(epoch)
     }
 
     #[allow(clippy::type_complexity)]
@@ -3948,11 +3967,11 @@ mod tests {
         let (node, _listener, _manager) = new_test_subduction();
         for removal in 0..4 {
             let conn = MockConnection::new().authenticated();
-            let registered = node.connections_changed.listen();
+            let registered = node.startup.changed.listen();
             assert!(node.add_connection(conn.clone()).await?);
             assert!(registered.now_or_never().is_some());
 
-            let removed = node.connections_changed.listen();
+            let removed = node.startup.changed.listen();
             match removal {
                 0 => assert!(node.disconnect(&conn).await?),
                 1 => assert!(node.disconnect_from_peer(&conn.peer_id()).await?),
