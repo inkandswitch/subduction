@@ -91,7 +91,10 @@ use crate::{
     minimized_tree_store::MinimizedTreeStore,
     nonce_cache::NonceCache,
     peer::{counter::PeerCounter, id::PeerId},
-    policy::{connection::ConnectionPolicy, storage::StoragePolicy},
+    policy::{
+        connection::ConnectionPolicy,
+        storage::{StoragePolicy, Upstream},
+    },
     remote_heads::{RemoteHeads, RemoteHeadsNotifier},
     spawn::Spawn,
     storage::{
@@ -1202,12 +1205,27 @@ where
         Ok(())
     }
 
-    /// Forward an inbound subscription for `id` to every peer this node
-    /// dialed ([`Direction::Dialed`](crate::authenticated::Direction::Dialed))
-    /// other than `originator`, via [`sync_with_peer`](Self::sync_with_peer)
-    /// with `subscribe = true`. Upstream is a property of the peer, not the
-    /// socket: a peer we dialed on any connection counts. Peers that only
-    /// dialed us are never subscribed on a third party's behalf. Best-effort; per-peer errors are logged. See
+    /// Resolve the initiation preference. The caller must still check storage
+    /// authorization, just as for an explicit sync.
+    async fn is_upstream(&self, peer: PeerId, id: SedimentreeId) -> bool {
+        let upstream = match self.storage.policy().upstream(peer, id) {
+            Some(decision) => decision.await,
+            None => Upstream::ByDirection,
+        };
+        let links = self.links.snapshot_peer(&peer).await;
+        match upstream {
+            Upstream::Include => !links.is_empty(),
+            Upstream::Exclude => false,
+            Upstream::ByDirection => links.iter().any(|link| {
+                link.connection().direction() == crate::authenticated::Direction::Dialed
+            }),
+        }
+    }
+
+    /// Forward an inbound subscription for `id` to upstream peers other than
+    /// `originator`. By default a peer is upstream if we dialed any live
+    /// connection to it; [`StoragePolicy::upstream`] can override this for the
+    /// tree. Best-effort; per-peer errors are logged. See
     /// `design/sync/subscriptions.md#upstream-propagation-relay-topologies`.
     ///
     /// # Concurrency
@@ -1233,7 +1251,14 @@ where
     ///
     /// [`outgoing_subscriptions`]: Self::outgoing_subscriptions
     pub(crate) async fn propagate_subscription(&self, id: SedimentreeId, originator: PeerId) {
-        let peers = self.links.upstream_peers(originator).await;
+        let candidates = self.connected_peer_ids().await;
+        let peers: Vec<_> =
+            futures::stream::iter(candidates.into_iter().filter(|peer| *peer != originator))
+                .map(|peer| async move { self.is_upstream(peer, id).await.then_some(peer) })
+                .buffer_unordered(8)
+                .filter_map(core::future::ready)
+                .collect()
+                .await;
 
         if peers.is_empty() {
             return;
@@ -2741,6 +2766,10 @@ impl<
 {
     type FetchDisallowed = E::FetchDisallowed;
     type PutDisallowed = E::PutDisallowed;
+
+    fn upstream(&self, peer: PeerId, id: SedimentreeId) -> Option<Async::Future<'_, Upstream>> {
+        self.storage.policy().upstream(peer, id)
+    }
 
     fn authorize_fetch(
         &self,

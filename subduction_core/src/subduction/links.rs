@@ -16,7 +16,7 @@ use sedimentree_core::{
     sedimentree::FingerprintSummary,
 };
 
-use super::{dial, error::AddConnectionError, peers};
+use super::{dial, error::AddConnectionError};
 use crate::{
     authenticated::Authenticated,
     connection::{
@@ -275,18 +275,6 @@ impl<C: Clone, F: FutureForm> LinkRegistry<C, F> {
 
     pub(super) async fn peer_ids(&self) -> Set<PeerId> {
         self.inner.lock().await.by_peer.keys().copied().collect()
-    }
-
-    pub(super) async fn upstream_peers(&self, originator: PeerId) -> Vec<PeerId> {
-        peers::upstream_peers(
-            self.inner
-                .lock()
-                .await
-                .by_peer
-                .iter()
-                .map(|(peer, links)| (*peer, links.iter().map(|l| l.connection.direction()))),
-            originator,
-        )
     }
 
     pub(super) async fn count(&self) -> usize {
