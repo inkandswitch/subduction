@@ -16,7 +16,7 @@ use subduction_core::{
     handler::sync::SyncHandler,
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
-    storage::traits::Storage,
+    storage::{mutation::MutationBarrier, traits::Storage},
     subduction::{AddOptions, Batch, Subduction, builder::SubductionBuilder},
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
@@ -44,6 +44,7 @@ pub struct PeerSyncReport {
 pub(crate) trait Core: Send + Sync {
     fn shutdown(&self);
     fn notify_policy_changed(&self, id: SedimentreeId);
+    fn mutation_barrier(&self, ids: Option<&[SedimentreeId]>) -> MutationBarrier;
     fn load_and_watch(&self, id: SedimentreeId) -> WatchStream;
     fn add(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>>;
     fn remove(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>>;
@@ -81,6 +82,9 @@ where
 {
     fn shutdown(&self) {
         self.0.shutdown();
+    }
+    fn mutation_barrier(&self, ids: Option<&[SedimentreeId]>) -> MutationBarrier {
+        self.0.mutation_barrier(ids)
     }
     fn notify_policy_changed(&self, id: SedimentreeId) {
         self.0.notify_policy_changed(id);
