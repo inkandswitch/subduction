@@ -1033,6 +1033,17 @@ where
         }
     }
 
+    /// Capture a persistence barrier for the given IDs, or all trees if omitted.
+    ///
+    /// The barrier includes admitted writes (including inbound writes) and
+    /// deletions. It never waits for later admission or for network delivery.
+    pub fn mutation_barrier(
+        &self,
+        ids: Option<&[SedimentreeId]>,
+    ) -> crate::storage::mutation::MutationBarrier {
+        self.storage.state.admission.barrier(ids)
+    }
+
     /// Remove a sedimentree locally and delete all associated data from storage.
     ///
     /// # Errors
@@ -3072,11 +3083,16 @@ impl<Async: FutureForm, Store, Policy, Trees> StorageTasks<Store, Policy, Trees>
                 let Request {
                     fetcher,
                     operation,
+                    mut admitted,
                     tracked,
                     reply,
                 } = request;
                 let minimized_tree_store = minimized_tree_store.clone();
                 let _task = task_spawner.spawn(Async::from_future(async move {
+                    if !admitted.turn().await {
+                        drop(reply.try_send(Err(MutationError::Closed)));
+                        return;
+                    }
                     let update = operation.update();
                     // Avoid notification clones when nobody observes this tree.
                     // A watcher joining mid-write waits for settlement, then scans.
@@ -3097,7 +3113,13 @@ impl<Async: FutureForm, Store, Policy, Trees> StorageTasks<Store, Policy, Trees>
                         )
                         .await
                         .map_err(MutationError::Storage);
+                    let error = result
+                        .as_ref()
+                        .err()
+                        .map(alloc::string::ToString::to_string);
+                    admitted.wait_to_acknowledge().await;
                     drop(reply.try_send(result));
+                    admitted.settle(error);
                 }));
             };
             loop {

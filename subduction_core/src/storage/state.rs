@@ -109,11 +109,13 @@ pub(crate) const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Debug, Default)]
 pub(crate) struct StorageState {
     trees: Mutex<Map<SedimentreeId, Weak<TreeState>>>,
+    pub(crate) admission: Arc<super::mutation::admission::Admission>,
     closed: core::sync::atomic::AtomicBool,
     changed: event_listener::Event,
 }
 impl StorageState {
     pub(crate) fn close(&self) {
+        self.admission.close();
         self.closed
             .store(true, core::sync::atomic::Ordering::Release);
         self.changed.notify(usize::MAX);
@@ -217,6 +219,16 @@ impl TreeCoordination {
     /// Wait until the shared storage mutation driver closes.
     pub(crate) async fn wait_closed(&self) {
         self.state.owner.wait_closed().await;
+    }
+
+    pub(crate) fn admit_mutation(
+        &self,
+        exclusive: bool,
+    ) -> Option<(super::mutation::admission::Admitted, TrackedMutation)> {
+        self.state
+            .owner
+            .admission
+            .admit(self.state.id, exclusive, || self.track_mutation())
     }
 
     /// Mark a write or delete as pending, before starting its storage work.

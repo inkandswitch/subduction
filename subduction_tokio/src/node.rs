@@ -423,6 +423,25 @@ impl NodeHandle {
         self.operation(move |core| Box::pin(async move { core.blobs(id).await }))
             .await
     }
+    /// Capture and drain admitted persistence on the selected trees (all if
+    /// omitted). The captured barrier is independent of forwarding and sync.
+    ///
+    /// # Errors
+    /// Returns a lifecycle error if admission is closed. Persistence failures
+    /// in the captured operations are reported in the returned vector.
+    pub async fn flush(
+        &self,
+        ids: Option<&[SedimentreeId]>,
+    ) -> Result<Vec<subduction_core::storage::mutation::PersistenceFailure>, Error> {
+        let ids = ids.map(<[SedimentreeId]>::to_vec);
+        let barrier = self
+            .operation(move |core| {
+                Box::pin(async move { Ok(core.mutation_barrier(ids.as_deref())) })
+            })
+            .await?;
+        Ok(barrier.wait().await)
+    }
+
     /// Reconsider automatic synchronization for an open document.
     /// # Errors
     /// Returns a lifecycle error if admission is closed.
