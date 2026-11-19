@@ -42,6 +42,7 @@ use testresult::TestResult;
 
 const FORWARD: AddOptions = AddOptions {
     sync: WriteSync::Forward,
+    if_absent: false,
 };
 
 type Conn = MessageTransport<ChannelTransport>;

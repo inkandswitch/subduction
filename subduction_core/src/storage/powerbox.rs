@@ -99,8 +99,26 @@ impl<Store: Storage<Async>, Auth, Async: FutureForm> StoragePowerbox<Store, Auth
     where
         Auth: StoragePolicy<Async>,
     {
-        self.policy.authorize_put(requestor, author, id).await?;
-        Ok(self.local_putter(id))
+        let fetcher = self.local_fetcher(id);
+        let epoch = fetcher.coordination().epoch();
+        self.get_putter_in_epoch(requestor, author, fetcher, epoch)
+            .await
+    }
+    pub(crate) async fn get_putter_in_epoch(
+        &self,
+        requestor: PeerId,
+        author: VerifiedAuthor,
+        mut fetcher: Fetcher<Async, Store>,
+        epoch: Arc<super::state::TreeEpoch>,
+    ) -> Result<Putter<Async, Store>, Auth::PutDisallowed>
+    where
+        Auth: StoragePolicy<Async>,
+    {
+        self.policy
+            .authorize_put(requestor, author, fetcher.sedimentree_id())
+            .await?;
+        fetcher.expected_epoch = Some(epoch);
+        Ok(Putter::new(fetcher, self.submission.clone()))
     }
     /// The node trusts its own writes; remote writes must use `get_putter`.
     pub(crate) fn local_putter(&self, id: SedimentreeId) -> Putter<Async, Store> {

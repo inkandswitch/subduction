@@ -8,7 +8,7 @@ mod checkpointed_buffer;
 
 pub(crate) use checkpointed_buffer::{CheckpointedBuffer, Delivery};
 
-use crate::peer::id::PeerId;
+use crate::{peer::id::PeerId, storage::state::TreeEpoch};
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{
     pin::Pin,
@@ -112,6 +112,9 @@ pub enum LoadError {
     /// The node closed or lost the ability to certify storage observation.
     #[error("stored-data observation closed")]
     Closed,
+    /// The observed tree was deleted locally.
+    #[error("observed tree deleted locally")]
+    Deleted,
     /// Storage or local response processing failed.
     #[error("loading failed: {0}")]
     Operation(String),
@@ -124,6 +127,7 @@ pub struct WatchStream {
     abort: AbortHandle,
     terminal: Arc<spin::Mutex<Option<LoadError>>>,
     ended: bool,
+    epoch: Option<Arc<TreeEpoch>>,
 }
 impl WatchStream {
     pub(crate) fn new(
@@ -136,7 +140,12 @@ impl WatchStream {
             abort,
             terminal,
             ended: false,
+            epoch: None,
         }
+    }
+    pub(crate) fn with_epoch(mut self, epoch: Arc<TreeEpoch>) -> Self {
+        self.epoch = Some(epoch);
+        self
     }
 
     /// Cancel the producer; pending reads wake with a closed error. Adapters
@@ -158,6 +167,10 @@ impl Stream for WatchStream {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if self.ended {
             return Poll::Ready(None);
+        }
+        if self.epoch.as_ref().is_some_and(|epoch| epoch.retired()) {
+            self.close();
+            return Poll::Ready(Some(Err(LoadError::Deleted)));
         }
         let event = core::task::ready!(self.receiver.as_mut().poll_next(cx))
             .unwrap_or_else(|| Err(self.terminal.lock().take().unwrap_or(LoadError::Closed)));

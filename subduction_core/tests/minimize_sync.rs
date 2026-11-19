@@ -38,6 +38,7 @@ use testresult::TestResult;
 
 const FORWARD: AddOptions = AddOptions {
     sync: WriteSync::Forward,
+    if_absent: false,
 };
 
 /// Create a `CommitId` with `n` leading zero bytes.

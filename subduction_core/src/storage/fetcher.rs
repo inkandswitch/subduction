@@ -26,6 +26,7 @@ pub struct Fetcher<Async: FutureForm, Store: Storage<Async>> {
     storage: Arc<Store>,
     sedimentree_id: SedimentreeId,
     coordination: super::state::TreeCoordination,
+    pub(crate) expected_epoch: Option<Arc<super::state::TreeEpoch>>,
     _marker: PhantomData<Async>,
 }
 
@@ -42,6 +43,7 @@ impl<Async: FutureForm, Store: Storage<Async>> Fetcher<Async, Store> {
             storage,
             sedimentree_id,
             coordination,
+            expected_epoch: None,
             _marker: PhantomData,
         }
     }
@@ -149,6 +151,7 @@ impl<Async: FutureForm, Store: Storage<Async>> Clone for Fetcher<Async, Store> {
             storage: self.storage.clone(),
             sedimentree_id: self.sedimentree_id,
             coordination: self.coordination.clone(),
+            expected_epoch: self.expected_epoch.clone(),
             _marker: PhantomData,
         }
     }

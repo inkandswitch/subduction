@@ -48,12 +48,12 @@ use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
 
 use async_channel::{Receiver, Sender};
 use async_tungstenite::tokio::{accept_async, client_async, connect_async_with_config};
-use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
 #[cfg(feature = "pprof-profile")]
 use criterion_pprof::criterion::{Output, PProfProfiler};
 use future_form::{FutureForm, Sendable};
 use futures_util::StreamExt;
-use rand::{RngExt, SeedableRng, rngs::StdRng};
+use rand::{rngs::StdRng, RngExt, SeedableRng};
 use sedimentree_core::{
     blob::Blob, depth::CountLeadingZeroBytes, id::SedimentreeId, loose_commit::id::CommitId,
 };
@@ -62,22 +62,22 @@ use subduction_core::{
     connection::message::SyncMessage,
     effects::config::Config,
     handler::sync::SyncHandler,
-    handshake::{self, Handshake, audience::Audience},
+    handshake::{self, audience::Audience, Handshake},
     nonce_cache::NonceCache,
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
+    subduction::{batch::AddOptions, builder::SubductionBuilder, Subduction},
     test_utils::commit_record,
     timeout::call::CallTimeout,
     timestamp::TimestampSeconds,
 };
 use subduction_crypto::{nonce::Nonce, signer::memory::MemorySigner};
 use subduction_websocket::{
-    DEFAULT_MAX_MESSAGE_SIZE,
     tokio::{
-        TimeoutTokio, TrackedTokioSpawn, client::TokioWebSocketClient, server::TokioWebSocketServer,
+        client::TokioWebSocketClient, server::TokioWebSocketServer, TimeoutTokio, TrackedTokioSpawn,
     },
+    DEFAULT_MAX_MESSAGE_SIZE,
 };
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
@@ -846,6 +846,8 @@ fn bench_single_commit_sync(c: &mut Criterion) {
                                 .expect("valid record fixture"),
                             subduction_core::subduction::batch::AddOptions {
                                 sync: subduction_core::subduction::batch::WriteSync::Forward,
+
+                                ..Default::default()
                             },
                         )
                         .await
@@ -903,6 +905,8 @@ fn bench_batch_sync(c: &mut Criterion) {
                                     subduction_core::subduction::batch::AddOptions {
                                         sync:
                                             subduction_core::subduction::batch::WriteSync::Forward,
+
+                                        ..Default::default()
                                     },
                                 )
                                 .await
@@ -964,6 +968,8 @@ fn bench_large_blob_sync(c: &mut Criterion) {
                                     .expect("valid record fixture"),
                                 subduction_core::subduction::batch::AddOptions {
                                     sync: subduction_core::subduction::batch::WriteSync::Forward,
+
+                                    ..Default::default()
                                 },
                             )
                             .await
@@ -1033,6 +1039,8 @@ fn bench_bidirectional_sync(c: &mut Criterion) {
                                     .expect("valid record fixture"),
                                 subduction_core::subduction::batch::AddOptions {
                                     sync: subduction_core::subduction::batch::WriteSync::Forward,
+
+                                    ..Default::default()
                                 },
                             )
                             .await
@@ -1117,6 +1125,8 @@ fn bench_incremental_sync(c: &mut Criterion) {
                             .expect("valid record fixture"),
                         subduction_core::subduction::batch::AddOptions {
                             sync: subduction_core::subduction::batch::WriteSync::Forward,
+
+                            ..Default::default()
                         },
                     )
                     .await
@@ -1170,6 +1180,8 @@ fn bench_concurrent_clients(c: &mut Criterion) {
                                         commit_record(sed_id, head, BTreeSet::new(), blob).expect("valid record fixture"),
                                         subduction_core::subduction::batch::AddOptions {
                                             sync: subduction_core::subduction::batch::WriteSync::Forward,
+
+                                            ..Default::default()
                                         },
                                     )
                                     .await
@@ -1247,6 +1259,8 @@ fn bench_concurrent_clients_fs(c: &mut Criterion) {
                                         commit_record(sed_id, head, BTreeSet::new(), blob).expect("valid record fixture"),
                                         subduction_core::subduction::batch::AddOptions {
                                             sync: subduction_core::subduction::batch::WriteSync::Forward,
+
+                                            ..Default::default()
                                         },
                                     )
                                     .await

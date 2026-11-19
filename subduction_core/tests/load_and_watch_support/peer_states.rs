@@ -80,6 +80,7 @@ async fn initial_empty_snapshot_then_arrival_empty_check_disconnect_and_reconnec
         .expect("valid record fixture"),
         AddOptions {
             sync: WriteSync::Forward,
+            ..Default::default()
         },
     )
     .await
