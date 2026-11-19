@@ -64,8 +64,10 @@ pub(crate) mod ingest;
 mod mutation;
 pub(crate) mod peers;
 mod snapshot;
-mod watch_driver;
+pub(crate) mod startup;
+pub(crate) mod watch_driver;
 pub use peers::{SendPushes, upstream_peers};
+pub use startup::FirstConnectionAttempt;
 use watch_driver::RoundOutcome;
 pub(crate) mod spawn_guard;
 pub mod upstream_fetch;
@@ -185,6 +187,7 @@ pub struct Subduction<
     /// Broadcast wakeups for active loaders to reconcile connection generations.
     forwarding: Arc<forwarding::Forwarding>,
     connections_changed: Arc<event_listener::Event>,
+    startup: Arc<startup::Startup>,
 
     /// Per-connection multiplexers for request-response correlation.
     ///
@@ -433,6 +436,7 @@ where
         let (abort_manager_handle, abort_manager_reg) = AbortHandle::new_pair();
         let (abort_listener_handle, abort_listener_reg) = AbortHandle::new_pair();
 
+        let startup = Arc::new(startup::Startup::default());
         let sd = Arc::new(Self {
             handler,
             discovery_id,
@@ -442,8 +446,9 @@ where
             depth_metric,
             minimized_tree_store,
             connections,
+            connections_changed: startup.changed.clone(),
+            startup,
             forwarding: Arc::default(),
-            connections_changed: Arc::new(event_listener::Event::new()),
             multiplexers: Arc::new(Mutex::new(MultiplexerMap::new())),
             subscriptions,
             storage,
@@ -673,6 +678,7 @@ where
     /// await), the listener drains its outstanding spawned `Handler::handle`
     /// dispatch tasks before exiting. Idempotent.
     pub fn shutdown(&self) {
+        self.startup.close();
         self.forwarding.close();
         self.storage.state.close();
         self.manager_channel.close();
@@ -711,14 +717,13 @@ where
                     .into_values()
                     .flat_map(NonEmpty::into_iter)
                     .collect();
+                self.startup.connections_changing();
                 (conns, multiplexers.detach_all())
             };
             // Clear here so that we don't erase new connections established
             // whilst we're draining old connections.
             self.subscriptions.lock().await.clear();
             self.outgoing_subscriptions.lock().await.clear();
-            self.connections_changed.notify(usize::MAX);
-            self.forwarding.connected();
             (conns, muxes)
         };
 
@@ -773,8 +778,8 @@ where
             let mut connections = self.connections.lock().await;
             let mut multiplexers = self.multiplexers.lock().await;
             connections.remove(peer_id).map(|conns| {
+                self.startup.connections_changing();
                 let muxes = multiplexers.detach_peer(peer_id);
-                self.connections_changed.notify(usize::MAX);
                 (conns, muxes)
             })
         };
@@ -889,8 +894,11 @@ where
         }
 
         let mux = Arc::new(Multiplexer::new(peer_id, self.default_roundtrip_timeout));
-        self.multiplexers.lock().await.insert(conn.clone(), mux);
-        self.connections_changed.notify(usize::MAX);
+        {
+            let mut multiplexers = self.multiplexers.lock().await;
+            self.startup.connections_changing();
+            multiplexers.insert(conn.clone(), mux);
+        }
         self.forwarding.connected();
 
         true
@@ -943,12 +951,12 @@ where
                     return None;
                 }
             };
+            self.startup.connections_changing();
             let detached = if last {
                 multiplexers.detach_peer(&peer_id)
             } else {
                 multiplexers.detach_connection(conn)
             };
-            self.connections_changed.notify(usize::MAX);
             (last, detached)
         };
 
@@ -1153,7 +1161,24 @@ where
         Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
         'a: 'static,
     {
-        Async::start_watch(self.clone(), id)
+        Async::start_watch(self.clone(), id, false)
+    }
+
+    /// Register an expected initial connection before starting the connector.
+    /// Register the full initial set before opening lookups. Returns no handle
+    /// after shutdown. Unknown inbound peers and retries need not register.
+    pub fn begin_first_connection_attempt(&self) -> Option<FirstConnectionAttempt> {
+        self.startup.begin()
+    }
+
+    /// Like `load_and_watch`, with local, ready and settled lookup markers.
+    /// Initial connection attempts only gate the settled marker, not history.
+    pub fn load_and_watch_lookup(self: &Arc<Self>, id: SedimentreeId) -> WatchStream
+    where
+        Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
+        'a: 'static,
+    {
+        Async::start_watch(self.clone(), id, true)
     }
 
     /// Get all blobs associated with a given sedimentree ID from local storage.
@@ -3140,6 +3165,7 @@ impl<
 > Drop for Subduction<'a, Async, E, Conn, Hdl, Metric>
 {
     fn drop(&mut self) {
+        self.startup.close();
         self.forwarding.close();
         self.storage.state.close();
         self.abort_manager_handle.abort();
@@ -3427,6 +3453,7 @@ pub trait NodeTasks<
     fn start_watch(
         node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
         id: SedimentreeId,
+        lookup: bool,
     ) -> WatchStream
     where
         'a: 'static,
@@ -3690,6 +3717,7 @@ where
     fn start_watch(
         node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
         id: SedimentreeId,
+        lookup: bool,
     ) -> WatchStream
     where
         'a: 'static,
@@ -3702,9 +3730,11 @@ where
         let Some(watch) = watch else {
             let (abort, _) = AbortHandle::new_pair();
             drop(sender.try_send(Err(crate::watch::LoadError::Deleted)));
-            return crate::watch::WatchStream::new(receiver, abort, Arc::default());
+            return WatchStream::new(receiver, abort, Arc::default());
         };
         let epoch = watch.epoch.clone();
+        let lookup_active = Arc::new(core::sync::atomic::AtomicBool::new(lookup));
+        let active = lookup_active.clone();
         let spawner = node.spawner.clone();
         let terminal = Arc::new(spin::Mutex::new(None));
         let driver_terminal = terminal.clone();
@@ -3713,6 +3743,7 @@ where
                 let node = &node;
                 let rounds = watch_driver::connection_rounds(
                     node.connections_changed.clone(),
+                    lookup.then(|| node.startup.clone()),
                     || async {
                         node.multiplexers
                             .lock()
@@ -3725,7 +3756,9 @@ where
                     |conn, mux| async move { node.sync_stored_connection(conn, mux, id).await },
                 );
 
-                let work = watch_driver::follow(&fetcher, &watch, &sender, rounds);
+                let mut output =
+                    watch_driver::Output::new(&sender, &node.depth_metric, active, lookup);
+                let work = watch_driver::follow(&fetcher, &watch, &mut output, rounds);
                 let stopped = async {
                     let closed = fetcher.coordination().wait_closed();
                     let deleted = watch.epoch.wait_retired();
@@ -3747,7 +3780,9 @@ where
                 *driver_terminal.lock() = Some(error);
             }
         }));
-        WatchStream::new(receiver, abort, terminal).with_epoch(epoch)
+        WatchStream::new(receiver, abort, terminal)
+            .with_epoch(epoch)
+            .with_lookup(lookup_active)
     }
 
     #[allow(clippy::type_complexity)]

@@ -23,13 +23,18 @@ declare const metadata: CommitMetadata;
 node.add(id, { commits: [{ metadata, blob: raw.blob }] });
 const depth: number = node.commitDepth(id);
 createIndexedDbStorage(indexedDB).then(storage => storage.close());
-const watch: WatchStream = node.loadAndWatch(id, { signal: new AbortController().signal });
+const finish = node.beginFirstConnectionAttempt();
+finish();
+const watch: WatchStream = node.loadAndWatch(id, { signal: new AbortController().signal, lookup: true });
+watch.stopLookup();
 const stream: AsyncIterable<WatchEvent> = watch;
 async function read() {
     for await (const event of stream) {
         switch (event.type) {
             case 'commit': case 'fragment': case 'storageChecked':
             case 'peerStates': case 'rescanRequired': break;
+            case 'lookupLocal': case 'lookupReady': event.heads.map(h => h.toLowerCase()); break;
+            case 'lookupSettled': event.peers.map(p => p.outcome); break;
             default: { const exhaustive: never = event; void exhaustive; }
         }
         if (event.type === 'commit') event.metadata.head.toLowerCase();

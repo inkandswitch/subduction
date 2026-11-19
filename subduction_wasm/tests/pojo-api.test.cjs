@@ -154,6 +154,24 @@ test('flush, delete and close capture a valid call even while its signer is stal
     } finally { release(); watch.close(); }
 });
 
+test('lookup opt-in reports ordered local and settled markers with plain values', async t => {
+    const n = node(t);
+    const finish = n.beginFirstConnectionAttempt();
+    const watch = n.loadAndWatch(id(1), { lookup: true });
+    try {
+        assert.deepEqual((await watch.next()).value, { type: 'storageChecked' });
+        assert.deepEqual((await watch.next()).value, { type: 'lookupLocal', heads: [] });
+        assert.deepEqual((await watch.next()).value, { type: 'peerStates', peers: [] });
+        finish(); finish();
+        const settled = (await deadline(watch.next())).value;
+        plain(settled);
+        assert.deepEqual(settled, { type: 'lookupSettled', heads: [], peers: [] });
+        watch.stopLookup();
+        await n.add(id(1), { commits: [input()] });
+        assert.equal((await deadline(watch.next())).value.type, 'commit');
+    } finally { finish(); watch.close(); }
+});
+
 test('arguments are captured before any async work and frozen input is optional', async t => {
     const n = node(t);
     const commit = input();

@@ -576,7 +576,9 @@ impl Node {
         options: Option<crate::stored::JsLoadAndWatchOptions>,
     ) -> Result<crate::stored::JsStoredUpdates, JsValue> {
         self.runtime.ensure_open()?;
-        let signal = crate::stored::signal(options)?;
+        let options = crate::stored::options(options)?;
+        let signal = options.get(0);
+        let lookup = options.get(1).as_bool() == Some(true);
         let policy = self.policy_signals.as_ref().map(|signals| {
             let core = Arc::downgrade(&self.core);
             let tree = *id;
@@ -591,7 +593,11 @@ impl Node {
             )
         });
         crate::stored::wrap(
-            self.core.load_and_watch(*id),
+            if lookup {
+                self.core.load_and_watch_lookup(*id)
+            } else {
+                self.core.load_and_watch(*id)
+            },
             self.runtime.clone(),
             signal,
             policy,

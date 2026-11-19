@@ -158,7 +158,9 @@ async fn watching_waits_for_cancelled_mutations_to_settle_then_publishes_or_reco
                 match observed_event(&mut stream).await {
                     WatchEvent::Item(_) => count += 1,
                     WatchEvent::StorageChecked => break,
-                    WatchEvent::PeerStates { .. } | WatchEvent::RescanRequired => {
+                    WatchEvent::Lookup(_)
+                    | WatchEvent::PeerStates { .. }
+                    | WatchEvent::RescanRequired => {
                         panic!("ordered recovery")
                     }
                 }

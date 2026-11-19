@@ -300,7 +300,7 @@ impl Runtime {
             .unwrap_or_else(|| Err(closed_error()))
     }
 }
-fn closed_error() -> JsValue {
+pub(crate) fn closed_error() -> JsValue {
     let error = js_sys::Error::new("Subduction is closing or closed");
     error.set_name("SubductionClosedError");
     error.into()

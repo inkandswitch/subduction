@@ -458,6 +458,20 @@ impl SubductionApi {
         self.0.runtime.ensure_open()?;
         self.0.load_and_watch(&p::tree(id, "id")?, options)
     }
+    /// Declare a first connection attempt. Call the returned function once
+    /// that attempt has failed or registered an authenticated connection.
+    #[wasm_bindgen(js_name = beginFirstConnectionAttempt)]
+    pub fn begin_first_connection_attempt(&self) -> Result<js_sys::Function, JsValue> {
+        self.0.runtime.ensure_open()?;
+        let attempt = self
+            .0
+            .core
+            .begin_first_connection_attempt()
+            .ok_or_else(crate::runtime::closed_error)?;
+        let mut attempt = Some(attempt);
+        let finish = Closure::new(move || drop(attempt.take()));
+        Ok(finish.into_js_value().unchecked_into())
+    }
     /// Sync one tree with a peer, awaiting local response processing.
     #[wasm_bindgen(js_name = syncWithPeer)]
     pub fn sync_with_peer(
