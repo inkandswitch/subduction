@@ -83,6 +83,45 @@ test('raw mixed batches, signed storage records and streams are recursively plai
     assert.deepEqual(stored.blob, Uint8Array.of(2, 9));
 });
 
+test('conditional create competes in the same native persistence lane', async t => {
+    const n = node(t);
+    const tree = id(8);
+    const first = n.add(tree, { commits: [input(1)] }, { ifAbsent: true, sync: 'forward' });
+    const conflict = assert.rejects(n.add(tree, { commits: [input(2)] }, { ifAbsent: true }),
+        error => error.name === 'AlreadyExistsError');
+    await Promise.all([first, conflict]);
+    assert.deepEqual(await n.flush([tree]), []);
+    assert.deepEqual(await n.getHeads(tree), [id(1)]);
+    await n.removeSedimentree(tree);
+    await n.add(tree, { commits: [input(2)] }, { ifAbsent: true });
+});
+
+test('a native flush captures scoped in-flight storage failures only once', async t => {
+    const storage = createMemoryStorage();
+    const tree = id(9);
+    let entered, release;
+    const started = new Promise(r => { entered = r; });
+    const gate = new Promise(r => { release = r; });
+    storage.saveBatchAll = async () => {
+        entered();
+        await gate;
+        throw new Error('disk failed');
+    };
+    const n = node(t, { storage });
+    const write = assert.rejects(n.add(tree, { commits: [input(), input(3)] }), /disk failed/);
+    try {
+        await deadline(started);
+        assert.deepEqual(await n.flush([id(10)]), []);
+        const flushing = n.flush([tree]);
+        release();
+        const result = await deadline(flushing);
+        assert.deepEqual(result.map(failure => failure.id), [tree]);
+        assert.match(result[0].message, /disk failed/);
+        await write;
+        assert.deepEqual(await n.flush(), []);
+    } finally { release(); }
+});
+
 test('arguments are captured before any async work and frozen input is optional', async t => {
     const n = node(t);
     const commit = input();

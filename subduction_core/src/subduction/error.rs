@@ -94,7 +94,8 @@ where
     fn from(error: crate::storage::mutation::MutationError<Store::Error>) -> Self {
         match error {
             crate::storage::mutation::MutationError::Storage(error) => Self::Storage(error),
-            crate::storage::mutation::MutationError::Closed => Self::StorageInterrupted,
+            crate::storage::mutation::MutationError::Closed
+            | crate::storage::mutation::MutationError::Superseded => Self::StorageInterrupted,
         }
     }
 }

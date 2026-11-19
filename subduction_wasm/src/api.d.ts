@@ -42,7 +42,7 @@ export interface SyncOptions { subscribe?: boolean; timeoutMilliseconds?: number
 export interface TimeoutOptions { timeoutMilliseconds?: number }
 /** `forward` schedules background publication after a successful local write. */
 export type WriteSync = "localOnly" | "forward";
-export interface AddOptions { sync?: WriteSync }
+export interface AddOptions { sync?: WriteSync; ifAbsent?: boolean }
 export interface AddBatch {
     readonly commits?: readonly (CommitInput | BuiltCommitInput)[];
     readonly fragments?: readonly (FragmentInput | BuiltFragmentInput)[];
@@ -102,6 +102,9 @@ export class Subduction {
     readonly storage: SedimentreeStorage;
     /** Write a batch locally, optionally pushing to existing subscribers. */
     add(id: SedimentreeId, batch: AddBatch, options?: AddOptions): Promise<void>;
+    /** Capture already-admitted storage effects on these trees (or all trees).
+     * Does not follow later admissions, wait on peers, or retain old failures. */
+    flush(ids?: readonly SedimentreeId[]): Promise<{ id: SedimentreeId; message: string }[]>;
     removeSedimentree(id: SedimentreeId): Promise<void>;
     getBlob(id: SedimentreeId, digest: Digest): Promise<Uint8Array | undefined>;
     getBlobs(id: SedimentreeId): Promise<Uint8Array[]>;

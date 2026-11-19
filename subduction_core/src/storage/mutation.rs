@@ -29,6 +29,9 @@ pub enum MutationError<E> {
     /// Admission closed or the executor dropped the mutation driver.
     #[error("storage mutation interrupted")]
     Closed,
+    /// An intervening local deletion retired the operation's tree generation.
+    #[error("storage mutation superseded by deletion")]
+    Superseded,
 }
 impl<E> From<E> for MutationError<E> {
     fn from(error: E) -> Self {
@@ -39,7 +42,11 @@ impl<E> From<E> for MutationError<E> {
 pub(crate) enum Operation {
     Commit(VerifiedMeta<LooseCommit>),
     Fragment(VerifiedMeta<Fragment>),
-    Batch(Vec<VerifiedMeta<LooseCommit>>, Vec<VerifiedMeta<Fragment>>),
+    Batch {
+        commits: Vec<VerifiedMeta<LooseCommit>>,
+        fragments: Vec<VerifiedMeta<Fragment>>,
+        if_absent: bool,
+    },
     Register,
     DeleteCommit(CommitId),
     DeleteCommits,
@@ -49,6 +56,27 @@ pub(crate) enum Operation {
     DeleteTree,
 }
 impl Operation {
+    pub(crate) const fn exclusive(&self) -> bool {
+        matches!(
+            self,
+            Self::DeleteTree
+                | Self::Batch {
+                    if_absent: true,
+                    ..
+                }
+        )
+    }
+
+    pub(crate) const fn requires_absent(&self) -> bool {
+        matches!(
+            self,
+            Self::Batch {
+                if_absent: true,
+                ..
+            }
+        )
+    }
+
     pub(crate) fn items(&self) -> Option<Vec<crate::watch::StoredItem>> {
         use crate::{
             storage::state::{MAX_PENDING_BYTES, MAX_PENDING_ITEMS},
@@ -57,7 +85,9 @@ impl Operation {
         let (count, bytes) = match self {
             Self::Commit(v) => (1, item_size(v)),
             Self::Fragment(v) => (1, item_size(v)),
-            Self::Batch(commits, fragments) => (
+            Self::Batch {
+                commits, fragments, ..
+            } => (
                 commits.len().saturating_add(fragments.len()),
                 commits
                     .iter()
@@ -80,7 +110,9 @@ impl Operation {
         match self {
             Self::Commit(v) => Some(alloc::vec![StoredItem::Commit(Arc::new(v.clone()))]),
             Self::Fragment(v) => Some(alloc::vec![StoredItem::Fragment(Arc::new(v.clone()))]),
-            Self::Batch(commits, fragments) => Some(
+            Self::Batch {
+                commits, fragments, ..
+            } => Some(
                 commits
                     .iter()
                     .cloned()
@@ -113,7 +145,9 @@ impl Operation {
                 alloc::vec![v.payload().clone()],
                 Vec::new(),
             )),
-            Self::Batch(commits, fragments) => Some(Sedimentree::new(
+            Self::Batch {
+                commits, fragments, ..
+            } => Some(Sedimentree::new(
                 fragments.iter().map(|v| v.payload().clone()).collect(),
                 commits.iter().map(|v| v.payload().clone()).collect(),
             )),
@@ -134,7 +168,9 @@ impl Operation {
         match self {
             Self::Commit(v) => storage.save_loose_commit(id, v).await?,
             Self::Fragment(v) => storage.save_fragment(id, v).await?,
-            Self::Batch(commits, fragments) => {
+            Self::Batch {
+                commits, fragments, ..
+            } => {
                 return storage.save_batch(id, commits, fragments).await;
             }
             Self::Register => storage.save_sedimentree_id(id).await?,
@@ -231,9 +267,15 @@ pub(crate) async fn apply<Async: FutureForm, Store: Storage<Async>>(
     // Admission covers submission too. A rejected, never-run request must
     // close validity even if its waiter disappears immediately: dropping
     // `tracked` unsettled does that.
-    let exclusive = matches!(operation, Operation::DeleteTree);
-    let Some((admitted, tracked)) = coordination.admit_mutation(exclusive) else {
-        return Err(MutationError::Closed);
+    let exclusive = operation.exclusive();
+    let delete = matches!(operation, Operation::DeleteTree);
+    let expected = fetcher.expected_epoch.as_deref();
+    let Some((admitted, tracked)) = coordination.admit_mutation(exclusive, delete, expected) else {
+        return Err(if expected.is_some_and(super::state::TreeEpoch::retired) {
+            MutationError::Superseded
+        } else {
+            MutationError::Closed
+        });
     };
     submission.start_worker();
     let request = Request {

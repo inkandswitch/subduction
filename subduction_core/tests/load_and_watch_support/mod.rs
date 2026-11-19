@@ -24,6 +24,7 @@ use subduction_crypto::signer::memory::MemorySigner;
 
 const FORWARD: AddOptions = AddOptions {
     sync: WriteSync::Forward,
+    if_absent: false,
 };
 
 type Conn = MessageTransport<PausableChannelTransport>;
@@ -322,23 +323,19 @@ async fn configured_timeout_does_not_interrupt_recovery_delivery() {
         super::next(&mut stream).await,
         WatchEvent::StorageChecked
     ));
-    // Deletion invalidates observation; recreate with enough items that the
-    // one-slot delivery queue cannot hold the entire recovery snapshot.
-    a.remove_sedimentree(id).await.expect("invalidate");
-    for n in 2..5 {
-        a.add(
+    // Force the existing watch to recover without deleting its epoch.
+    a.add(
+        id,
+        subduction_core::test_utils::commit_record(
             id,
-            subduction_core::test_utils::commit_record(
-                id,
-                CommitId::new([n; 32]),
-                BTreeSet::new(),
-                Blob::new(vec![n]),
-            ),
-            AddOptions::default(),
-        )
-        .await
-        .expect("recreate");
-    }
+            CommitId::new([2; 32]),
+            BTreeSet::new(),
+            Blob::new(vec![2; 5 * 1024 * 1024]),
+        ),
+        AddOptions::default(),
+    )
+    .await
+    .expect("store oversized update");
     assert!(matches!(
         super::next(&mut stream).await,
         WatchEvent::RescanRequired
@@ -359,7 +356,7 @@ async fn configured_timeout_does_not_interrupt_recovery_delivery() {
             }
         }
     }
-    assert_eq!(count, 3);
+    assert_eq!(count, 2);
     a.shutdown();
     b.shutdown();
 }

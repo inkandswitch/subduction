@@ -74,10 +74,23 @@ impl<Async: FutureForm, Store: Storage<Async>> Putter<Async, Store> {
         commits: Vec<VerifiedMeta<LooseCommit>>,
         fragments: Vec<VerifiedMeta<Fragment>>,
     ) -> Result<usize, MutationError<Store::Error>> {
+        self.save_batch_inner(commits, fragments, false).await
+    }
+
+    pub(crate) async fn save_batch_inner(
+        &self,
+        commits: Vec<VerifiedMeta<LooseCommit>>,
+        fragments: Vec<VerifiedMeta<Fragment>>,
+        if_absent: bool,
+    ) -> Result<usize, MutationError<Store::Error>> {
         mutation::apply(
             &self.submission,
             self.as_fetcher(),
-            Operation::Batch(commits, fragments),
+            Operation::Batch {
+                commits,
+                fragments,
+                if_absent,
+            },
         )
         .await
     }

@@ -1000,7 +1000,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns a load error on deadline, node closure, or local processing failure.
+    /// Returns a load error on deadline, node closure, tree deletion, or local
+    /// processing failure.
     ///
     /// Query current peers concurrently only after a stable local miss. A peer
     /// must supply accepted data to trigger a reread. No subscriptions are made.
@@ -1025,10 +1026,20 @@ where
                 work.await
             }
         };
-        let closed = self.storage.state.wait_closed();
-        futures::pin_mut!(closed, fetch);
-        match select(closed, fetch).await {
-            Either::Left(_) => Err(IoError::Load(LoadError::Closed)),
+        let coordination = self.storage.state.tree(id);
+        let epoch = coordination.epoch();
+        let stopped = async {
+            let closed = coordination.wait_closed();
+            let deleted = epoch.wait_retired();
+            futures::pin_mut!(closed, deleted);
+            match select(closed, deleted).await {
+                Either::Left(_) => LoadError::Closed,
+                Either::Right(_) => LoadError::Deleted,
+            }
+        };
+        futures::pin_mut!(stopped, fetch);
+        match select(stopped, fetch).await {
+            Either::Left((error, _)) => Err(IoError::Load(error)),
             Either::Right((result, _)) => result.map_err(IoError::Load),
         }
     }
@@ -1061,7 +1072,6 @@ where
             .await
             .map_err(IoError::from)?;
 
-        self.forwarding.remove(id);
         Ok(())
     }
 
@@ -1132,14 +1142,19 @@ where
         Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
     {
         let batch = batch.into();
+        let AddOptions { sync, if_absent } = options;
         if batch.is_empty() {
-            return Ok(());
+            return if if_absent {
+                Err(AddError::EmptyBatch)
+            } else {
+                Ok(())
+            };
         }
         if !batch.belongs_to(id) {
             return Err(AddError::WrongTree);
         }
 
-        let records = (options.sync == WriteSync::Forward)
+        let records = (sync == WriteSync::Forward)
             .then(|| batch.forwarding_records())
             .flatten();
         let mut commits = Vec::with_capacity(batch.commits.len());
@@ -1157,19 +1172,24 @@ where
             )?);
         }
         let putter = self.storage.local_putter(id);
-        match (commits.len(), fragments.len()) {
-            (1, 0) => {
+        match (if_absent, commits.len(), fragments.len()) {
+            (false, 1, 0) => {
                 if let Some(item) = commits.pop() {
                     self.insert_commit_locally(&putter, item).await?;
                 }
             }
-            (0, 1) => {
+            (false, 0, 1) => {
                 if let Some(item) = fragments.pop() {
                     self.insert_fragment_locally(&putter, item).await?;
                 }
             }
             _ => {
-                putter.save_batch(commits, fragments).await?;
+                let stored = putter
+                    .save_batch_inner(commits, fragments, if_absent)
+                    .await?;
+                if if_absent && stored == 0 {
+                    return Err(AddError::AlreadyExists);
+                }
             }
         }
         self.minimize_tree(id).await;
@@ -1195,11 +1215,14 @@ where
         id: SedimentreeId,
         diff: SyncDiff,
     ) -> Result<(), IoError<Async, E::Storage, Conn, Hdl::Message>> {
+        let fetcher = self.storage.local_fetcher(id);
+        let epoch = fetcher.coordination().epoch();
         let ingested = ingest::recv_batch_sync_response(
             &self.minimized_tree_store,
             &self.storage,
             from,
-            id,
+            fetcher,
+            epoch,
             diff,
         )
         .await?;
@@ -1778,6 +1801,8 @@ where
         IoError<Async, E::Storage, Conn, Hdl::Message>,
     > {
         let conn = link.connection();
+        let fetcher = self.storage.local_fetcher(id);
+        let epoch = fetcher.coordination().epoch();
         let peer = conn.peer_id();
         // A sync request discloses the document ID and local inventory even
         // when no content is sent. Gate every outgoing round, including loader
@@ -1801,6 +1826,9 @@ where
             Ok(response) => response,
             Err(error) => return Ok(Err(error)),
         };
+        if epoch.retired() {
+            return Ok(Ok(RoundOutcome::Unavailable));
+        }
         self.handler
             .notify_remote_heads(id, peer, response.responder_heads.clone())
             .await;
@@ -1828,7 +1856,8 @@ where
             &self.minimized_tree_store,
             &self.storage,
             &peer,
-            id,
+            fetcher,
+            epoch.clone(),
             SyncDiff {
                 missing_commits,
                 missing_fragments,
@@ -1836,6 +1865,9 @@ where
             },
         )
         .await?;
+        if epoch.retired() {
+            return Ok(Ok(RoundOutcome::Unavailable));
+        }
         self.minimize_tree(id).await;
         self.push_to_subscribers(id, &peer, &ingested).await;
         // Existing statistics count offered items, not acceptance.
@@ -3093,6 +3125,18 @@ impl<Async: FutureForm, Store, Policy, Trees> StorageTasks<Store, Policy, Trees>
                         drop(reply.try_send(Err(MutationError::Closed)));
                         return;
                     }
+                    let condition = if operation.requires_absent() {
+                        fetcher.contains_sedimentree_id().await
+                    } else {
+                        Ok(false)
+                    };
+                    if matches!(condition, Ok(true)) {
+                        tracked.skip();
+                        drop(reply.try_send(Ok(0)));
+                        admitted.settle(None);
+                        return;
+                    }
+                    let conditional = operation.requires_absent();
                     let update = operation.update();
                     // Avoid notification clones when nobody observes this tree.
                     // A watcher joining mid-write waits for settlement, then scans.
@@ -3104,10 +3148,16 @@ impl<Async: FutureForm, Store, Policy, Trees> StorageTasks<Store, Policy, Trees>
                     let result = tracked
                         .persist(
                             &minimized_tree_store,
-                            operation.persist::<Async, Store>(
-                                fetcher.storage(),
-                                fetcher.sedimentree_id(),
-                            ),
+                            async {
+                                condition?;
+                                let result = operation
+                                    .persist::<Async, Store>(
+                                        fetcher.storage(),
+                                        fetcher.sedimentree_id(),
+                                    )
+                                    .await?;
+                                Ok(if conditional { result.max(1) } else { result })
+                            },
                             update,
                             items,
                         )
@@ -3341,6 +3391,7 @@ where
             ManagedCall<Self, WireMsg, SendError = <Conn as Connection<Self, WireMsg>>::SendError>,
     {
         let watch = node.storage.state.watch(id);
+        let epoch = watch.epoch.clone();
         let fetcher = node.storage.local_fetcher(id);
         let (sender, receiver) = async_channel::bounded(1);
         let spawner = node.spawner.clone();
@@ -3356,10 +3407,18 @@ where
                 );
 
                 let work = watch_driver::follow(&fetcher, &watch, &sender, rounds);
-                let closed = fetcher.coordination().wait_closed();
-                futures::pin_mut!(closed, work);
-                match select(closed, work).await {
-                    Either::Left(_) => Err(crate::watch::LoadError::Closed),
+                let stopped = async {
+                    let closed = fetcher.coordination().wait_closed();
+                    let deleted = watch.epoch.wait_retired();
+                    futures::pin_mut!(closed, deleted);
+                    match select(closed, deleted).await {
+                        Either::Left(_) => crate::watch::LoadError::Closed,
+                        Either::Right(_) => crate::watch::LoadError::Deleted,
+                    }
+                };
+                futures::pin_mut!(stopped, work);
+                match select(stopped, work).await {
+                    Either::Left((error, _)) => Err(error),
                     Either::Right((result, _)) => result,
                 }
             };
@@ -3369,7 +3428,7 @@ where
                 *driver_terminal.lock() = Some(error);
             }
         }));
-        WatchStream::new(receiver, abort, terminal)
+        WatchStream::new(receiver, abort, terminal).with_epoch(epoch)
     }
     #[allow(clippy::type_complexity)]
     fn finite_fetch<'n>(

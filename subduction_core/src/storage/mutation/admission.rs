@@ -94,13 +94,13 @@ impl Admission {
         self: &Arc<Self>,
         id: SedimentreeId,
         exclusive: bool,
-        track: impl FnOnce() -> T,
+        track: impl FnOnce() -> Option<T>,
     ) -> Option<(Admitted, T)> {
         let mut state = self.inner.lock();
         if state.closed {
             return None;
         }
-        let tracked = track();
+        let tracked = track()?;
         let operations = state.pending.entry(id).or_default();
         let predecessor = operations.last().cloned();
         let start_after = if exclusive {

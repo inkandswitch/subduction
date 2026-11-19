@@ -40,6 +40,7 @@ const SYNC_TIMEOUT: CallTimeout = CallTimeout::TimeoutMillis(1_000);
 const PROPAGATION_PAUSE: Duration = Duration::from_millis(80);
 const FORWARD: AddOptions = AddOptions {
     sync: WriteSync::Forward,
+    if_absent: false,
 };
 
 fn make_signer(seed: u8) -> MemorySigner {

@@ -216,6 +216,7 @@ async fn push_commit(client: &TestSubduction, sed_id: SedimentreeId, payload: &[
             commit_record(sed_id, head, BTreeSet::new(), blob),
             subduction_core::subduction::AddOptions {
                 sync: subduction_core::subduction::WriteSync::Forward,
+                ..Default::default()
             },
         )
         .await

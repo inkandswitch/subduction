@@ -48,6 +48,7 @@ use testresult::TestResult;
 
 const FORWARD: AddOptions = AddOptions {
     sync: WriteSync::Forward,
+    if_absent: false,
 };
 
 const REQUEST_TIMEOUT: CallTimeout = CallTimeout::TimeoutMillis(5_000);

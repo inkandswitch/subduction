@@ -783,6 +783,7 @@ async fn dropping_full_sync_aborts_spawned_per_document_tasks() -> TestResult {
             },
             subduction_core::subduction::AddOptions {
                 sync: subduction_core::subduction::WriteSync::Forward,
+                ..Default::default()
             },
         )
         .await?;

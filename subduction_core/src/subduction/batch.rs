@@ -121,11 +121,19 @@ pub struct MissingBlob(pub BlobMeta);
 pub struct AddOptions {
     /// Whether to schedule background forwarding after persistence.
     pub sync: WriteSync,
+    /// Reject a locally registered ID.
+    pub if_absent: bool,
 }
 
 /// Why a local write could not be acknowledged.
 #[derive(Debug, thiserror::Error)]
 pub enum AddError<E> {
+    /// The local ID is already registered.
+    #[error("tree already exists")]
+    AlreadyExists,
+    /// A conditional add requires at least one record.
+    #[error("conditional creation requires a nonempty batch")]
+    EmptyBatch,
     /// At least one record belongs to a tree other than the target.
     #[error("record belongs to a different sedimentree")]
     WrongTree,
