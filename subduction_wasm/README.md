@@ -90,9 +90,9 @@ the new peer. The `rediscoverOnReconnect` option has been removed.
 
 ### Local writes
 
-`add(id, { commits, fragments })` accepts raw records or built metadata with blobs and returns after local persistence. An empty batch is a no-op, but any key other than `commits` and `fragments` is rejected, so a record passed without its `{ commits: [record] }` wrapper fails instead of storing nothing.
+`add(id, { commits, fragments }, options?)` accepts raw records or built metadata with blobs and returns after local persistence. An empty batch is a no-op (unless `ifAbsent: true` is set), and any key other than `commits` and `fragments` is rejected, so a record passed without its `{ commits: [record] }` wrapper fails instead of storing nothing.
 
-`{ sync: "forward" }` schedules a best-effort push to existing authorized subscribers. Use an explicit sync to reach other peers or get per-peer results. A forwarded commit whose parent was written `localOnly` reaches subscribers without that parent; they hold two heads until an explicit sync fills the gap.
+`{ sync: "forward" }` opts into background forwarding; the promise reports local durability, not peer progress. Omit `sync` for a local-only write. With `ifAbsent: true`, an existing local ID rejects with `AlreadyExistsError` and nothing is added.
 
 `commitDepth(head)` identifies fragment boundaries: a depth above zero marks one.
 
@@ -139,6 +139,24 @@ predicates true; it does not establish document absence. There is no built-in
 peer deadline: timeouts/cancellation and interpreting the document contents are
 consumer responsibilities.
 
+For document lookup, opt in with `loadAndWatch(id, { lookup: true })`.
+`lookupLocal` follows the initial scan; `lookupReady` supplies heads for
+history the stream has delivered. `lookupSettled` adds the outcomes from
+current peer generations. Submit configured dials before opening lookups. A pending startup or recovery
+window delays settlement, not delivery of available history. An empty result is not proof of absence, and the watch
+continues delivering records. Once the application is ready, `stopLookup()`
+stops lookup markers without closing the watch.
+
+With `events: true`, a watch also delivers best-effort `remoteHeads` and
+`ephemeral` events for that tree. The first such watch acquires ephemeral
+interest and the last releases it; explicit subscriptions are independent.
+
+### Local persistence barriers
+
+`flush(ids?)` waits for already-admitted persistence on those trees (all trees if omitted), including
+inbound writes and deletes. It returns captured failures and does not wait for
+publication, peer replies, or remote durability.
+
 ### Connection teardown
 
 Use `await node.close()` to shut down. It stops admission and waits for teardown;
@@ -162,7 +180,7 @@ This is a breaking API change; there is no implicit legacy-wrapper conversion.
 | `storeCommit(id, head, parents, blob)` | `add(id, { commits: [{ head, parents, blob }] })` |
 | `storeBuiltBatch(id, commits, fragments)` for ordinary publication | `add(id, { commits, fragments })` |
 | Precomputed metadata publication | `add(id, { commits: [{ metadata, blob }], fragments: [...] })` |
-| `addCommit`, `addFragment`, `addBatch`, `addBuiltBatch`, `addCommitsBatch`, `addFragmentsBatch`, `addSedimentree` | `add(id, batch, { sync: "forward" })` pushes to existing subscribers; call `syncWithPeer` / `syncWithAllPeers` to reach other peers or get per-peer results |
+| `addCommit`, `addFragment`, `addBatch`, `addBuiltBatch`, `addCommitsBatch`, `addFragmentsBatch`, `addSedimentree` | `add(id, batch, { sync: "forward" })` schedules background forwarding; call `syncWithPeer` / `syncWithAllPeers` for explicit per-peer results |
 | `storeCommit`, `storeFragment`, `storeBatch`, `storeCommitsBatch`, `storeFragmentsBatch`, `storeSedimentree` | `add(id, batch)` (local only, the default) |
 | `FragmentRequested` returned from `storeCommit` / `addCommit` | `commitDepth(head)`; a depth above zero marks a fragment boundary |
 | Positional sync boolean/timeout | `{ subscribe, timeoutMilliseconds }` options |
