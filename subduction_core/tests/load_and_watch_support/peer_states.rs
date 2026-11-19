@@ -203,6 +203,7 @@ async fn synced_snapshot_follows_overflow_replay_even_with_backpressure() {
             }
             WatchEvent::Item(_) => count += 1,
             WatchEvent::StorageChecked => storage_checked = true,
+            WatchEvent::Lookup(_) => unreachable!("not requested"),
             WatchEvent::PeerStates { peers }
                 if peers
                     == vec![PeerState {
