@@ -168,6 +168,7 @@ impl SubductionApi {
             "hashMetricOverride",
             "maxResidentTrees",
             "policy",
+            "syncPolicy",
             "ephemeralPolicy",
             "onRemoteHeads",
             "onEphemeral",
@@ -184,7 +185,8 @@ impl SubductionApi {
                     "maxResidentTrees" | "defaultTimeoutMilliseconds" => {
                         p::u32_value(&value, key)?;
                     }
-                    "hashMetricOverride" | "onRemoteHeads" | "onEphemeral" | "onKeyhiveOutcome" => {
+                    "hashMetricOverride" | "onRemoteHeads" | "onEphemeral" | "onKeyhiveOutcome"
+                    | "syncPolicy" => {
                         if !value.is_function() {
                             return Err(p::invalid(key, "expected a function"));
                         }

@@ -5,6 +5,7 @@ export interface SubductionOptions {
     hashMetricOverride?: (commitId: CommitId) => number;
     maxResidentTrees?: number;
     policy?: Policy;
+    syncPolicy?: SyncPolicy;
     ephemeralPolicy?: EphemeralPolicy;
     /**
      * Called when a remote peer's heads for a sedimentree change, with `heads`

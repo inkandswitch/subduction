@@ -2,10 +2,10 @@
 //! survives a Promise wait. The core stream owns loading and recovery; this
 //! adapter handles JS iteration, cancellation, and node lifecycle checks.
 
-use crate::runtime::Runtime;
+use crate::{policy::signals::PolicyWatch, runtime::Runtime};
 use alloc::{rc::Rc, string::ToString};
 use async_lock::Mutex;
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use futures::{StreamExt, future::AbortHandle};
 use js_sys::{Object, Promise, Reflect, Uint8Array};
 use sedimentree_wasm::pojo;
@@ -87,11 +87,10 @@ export function storedIterator(driver, signal) {
             try {
                 const result = await driver.next();
                 if (aborted) throw reason;
-                if (result.done) { finished = true; cleanup(); }
+                if (result.done) close();
                 return result;
             } catch (error) {
-                finished = true;
-                cleanup();
+                close();
                 if (aborted) throw reason;
                 throw error;
             }
@@ -122,6 +121,7 @@ pub(crate) fn wrap(
     stream: WatchStream,
     runtime: Runtime,
     signal: JsValue,
+    policy: Option<PolicyWatch>,
 ) -> Result<JsStoredUpdates, JsValue> {
     let abort = stream.abort_handle();
     stored_iterator(
@@ -130,6 +130,7 @@ pub(crate) fn wrap(
             runtime,
             abort,
             closed: Rc::new(Cell::new(false)),
+            policy: RefCell::new(policy),
         },
         signal,
     )
@@ -143,6 +144,7 @@ pub struct StoredUpdatesDriver {
     runtime: Runtime,
     abort: AbortHandle,
     closed: Rc<Cell<bool>>,
+    policy: RefCell<Option<PolicyWatch>>,
 }
 impl core::fmt::Debug for StoredUpdatesDriver {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -191,6 +193,8 @@ impl StoredUpdatesDriver {
     pub fn close(&self) {
         self.closed.set(true);
         self.abort.abort();
+        let policy = self.policy.take();
+        drop(policy);
         if let Some(mut stream) = self.stream.try_lock() {
             stream.close();
         }
