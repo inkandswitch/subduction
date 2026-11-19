@@ -171,6 +171,7 @@ pub enum LoadError {
 /// mutations. Snapshot reads can still materialize a whole tree and individual
 /// items may exceed the notification budget. Markers never end the stream.
 pub struct WatchStream {
+    producer: Option<Arc<async_channel::Receiver<()>>>,
     receiver: Pin<Box<async_channel::Receiver<Result<StoredMessage, LoadError>>>>,
     abort: AbortHandle,
     terminal: Arc<spin::Mutex<Option<LoadError>>>,
@@ -192,6 +193,7 @@ impl WatchStream {
         terminal: Arc<spin::Mutex<Option<LoadError>>>,
     ) -> Self {
         Self {
+            producer: None,
             receiver: Box::pin(receiver),
             abort,
             terminal,
@@ -201,6 +203,16 @@ impl WatchStream {
         }
     }
 
+    pub(crate) fn with_producer(mut self, stopped: async_channel::Receiver<()>) -> Self {
+        self.producer = Some(Arc::new(stopped));
+        self
+    }
+    /// A notification channel that closes when the producer exits, even if
+    /// the consumer is idle. No values are sent on this channel.
+    #[must_use]
+    pub fn producer_stopped(&self) -> Option<async_channel::Receiver<()>> {
+        self.producer.as_deref().cloned()
+    }
     pub(crate) fn with_epoch(mut self, epoch: Arc<TreeEpoch>) -> Self {
         self.epoch = Some(epoch);
         self

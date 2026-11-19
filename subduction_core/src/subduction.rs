@@ -3733,6 +3733,7 @@ where
             return WatchStream::new(receiver, abort, Arc::default());
         };
         let epoch = watch.epoch.clone();
+        let (producer, stopped) = async_channel::bounded(1);
         let lookup_active = Arc::new(core::sync::atomic::AtomicBool::new(lookup));
         let active = lookup_active.clone();
         let spawner = node.spawner.clone();
@@ -3779,9 +3780,11 @@ where
             if let Err(error) = result {
                 *driver_terminal.lock() = Some(error);
             }
+            drop(producer);
         }));
         WatchStream::new(receiver, abort, terminal)
             .with_epoch(epoch)
+            .with_producer(stopped)
             .with_lookup(lookup_active)
     }
 

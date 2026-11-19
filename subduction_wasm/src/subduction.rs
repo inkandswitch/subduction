@@ -99,7 +99,8 @@ pub(crate) type WasmEffects =
 pub(crate) type WasmTreeStore = MemoryMinimizedTreeStore<WASM_SHARD_COUNT>;
 type NodeCore =
     Subduction<'static, Local, WasmEffects, NodeConnection, WasmComposedHandler, JsDepthMetric>;
-type NodeEphemeral = EphemeralHandler<Local, NodeConnection, JsEphemeralPolicy, JsClock, WasmSpawn>;
+pub(crate) type NodeEphemeral =
+    EphemeralHandler<Local, NodeConnection, JsEphemeralPolicy, JsClock, WasmSpawn>;
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn date_now_micros_seed() -> u64 {
@@ -119,6 +120,7 @@ pub struct Node {
     keyhive: Option<Rc<KeyhiveSync>>,
     runtime: Runtime,
     ephemeral_task: AbortHandle,
+    watch_events: crate::stored::events::Events,
 }
 impl core::fmt::Debug for Node {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -176,10 +178,9 @@ impl Node {
                 spawner.clone(),
             );
 
-        let observer = match opts.on_remote_heads() {
-            Some(f) => JsRemoteHeadsObserver::with_callback(f),
-            None => JsRemoteHeadsObserver::new(),
-        };
+        let watch_events = crate::stored::events::Events::default();
+        let observer =
+            JsRemoteHeadsObserver::for_watches(opts.on_remote_heads(), watch_events.clone());
         let sync_handler = SyncHandler::with_remote_heads_observer(
             minimized_tree_store.clone(),
             connections.clone(),
@@ -254,6 +255,7 @@ impl Node {
         let observer = opts
             .on_ephemeral()
             .map(crate::ephemeral::JsEphemeralObserver::new);
+        let interests = watch_events.clone();
         let ephemeral_task = spawner.spawn(
             async move {
                 // Always drain, including when no observer is installed.
@@ -261,6 +263,9 @@ impl Node {
                     if let Some(ref obs) = observer {
                         obs.on_event(event.id, event.sender, &event.payload);
                     }
+                    interests.emit(event.id.into(), || {
+                        crate::stored::events::Event::Ephemeral(event.sender, event.payload)
+                    });
                 }
             }
             .boxed_local(),
@@ -274,6 +279,7 @@ impl Node {
             keyhive,
             runtime,
             ephemeral_task,
+            watch_events,
         })
     }
 
@@ -286,7 +292,13 @@ impl Node {
         let managed = authenticated.map(|_| MessageTransport::new(lease.transport()));
         let fresh = self.core.add_connection(managed).await?;
         if fresh {
-            self.ephemeral_handler.subscribe_peer(peer).await;
+            let ephemeral = self.ephemeral_handler.clone();
+            self.runtime.spawner().spawn(
+                async move {
+                    ephemeral.subscribe_peer(peer).await;
+                }
+                .boxed_local(),
+            );
             if let Some(keyhive) = &self.keyhive
                 && let Err(e) = keyhive.add_peer(peer).await
             {
@@ -296,6 +308,7 @@ impl Node {
         Ok(fresh)
     }
     fn start_close(&self) {
+        self.watch_events.close();
         self.ephemeral_task.abort();
         let core = self.core.clone();
         let shutdown_core = core.clone();
@@ -577,6 +590,7 @@ impl Node {
     ) -> Result<crate::stored::JsStoredUpdates, JsValue> {
         self.runtime.ensure_open()?;
         let options = crate::stored::options(options)?;
+        self.runtime.ensure_open()?;
         let signal = options.get(0);
         let lookup = options.get(1).as_bool() == Some(true);
         let policy = self.policy_signals.as_ref().map(|signals| {
@@ -592,16 +606,24 @@ impl Node {
                 },
             )
         });
-        crate::stored::wrap(
-            if lookup {
-                self.core.load_and_watch_lookup(*id)
-            } else {
-                self.core.load_and_watch(*id)
-            },
-            self.runtime.clone(),
-            signal,
-            policy,
-        )
+        let stream = if lookup {
+            self.core.load_and_watch_lookup(*id)
+        } else {
+            self.core.load_and_watch(*id)
+        };
+        let events = if options.get(2).as_bool() == Some(true) {
+            stream.producer_stopped().map(|stopped| {
+                self.watch_events.watch(
+                    *id,
+                    stopped,
+                    self.ephemeral_handler.clone(),
+                    &self.runtime.spawner(),
+                )
+            })
+        } else {
+            None
+        };
+        crate::stored::wrap(stream, self.runtime.clone(), signal, policy, events)
     }
     /// Admit and observe a local write without waiting for peers.
     pub fn add<B: Into<Batch>>(
