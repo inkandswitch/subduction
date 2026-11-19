@@ -42,17 +42,21 @@ struct Completion {
     done: async_channel::Sender<()>,
     waiting: async_channel::Receiver<()>,
     error: Mutex<Option<String>>,
+    ack_error: Mutex<Option<String>>,
     exclusive: bool,
+    delete: bool,
 }
 
 impl Completion {
-    fn new(exclusive: bool) -> Self {
+    fn new(exclusive: bool, delete: bool) -> Self {
         let (done, waiting) = async_channel::bounded(1);
         Self {
             done,
             waiting,
             error: Mutex::default(),
+            ack_error: Mutex::default(),
             exclusive,
+            delete,
         }
     }
 
@@ -73,6 +77,12 @@ struct State {
     pending: Map<SedimentreeId, Vec<Arc<Completion>>>,
 }
 
+pub(crate) enum Rejected {
+    Closed,
+    Deleting,
+    Superseded,
+}
+
 impl Admission {
     pub(crate) fn close(&self) {
         self.inner.lock().closed = true;
@@ -90,17 +100,40 @@ impl Admission {
         )
     }
 
+    pub(crate) fn unless_deleting<T>(&self, id: SedimentreeId, f: impl FnOnce() -> T) -> Option<T> {
+        let state = self.inner.lock();
+        if state
+            .pending
+            .get(&id)
+            .is_some_and(|ops| ops.iter().any(|op| op.delete))
+        {
+            None
+        } else {
+            Some(f())
+        }
+    }
+
     pub(crate) fn admit<T>(
         self: &Arc<Self>,
         id: SedimentreeId,
         exclusive: bool,
+        delete: bool,
+        local: bool,
         track: impl FnOnce() -> Option<T>,
-    ) -> Option<(Admitted, T)> {
+    ) -> Result<(Admitted, T), Rejected> {
         let mut state = self.inner.lock();
         if state.closed {
-            return None;
+            return Err(Rejected::Closed);
         }
-        let tracked = track()?;
+        if local
+            && state
+                .pending
+                .get(&id)
+                .is_some_and(|ops| ops.iter().any(|op| op.delete))
+        {
+            return Err(Rejected::Deleting);
+        }
+        let tracked = track().ok_or(Rejected::Superseded)?;
         let operations = state.pending.entry(id).or_default();
         let predecessor = operations.last().cloned();
         let start_after = if exclusive {
@@ -108,9 +141,9 @@ impl Admission {
         } else {
             operations.iter().rev().find(|op| op.exclusive).cloned()
         };
-        let completion = Arc::new(Completion::new(exclusive));
+        let completion = Arc::new(Completion::new(exclusive, delete));
         operations.push(completion.clone());
-        Some((
+        Ok((
             Admitted {
                 admission: self.clone(),
                 id,
@@ -141,17 +174,18 @@ impl Admitted {
         !self.admission.inner.lock().interrupted
     }
 
-    pub(crate) async fn wait_to_acknowledge(&mut self) {
-        if let Some(predecessor) = self.predecessor.take() {
-            predecessor.wait().await;
-        }
+    pub(crate) async fn wait_to_acknowledge(&mut self) -> Option<String> {
+        let predecessor = self.predecessor.take()?;
+        predecessor.wait().await;
+        predecessor.ack_error.lock().clone()
     }
 
-    pub(crate) fn settle(&mut self, error: Option<String>) {
+    pub(crate) fn settle(&mut self, error: Option<String>, earlier: Option<String>) {
         if self.settled {
             return;
         }
         self.settled = true;
+        *self.completion.ack_error.lock() = error.clone().or(earlier);
         *self.completion.error.lock() = error;
         {
             let mut state = self.admission.inner.lock();
@@ -176,7 +210,7 @@ impl Drop for Admitted {
                 state.closed = true;
                 state.interrupted = true;
             }
-            self.settle(Some("storage mutation interrupted".into()));
+            self.settle(Some("storage mutation interrupted".into()), None);
         }
     }
 }

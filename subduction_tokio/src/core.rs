@@ -19,7 +19,7 @@ use subduction_core::{
     storage::{mutation::MutationBarrier, traits::Storage},
     subduction::{
         Subduction,
-        batch::{AddOptions, Batch},
+        batch::{AddError, AddOptions, Batch},
         builder::SubductionBuilder,
     },
     timeout::call::CallTimeout,
@@ -57,7 +57,7 @@ pub(crate) trait Core: Send + Sync {
         id: SedimentreeId,
         batch: Batch,
         options: AddOptions,
-    ) -> BoxFuture<'_, Result<(), Error>>;
+    ) -> BoxFuture<'static, Result<(), Error>>;
     fn blobs(&self, id: SedimentreeId) -> BoxFuture<'_, Result<Vec<Blob>, Error>>;
     fn ids(&self) -> BoxFuture<'_, Result<Vec<SedimentreeId>, Error>>;
     fn sync(
@@ -113,12 +113,19 @@ where
         id: SedimentreeId,
         batch: Batch,
         options: AddOptions,
-    ) -> BoxFuture<'_, Result<(), Error>> {
+    ) -> BoxFuture<'static, Result<(), Error>> {
+        let stored = self.0.add(id, batch, options);
         Box::pin(async move {
-            self.0
-                .add(id, batch, options)
-                .await
-                .map_err(|e| Error::with_source(ErrorKind::Operation, "add records", e))
+            stored.await.map_err(|error| {
+                let kind = match error {
+                    AddError::AlreadyExists => ErrorKind::AlreadyExists,
+                    AddError::EmptyBatch
+                    | AddError::WrongTree
+                    | AddError::BlobMismatch(_)
+                    | AddError::Mutation(_) => ErrorKind::Operation,
+                };
+                Error::with_source(kind, "add records", error)
+            })
         })
     }
     fn blobs(&self, id: SedimentreeId) -> BoxFuture<'_, Result<Vec<Blob>, Error>> {
