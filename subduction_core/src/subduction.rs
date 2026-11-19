@@ -1399,6 +1399,19 @@ where
         Ok(())
     }
 
+    /// Reconsider automatic synchronization for an open tree after a policy
+    /// change. Reads current policy asynchronously; does not authorize or
+    /// await a round, and does nothing for a closed tree.
+    pub fn notify_policy_changed(self: &Arc<Self>, id: SedimentreeId)
+    where
+        'a: 'static,
+        Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
+    {
+        if self.storage.state.has_watch(id) {
+            self.schedule_forwarding(id, None);
+        }
+    }
+
     fn schedule_forwarding(
         self: &Arc<Self>,
         id: SedimentreeId,
@@ -1416,13 +1429,12 @@ where
         &self,
         id: SedimentreeId,
         records: forwarding::Records,
-    ) -> Result<bool, E::StorageError> {
+    ) -> Result<Option<bool>, E::StorageError> {
         use forwarding::{Record, Records};
-        let conns = self
-            .get_authorized_subscriber_conns(id, &self.peer_id())
-            .await;
+        let author = self.peer_id();
+        let conns = self.get_authorized_subscriber_conns(id, &author).await;
         if conns.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let heads = self
             .get_heads(id)
@@ -1446,16 +1458,31 @@ where
                 )
                 .collect(),
         };
+        let mut sent = true;
         for key in keys {
+            // A replay after overflow or a policy grant must not turn
+            // previously received records into new local announcements.
             let data = match key {
-                Record::Commit(head) => fetcher.load_loose_commit(head).await?.map(|record| {
-                    let (signed, _, blob) = record.into_full_parts();
-                    ingest::Ingested::commit(signed, blob)
-                }),
-                Record::Fragment(head) => fetcher.load_fragment(head).await?.map(|record| {
-                    let (signed, _, blob) = record.into_full_parts();
-                    ingest::Ingested::fragment(signed, blob)
-                }),
+                Record::Commit(head) => fetcher
+                    .load_loose_commit(head)
+                    .await?
+                    .filter(|record| {
+                        PeerId::from(*record.verified_author().verifying_key()) == author
+                    })
+                    .map(|record| {
+                        let (signed, _, blob) = record.into_full_parts();
+                        ingest::Ingested::commit(signed, blob)
+                    }),
+                Record::Fragment(head) => fetcher
+                    .load_fragment(head)
+                    .await?
+                    .filter(|record| {
+                        PeerId::from(*record.verified_author().verifying_key()) == author
+                    })
+                    .map(|record| {
+                        let (signed, _, blob) = record.into_full_parts();
+                        ingest::Ingested::fragment(signed, blob)
+                    }),
             };
             if let Some(data) = data {
                 let pushes = peers::build_pushes(id, &heads, &self.send_counter, &conns, &data)
@@ -1464,10 +1491,10 @@ where
                     .map(|(conn, msg)| (conn, msg.into()))
                     .collect();
                 // Unlike the legacy add path, the bounded worker owns the send.
-                Async::send_pushes(pushes).await;
+                sent &= Async::send_pushes_reported(pushes).await;
             }
         }
-        Ok(true)
+        Ok(Some(sent))
     }
 
     /// Return whether a publication should stay pending for another connection.
@@ -1478,19 +1505,31 @@ where
         reconsider: bool,
     ) -> bool {
         let published = records.is_some();
+        let reconsider = reconsider && self.storage.state.has_watch(id);
+        if !(published || reconsider) {
+            return false;
+        }
         let subscribers = self.get_subscribers(id).await;
         let peers = self.connected_peer_ids().await;
+        // A subscriber may have missed earlier writes while its access was
+        // denied. Recheck authorization and replay from storage on a nudge,
+        // even when the subscriber has opted out of upstream selection.
+        let records = if reconsider {
+            Some(forwarding::Records::WholeTree)
+        } else {
+            records
+        };
         let push = async {
             if let Some(records) = records {
                 match self.push_forwarded_records(id, records).await {
                     Ok(pushed) => pushed,
                     Err(error) => {
                         tracing::warn!(tree = ?id, %error, "loading records for publication failed");
-                        false
+                        Some(false)
                     }
                 }
             } else {
-                false
+                None
             }
         };
         let rounds = futures::stream::iter(
@@ -1527,7 +1566,7 @@ where
             ))
         });
         let (pushed, (synced, failed)) = futures::future::join(push, rounds).await;
-        published && (failed || !(pushed || synced))
+        published && (failed || pushed == Some(false) || !(pushed == Some(true) || synced))
     }
 
     /// Resolve the initiation preference. The caller must still check storage

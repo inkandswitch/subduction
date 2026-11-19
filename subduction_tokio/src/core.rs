@@ -43,6 +43,7 @@ pub struct PeerSyncReport {
 
 pub(crate) trait Core: Send + Sync {
     fn shutdown(&self);
+    fn notify_policy_changed(&self, id: SedimentreeId);
     fn load_and_watch(&self, id: SedimentreeId) -> WatchStream;
     fn add(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>>;
     fn remove(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>>;
@@ -80,6 +81,9 @@ where
 {
     fn shutdown(&self) {
         self.0.shutdown();
+    }
+    fn notify_policy_changed(&self, id: SedimentreeId) {
+        self.0.notify_policy_changed(id);
     }
     fn load_and_watch(&self, id: SedimentreeId) -> WatchStream {
         self.0.load_and_watch(id)

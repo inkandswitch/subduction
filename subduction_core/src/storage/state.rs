@@ -146,6 +146,10 @@ impl StorageState {
         trees.insert(id, Arc::downgrade(&state));
         TreeCoordination { state }
     }
+    pub(crate) fn has_watch(&self, id: SedimentreeId) -> bool {
+        let tree = self.trees.lock().get(&id).and_then(Weak::upgrade);
+        tree.is_some_and(|tree| !tree.inner.lock().watchers.is_empty())
+    }
     pub(crate) fn watch(self: &Arc<Self>, id: SedimentreeId) -> Watch {
         let tree = self.tree(id).state;
         let (notify, receiver) = async_channel::bounded(1);
