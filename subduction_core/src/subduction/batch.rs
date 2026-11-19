@@ -9,6 +9,7 @@ use sedimentree_core::{
     sedimentree::Sedimentree,
 };
 
+use super::forwarding::{Record, Records};
 use crate::storage::mutation::MutationError;
 
 /// A set of records and their blobs to write to one tree.
@@ -38,6 +39,19 @@ impl Batch {
                 .fragments
                 .iter()
                 .all(|(fragment, _)| fragment.sedimentree_id() == id)
+    }
+
+    pub(super) fn forwarding_records(&self) -> Option<Records> {
+        Records::new(
+            self.commits
+                .iter()
+                .map(|(commit, _)| Record::Commit(commit.head()))
+                .chain(
+                    self.fragments
+                        .iter()
+                        .map(|(fragment, _)| Record::Fragment(fragment.head())),
+                ),
+        )
     }
 
     /// Match the records of a whole tree to their blobs by metadata.
@@ -129,7 +143,6 @@ pub enum WriteSync {
     /// Persist without initiating network work.
     #[default]
     LocalOnly,
-    /// Schedule a best-effort push to existing authorized subscribers.
-    /// This does not start a sync round or wait for peer delivery.
+    /// Schedule best-effort background forwarding without waiting for peers.
     Forward,
 }
