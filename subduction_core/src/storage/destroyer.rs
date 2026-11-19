@@ -65,10 +65,6 @@ impl<Async: FutureForm, Store: Storage<Async>> Destroyer<Async, Store> {
     pub async fn delete_sedimentree_id(&self) -> Result<(), MutationError<Store::Error>> {
         self.apply(Operation::DeleteId).await
     }
-    /// Delete contents and ID in one admitted mutation.
-    pub(crate) async fn delete_tree(&self) -> Result<(), MutationError<Store::Error>> {
-        self.apply(Operation::DeleteTree).await
-    }
 }
 impl<Async: FutureForm, Store: Storage<Async>> Clone for Destroyer<Async, Store> {
     fn clone(&self) -> Self {
