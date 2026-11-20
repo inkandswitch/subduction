@@ -31,7 +31,10 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder, error::AddConnectionError},
+    subduction::{
+        AddOptions, Subduction, WriteSync, builder::SubductionBuilder, error::AddConnectionError,
+    },
+    test_utils::commit_record,
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -450,11 +453,17 @@ impl TestNodeExt for TestNode {
     /// Author a commit locally.
     async fn commit(&self, id: SedimentreeId, seed: u8) -> TestResult {
         self.subduction
-            .add_commit(
+            .add(
                 id,
-                CommitId::new([seed; 32]),
-                BTreeSet::new(),
-                Blob::new(vec![seed; 8]),
+                commit_record(
+                    id,
+                    CommitId::new([seed; 32]),
+                    BTreeSet::new(),
+                    Blob::new(vec![seed; 8]),
+                ),
+                AddOptions {
+                    sync: WriteSync::Forward,
+                },
             )
             .await?;
         Ok(())
@@ -513,11 +522,17 @@ async fn outsider_syncs(
     seed: u8,
 ) -> TestResult<bool> {
     client
-        .add_commit(
+        .add(
             id,
-            CommitId::new([seed; 32]),
-            BTreeSet::new(),
-            Blob::new(vec![seed; 8]),
+            commit_record(
+                id,
+                CommitId::new([seed; 32]),
+                BTreeSet::new(),
+                Blob::new(vec![seed; 8]),
+            ),
+            AddOptions {
+                sync: WriteSync::Forward,
+            },
         )
         .await?;
     let (authorized, _, _) = client

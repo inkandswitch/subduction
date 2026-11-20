@@ -10,9 +10,7 @@ use crate::{
 };
 use future_form::Sendable;
 use futures::{FutureExt, future::BoxFuture};
-use sedimentree_core::{
-    blob::Blob, fragment::Fragment, id::SedimentreeId, loose_commit::LooseCommit,
-};
+use sedimentree_core::{blob::Blob, id::SedimentreeId};
 use std::{
     collections::BTreeMap,
     fmt,
@@ -25,6 +23,7 @@ use subduction_core::{
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
     storage::traits::Storage,
+    subduction::{AddOptions, Batch},
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -404,14 +403,15 @@ impl NodeHandle {
     ///
     /// # Errors
     /// Returns lifecycle, blob-validation, or storage errors; partial writes may remain.
-    pub async fn store_built_batch(
+    pub async fn add(
         &self,
         id: SedimentreeId,
-        commits: Vec<(LooseCommit, Blob)>,
-        fragments: Vec<(Fragment, Blob)>,
+        batch: impl Into<Batch>,
+        options: AddOptions,
     ) -> Result<(), Error> {
+        let batch = batch.into();
         self.operation(move |core| {
-            Box::pin(async move { core.store(id, commits, fragments).await })
+            Box::pin(async move { core.add_records(id, batch, options).await })
         })
         .await
     }

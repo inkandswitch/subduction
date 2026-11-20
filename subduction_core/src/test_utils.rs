@@ -28,8 +28,13 @@ use core::time::Duration;
 
 use future_form::Sendable;
 use sedimentree_core::{
-    blob::Blob, crypto::fingerprint::FingerprintSeed, depth::CountLeadingZeroBytes,
-    id::SedimentreeId, loose_commit::id::CommitId, sedimentree::FingerprintSummary,
+    blob::Blob,
+    crypto::fingerprint::FingerprintSeed,
+    depth::CountLeadingZeroBytes,
+    fragment::Fragment,
+    id::SedimentreeId,
+    loose_commit::{LooseCommit, id::CommitId},
+    sedimentree::FingerprintSummary,
     test_utils::commit_id_with_depth,
 };
 use subduction_crypto::signer::memory::MemorySigner;
@@ -72,6 +77,42 @@ pub type TestNode<Conn, Timer> = Arc<
         SyncHandler<Sendable, TestEffects<Timer>, Conn, CountLeadingZeroBytes>,
     >,
 >;
+
+/// Construct a valid loose commit and blob pair for a test write.
+///
+/// # Panics
+/// Panics if the parent count exceeds the wire-format limit.
+#[must_use]
+pub fn commit_record(
+    id: SedimentreeId,
+    head: CommitId,
+    parents: BTreeSet<CommitId>,
+    blob: Blob,
+) -> (LooseCommit, Blob) {
+    (
+        LooseCommit::new(id, head, parents, blob.meta()).expect("valid commit fixture"),
+        blob,
+    )
+}
+
+/// Construct a valid fragment and blob pair for a test write.
+///
+/// # Panics
+/// Panics if the boundary or checkpoint count exceeds a wire-format limit.
+#[must_use]
+pub fn fragment_record(
+    id: SedimentreeId,
+    head: CommitId,
+    boundary: BTreeSet<CommitId>,
+    checkpoints: &[CommitId],
+    blob: Blob,
+) -> (Fragment, Blob) {
+    (
+        Fragment::new(id, head, boundary, checkpoints, blob.meta())
+            .expect("valid fragment fixture"),
+        blob,
+    )
+}
 
 /// A deterministic signer for `seed`.
 #[must_use]
