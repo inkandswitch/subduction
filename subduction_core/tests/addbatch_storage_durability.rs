@@ -1,18 +1,8 @@
 //! Durability must not be held hostage by a wedged peer.
 //!
-//! These tests port PR #198's `addbatch_storage_durability` coverage to
-//! this branch's `store_*` / `add_*` API split:
-//!
-//! * [`store_built_batch`](Subduction::store_built_batch) is the durable,
-//!   peer-independent write. With a byte-connected-but-wedged peer attached,
-//!   it must return well under the configured per-call timeout — proving it
-//!   never touches the network. (This is the exact regression #198's Fix B
-//!   targeted, re-expressed via the persist-only verb.)
-//! * [`add_built_batch`](Subduction::add_built_batch) is the convenience
-//!   combinator that *does* await the broadcast. Against a wedged peer it must
-//!   bound at the per-call timeout (not hang forever) and surface that peer in
-//!   the returned [`PerPeerSync`] as `succeeded = false` — proving the durable
-//!   write still landed and the propagation outcome is observable.
+//! A local-only `add` must complete without waiting for a peer. An explicit
+//! sync after `add` must respect its per-call timeout and return the wedged
+//! peer's failed outcome without undoing the write.
 //!
 //! The wedged peer is simulated with [`PausableChannelTransport::pause`]: it
 //! stays byte-connected but never reads inbound messages, so A's
@@ -37,7 +27,8 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder, fragment_batch_item::FragmentBatchItem},
+    subduction::{AddOptions, Subduction, builder::SubductionBuilder},
+    test_utils::fragment_record,
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -54,18 +45,18 @@ type TestSubduction = Arc<Subduction<'static, Sendable, Cfg, Conn, TestSyncHandl
 
 /// Wired into the node via [`SubductionBuilder::roundtrip_timeout`] in
 /// [`make_node`], so it *is* the node's configured per-call timeout (not just
-/// a constant referenced in messages). Long enough that a `store_built_batch`
+/// a constant referenced in messages). Long enough that a `add`
 /// which (wrongly) waited on the peer would block for the full
 /// [`LONG_PER_CALL_TIMEOUT`], far past [`BOUND`] — making a regression into a
 /// network roundtrip impossible to miss.
 const LONG_PER_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Upper bound for the durable-write path: `store_built_batch` must return
+/// Upper bound for the durable-write path: `add` must return
 /// far faster than [`LONG_PER_CALL_TIMEOUT`], even with a wedged peer.
 const BOUND: Duration = Duration::from_secs(3);
 
-/// Per-call timeout used for the `add_built_batch` combinator test, kept
-/// short so the bounded broadcast resolves the test quickly. The combinator
+/// Per-call timeout used for the store-then-sync tests, kept
+/// short so the bounded broadcast resolves the test quickly. The explicit sync
 /// is *expected* to wait roughly this long against a wedged peer.
 const SHORT_PER_CALL_TIMEOUT: CallTimeout = CallTimeout::TimeoutMillis(500);
 
@@ -80,7 +71,7 @@ fn make_node(signer: MemorySigner) -> TestSubduction {
         .spawner(TokioSpawn)
         .timer(TokioTimeout)
         // Make the documented margin real: any (regressed) network roundtrip
-        // from store_built_batch would inherit this 60s default and blow past
+        // from a local add would inherit this 60s default and blow past
         // BOUND. The add_* combinator tests override it per-call.
         .roundtrip_timeout(LONG_PER_CALL_TIMEOUT)
         .build::<Sendable, Conn>();
@@ -128,7 +119,7 @@ fn make_commit(id: SedimentreeId, head: u8, blob_seed: u8) -> (LooseCommit, Blob
     (commit, blob)
 }
 
-/// `store_built_batch` is the durability path: with a wedged peer attached,
+/// `add` is the durability path: with a wedged peer attached,
 /// it must complete far under the long per-call timeout. A pass can only come
 /// from the write never touching the network, not from the timeout firing.
 #[tokio::test(flavor = "current_thread")]
@@ -150,12 +141,12 @@ async fn store_built_batch_does_not_stall_on_wedged_peer() -> TestResult {
 
     let a_clone = a.clone();
     let store_handle =
-        tokio::spawn(async move { a_clone.store_built_batch(sed_id, commits, Vec::new()).await });
+        tokio::spawn(async move { a_clone.add(sed_id, commits, AddOptions::default()).await });
 
     let result = tokio::time::timeout(BOUND, store_handle).await;
     assert!(
         result.is_ok(),
-        "store_built_batch did not return within {BOUND:?} with a wedged \
+        "add did not return within {BOUND:?} with a wedged \
          peer connected; the durable write must never wait on the network \
          (it was probably blocked behind the {LONG_PER_CALL_TIMEOUT:?} \
          per-call timeout)"
@@ -167,15 +158,14 @@ async fn store_built_batch_does_not_stall_on_wedged_peer() -> TestResult {
     assert_eq!(
         stored.as_ref().map(Vec::len),
         Some(5),
-        "all commits should be persisted by store_built_batch"
+        "all commits should be persisted by add"
     );
 
     Ok(())
 }
 
-/// `add_built_batch` is the store-then-broadcast combinator. Against a wedged
-/// peer it must bound at the per-call timeout (not hang forever), persist the
-/// data, and report the wedged peer in the returned `PerPeerSync` as failed.
+/// An explicit sync after `add` respects the per-call timeout and reports
+/// the wedged peer as failed, without undoing the write.
 #[tokio::test(flavor = "current_thread")]
 async fn add_built_batch_bounds_at_timeout_and_reports_wedged_peer() -> TestResult {
     let a_signer = make_signer(41);
@@ -194,9 +184,11 @@ async fn add_built_batch_bounds_at_timeout_and_reports_wedged_peer() -> TestResu
 
     let a_clone = a.clone();
     let add_handle = tokio::spawn(async move {
-        a_clone
-            .add_built_batch(sed_id, commits, Vec::new(), SHORT_PER_CALL_TIMEOUT)
-            .await
+        a_clone.add(sed_id, commits, AddOptions::default()).await?;
+        let per_peer = a_clone
+            .sync_with_all_peers(sed_id, true, SHORT_PER_CALL_TIMEOUT)
+            .await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(per_peer)
     });
 
     // Generous outer bound: the combinator awaits the broadcast, which is
@@ -204,7 +196,7 @@ async fn add_built_batch_bounds_at_timeout_and_reports_wedged_peer() -> TestResu
     let result = tokio::time::timeout(BOUND, add_handle).await;
     assert!(
         result.is_ok(),
-        "add_built_batch did not return within {BOUND:?}; the bounded \
+        "explicit sync did not return within {BOUND:?}; the bounded \
          broadcast should resolve by ~{SHORT_PER_CALL_TIMEOUT:?}"
     );
     let per_peer = result.expect("join error").expect("task panicked")?;
@@ -214,7 +206,7 @@ async fn add_built_batch_bounds_at_timeout_and_reports_wedged_peer() -> TestResu
     assert_eq!(
         stored.as_ref().map(Vec::len),
         Some(5),
-        "add_built_batch must persist the batch even when the peer is wedged"
+        "add must persist the batch even when the peer is wedged"
     );
 
     // The wedged peer must be reported as not-succeeded in the per-peer map,
@@ -247,15 +239,15 @@ async fn add_commits_batch_bounds_at_timeout_and_reports_wedged_peer() -> TestRe
     t_b.pause();
 
     let sed_id = SedimentreeId::new([3u8; 32]);
-    let commits: Vec<(CommitId, BTreeSet<CommitId>, Blob)> = (0..5u8)
-        .map(|i| (CommitId::new([i + 100; 32]), BTreeSet::new(), make_blob(i)))
-        .collect();
+    let commits: Vec<_> = (0..5u8).map(|i| make_commit(sed_id, i + 100, i)).collect();
 
     let a_clone = a.clone();
     let add_handle = tokio::spawn(async move {
-        a_clone
-            .add_commits_batch(sed_id, commits, SHORT_PER_CALL_TIMEOUT)
-            .await
+        a_clone.add(sed_id, commits, AddOptions::default()).await?;
+        let per_peer = a_clone
+            .sync_with_all_peers(sed_id, true, SHORT_PER_CALL_TIMEOUT)
+            .await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(per_peer)
     });
 
     let result = tokio::time::timeout(BOUND, add_handle).await;
@@ -298,20 +290,27 @@ async fn add_fragments_batch_bounds_at_timeout_and_reports_wedged_peer() -> Test
     t_b.pause();
 
     let sed_id = SedimentreeId::new([4u8; 32]);
-    let fragments: Vec<FragmentBatchItem> = (0..3u8)
-        .map(|i| FragmentBatchItem {
-            head: CommitId::new([i + 50; 32]),
-            boundary: BTreeSet::from([CommitId::new([i + 150; 32])]),
-            checkpoints: Vec::new(),
-            blob: make_blob(i),
+    let fragments: Vec<_> = (0..3u8)
+        .map(|i| {
+            fragment_record(
+                sed_id,
+                CommitId::new([i + 50; 32]),
+                BTreeSet::from([CommitId::new([i + 150; 32])]),
+                &[],
+                make_blob(i),
+            )
         })
         .collect();
 
     let a_clone = a.clone();
     let add_handle = tokio::spawn(async move {
         a_clone
-            .add_fragments_batch(sed_id, fragments, SHORT_PER_CALL_TIMEOUT)
-            .await
+            .add(sed_id, fragments, AddOptions::default())
+            .await?;
+        let per_peer = a_clone
+            .sync_with_all_peers(sed_id, true, SHORT_PER_CALL_TIMEOUT)
+            .await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(per_peer)
     });
 
     let result = tokio::time::timeout(BOUND, add_handle).await;

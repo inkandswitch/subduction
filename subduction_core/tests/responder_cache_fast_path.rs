@@ -22,6 +22,7 @@ use std::{
     },
     time::Duration,
 };
+use subduction_core::{subduction::AddOptions, test_utils::commit_record};
 
 use alloc::vec::Vec;
 use future_form::Sendable;
@@ -301,18 +302,26 @@ async fn responder_serves_resident_tree_without_bulk_scans() -> TestResult {
 
     // Both sides hold one commit the other lacks.
     alice
-        .add_commit(
+        .add(
             sed_id,
-            CommitId::new([0xA1; 32]),
-            BTreeSet::new(),
-            Blob::new(vec![1; 64]),
+            commit_record(
+                sed_id,
+                CommitId::new([0xA1; 32]),
+                BTreeSet::new(),
+                Blob::new(vec![1; 64]),
+            ),
+            AddOptions::default(),
         )
         .await?;
-    bob.add_commit(
+    bob.add(
         sed_id,
-        CommitId::new([0xB1; 32]),
-        BTreeSet::new(),
-        Blob::new(vec![2; 64]),
+        commit_record(
+            sed_id,
+            CommitId::new([0xB1; 32]),
+            BTreeSet::new(),
+            Blob::new(vec![2; 64]),
+        ),
+        AddOptions::default(),
     )
     .await?;
 
@@ -392,11 +401,15 @@ async fn cold_clone_of_resident_tree_uses_bulk_scan() -> TestResult {
     for i in 0..N {
         let mut head = [0u8; 32];
         head[..8].copy_from_slice(&(i as u64).to_be_bytes());
-        bob.add_commit(
+        bob.add(
             sed_id,
-            CommitId::new(head),
-            BTreeSet::new(),
-            Blob::new(vec![1; 16]),
+            commit_record(
+                sed_id,
+                CommitId::new(head),
+                BTreeSet::new(),
+                Blob::new(vec![1; 16]),
+            ),
+            AddOptions::default(),
         )
         .await?;
     }
@@ -563,8 +576,12 @@ async fn cache_ahead_of_storage_omits_phantom_items() -> TestResult {
 
     // Both commits go through the node: storage + resident cache.
     for head in [kept_head, phantom_head] {
-        bob.add_commit(sed_id, head, BTreeSet::new(), Blob::new(vec![3; 32]))
-            .await?;
+        bob.add(
+            sed_id,
+            commit_record(sed_id, head, BTreeSet::new(), Blob::new(vec![3; 32])),
+            AddOptions::default(),
+        )
+        .await?;
     }
 
     // Delete the phantom from *storage only* (the Storage trait bypasses
@@ -641,11 +658,19 @@ async fn moderate_diff_on_large_tree_stays_on_point_reads() -> TestResult {
         let commit_id = CommitId::new(head);
         let content = Blob::new(i.to_le_bytes().to_vec());
 
-        bob.add_commit(sed_id, commit_id, BTreeSet::new(), content.clone())
-            .await?;
+        bob.add(
+            sed_id,
+            commit_record(sed_id, commit_id, BTreeSet::new(), content.clone()),
+            AddOptions::default(),
+        )
+        .await?;
         if i < SHARED {
             alice
-                .add_commit(sed_id, commit_id, BTreeSet::new(), content)
+                .add(
+                    sed_id,
+                    commit_record(sed_id, commit_id, BTreeSet::new(), content),
+                    AddOptions::default(),
+                )
                 .await?;
         }
     }

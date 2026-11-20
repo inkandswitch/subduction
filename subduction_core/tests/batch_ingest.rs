@@ -1,10 +1,12 @@
-//! Tests for `store_commits_batch` and `store_fragments_batch`.
+//! Tests for adding batches of commits and fragments.
 
 use std::collections::BTreeSet;
 
 use sedimentree_core::{blob::Blob, id::SedimentreeId, loose_commit::id::CommitId};
 use subduction_core::{
-    connection::test_utils::new_test_subduction, subduction::fragment_batch_item::FragmentBatchItem,
+    connection::test_utils::new_test_subduction,
+    subduction::{AddOptions, Batch},
+    test_utils::{commit_record, fragment_record},
 };
 use testresult::TestResult;
 
@@ -20,11 +22,18 @@ async fn store_commits_batch_stores_all_commits() -> TestResult {
     let sed_id = SedimentreeId::new([1u8; 32]);
     let commit_count = 10;
 
-    let commits: Vec<(CommitId, BTreeSet<CommitId>, Blob)> = (0..commit_count)
-        .map(|i| (CommitId::new([i + 100; 32]), BTreeSet::new(), make_blob(i)))
+    let commits: Vec<_> = (0..commit_count)
+        .map(|i| {
+            commit_record(
+                sed_id,
+                CommitId::new([i + 100; 32]),
+                BTreeSet::new(),
+                make_blob(i),
+            )
+        })
         .collect();
 
-    sd.store_commits_batch(sed_id, commits).await?;
+    sd.add(sed_id, commits, AddOptions::default()).await?;
 
     let stored = sd.get_commits(sed_id).await;
     assert!(
@@ -48,7 +57,8 @@ async fn store_commits_batch_empty_is_noop() -> TestResult {
 
     let sed_id = SedimentreeId::new([2u8; 32]);
 
-    sd.store_commits_batch(sed_id, Vec::new()).await?;
+    sd.add(sed_id, Batch::default(), AddOptions::default())
+        .await?;
 
     let stored = sd.get_commits(sed_id).await;
     assert!(
@@ -66,16 +76,19 @@ async fn store_fragments_batch_stores_all_fragments() -> TestResult {
     let sed_id = SedimentreeId::new([3u8; 32]);
     let fragment_count = 7;
 
-    let fragments: Vec<FragmentBatchItem> = (0..fragment_count)
-        .map(|i| FragmentBatchItem {
-            head: CommitId::new([i + 50; 32]),
-            boundary: BTreeSet::from([CommitId::new([i + 150; 32])]),
-            checkpoints: Vec::new(),
-            blob: make_blob(i),
+    let fragments: Vec<_> = (0..fragment_count)
+        .map(|i| {
+            fragment_record(
+                sed_id,
+                CommitId::new([i + 50; 32]),
+                BTreeSet::from([CommitId::new([i + 150; 32])]),
+                &[],
+                make_blob(i),
+            )
         })
         .collect();
 
-    sd.store_fragments_batch(sed_id, fragments).await?;
+    sd.add(sed_id, fragments, AddOptions::default()).await?;
 
     let stored = sd.get_fragments(sed_id).await;
     assert!(
@@ -99,7 +112,8 @@ async fn store_fragments_batch_empty_is_noop() -> TestResult {
 
     let sed_id = SedimentreeId::new([4u8; 32]);
 
-    sd.store_fragments_batch(sed_id, Vec::new()).await?;
+    sd.add(sed_id, Batch::default(), AddOptions::default())
+        .await?;
 
     let stored = sd.get_fragments(sed_id).await;
     assert!(

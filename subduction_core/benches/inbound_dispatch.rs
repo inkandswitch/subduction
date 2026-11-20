@@ -64,7 +64,10 @@ use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use future_form::Sendable;
 use futures::StreamExt;
 use sedimentree_core::{
-    blob::Blob, depth::CountLeadingZeroBytes, id::SedimentreeId, loose_commit::id::CommitId,
+    blob::Blob,
+    depth::CountLeadingZeroBytes,
+    id::SedimentreeId,
+    loose_commit::{LooseCommit, id::CommitId},
 };
 use subduction_core::{
     authenticated::{Authenticated, Direction},
@@ -74,7 +77,8 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{AddOptions, Subduction, builder::SubductionBuilder},
+    test_utils::commit_record,
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -134,7 +138,7 @@ fn doc_id(idx: usize) -> SedimentreeId {
 ///
 /// Heads are `(doc, commit)`-unique so commits never collapse into fragments;
 /// each is an independent loose commit to be pulled.
-fn doc_commits(doc: usize, commits_per_doc: usize) -> Vec<(CommitId, BTreeSet<CommitId>, Blob)> {
+fn doc_commits(doc: usize, commits_per_doc: usize) -> Vec<(LooseCommit, Blob)> {
     (0..commits_per_doc)
         .map(|c| {
             let mut head = [0u8; 32];
@@ -144,7 +148,16 @@ fn doc_commits(doc: usize, commits_per_doc: usize) -> Vec<(CommitId, BTreeSet<Co
             // leading byte non-zero so the depth metric sees a shallow commit.
             head[0] |= 0x01;
             let blob = Blob::new((0..32u8).map(|i| i ^ (c as u8)).collect::<Vec<u8>>());
-            (CommitId::new(head), BTreeSet::new(), blob)
+            (
+                sedimentree_core::loose_commit::LooseCommit::new(
+                    doc_id(doc),
+                    CommitId::new(head),
+                    BTreeSet::new(),
+                    blob.meta(),
+                )
+                .expect("valid commit"),
+                blob,
+            )
         })
         .collect()
 }
@@ -152,12 +165,17 @@ fn doc_commits(doc: usize, commits_per_doc: usize) -> Vec<(CommitId, BTreeSet<Co
 /// A single seed commit for document `doc` — the `c == 0` commit produced by
 /// [`doc_commits`], used to pre-populate node A so it knows the document exists
 /// and can delta-sync the remainder.
-fn alloc_seed_commit(doc: usize) -> Vec<(CommitId, BTreeSet<CommitId>, Blob)> {
+fn alloc_seed_commit(doc: usize) -> Vec<(LooseCommit, Blob)> {
     let mut head = [0u8; 32];
     head[..8].copy_from_slice(&(doc as u64).to_le_bytes());
     head[0] |= 0x01;
     let blob = Blob::new((0..32u8).collect::<Vec<u8>>());
-    vec![(CommitId::new(head), BTreeSet::new(), blob)]
+    vec![commit_record(
+        doc_id(doc),
+        CommitId::new(head),
+        BTreeSet::new(),
+        blob,
+    )]
 }
 
 /// Build `commits_per_doc` non-boundary commits whose blob bytes also encode
@@ -168,7 +186,7 @@ fn client_doc_commits(
     client: usize,
     doc: usize,
     commits_per_doc: usize,
-) -> Vec<(CommitId, BTreeSet<CommitId>, Blob)> {
+) -> Vec<(LooseCommit, Blob)> {
     (0..commits_per_doc)
         .map(|c| {
             let mut head = [0u8; 32];
@@ -181,7 +199,16 @@ fn client_doc_commits(
                     .map(|i| i ^ (c as u8) ^ (client as u8))
                     .collect::<Vec<u8>>(),
             );
-            (CommitId::new(head), BTreeSet::new(), blob)
+            (
+                sedimentree_core::loose_commit::LooseCommit::new(
+                    doc_id(doc),
+                    CommitId::new(head),
+                    BTreeSet::new(),
+                    blob.meta(),
+                )
+                .expect("valid commit"),
+                blob,
+            )
         })
         .collect()
 }
@@ -243,9 +270,13 @@ fn one_cold_start(
 
         // --- setup (untimed): populate B with `documents` documents ---
         for doc in 0..documents {
-            b.store_commits_batch(doc_id(doc), doc_commits(doc, commits_per_doc))
-                .await
-                .expect("B stores document");
+            b.add(
+                doc_id(doc),
+                doc_commits(doc, commits_per_doc),
+                AddOptions::default(),
+            )
+            .await
+            .expect("B stores document");
         }
 
         // Seed A with one commit per doc (a subset of B's commits) on *both*
@@ -256,7 +287,7 @@ fn one_cold_start(
         // across both arms, so the A/B isolates the dispatch strategy rather
         // than confounding it with a different ingest volume.
         for doc in 0..documents {
-            a.store_commits_batch(doc_id(doc), alloc_seed_commit(doc))
+            a.add(doc_id(doc), alloc_seed_commit(doc), AddOptions::default())
                 .await
                 .expect("A seeds document");
         }
@@ -345,9 +376,13 @@ fn one_server_fan_in(
                 // Globally-distinct doc id per (client, doc) so the server must
                 // ingest every client's documents (no cross-client dedup).
                 let gid = ci * docs_per_client + d;
-                c.store_commits_batch(doc_id(gid), client_doc_commits(ci, gid, commits_per_doc))
-                    .await
-                    .expect("client stores document");
+                c.add(
+                    doc_id(gid),
+                    client_doc_commits(ci, gid, commits_per_doc),
+                    AddOptions::default(),
+                )
+                .await
+                .expect("client stores document");
             }
             connect(&c, &c_signer, &b, &b_signer).await;
             client_nodes.push(c);

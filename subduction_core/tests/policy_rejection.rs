@@ -11,6 +11,7 @@ use std::{
     },
     vec::Vec,
 };
+use subduction_core::{subduction::AddOptions, test_utils::commit_record};
 
 use future_form::Sendable;
 use futures::{FutureExt, future::BoxFuture};
@@ -19,7 +20,7 @@ use sedimentree_core::{
     crypto::fingerprint::FingerprintSeed,
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
-    sedimentree::{FingerprintSummary, Sedimentree},
+    sedimentree::FingerprintSummary,
 };
 use subduction_core::{
     connection::{
@@ -162,12 +163,17 @@ fn make_commit_parts(data: &[u8]) -> (CommitId, BTreeSet<CommitId>, Blob) {
     (CommitId::new([0xDD; 32]), BTreeSet::new(), blob)
 }
 
-/// Local operations (`add_sedimentree`, `add_commit`) bypass policy — the
+fn local_commit(id: SedimentreeId) -> (LooseCommit, Blob) {
+    let (head, parents, blob) = make_commit_parts(b"persist despite put policy");
+    commit_record(id, head, parents, blob)
+}
+
+/// Local adds bypass put policy — the
 /// node trusts itself. Policy rejection only applies to remote data
 /// received via sync; see the
 /// `unauthorized_fetch_returns_unauthorized_result` test below.
 #[tokio::test]
-async fn local_add_sedimentree_bypasses_put_policy() {
+async fn local_add_bypasses_put_policy() -> TestResult {
     let (subduction, _handler, _listener_fut, _actor_fut) = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(RejectPutsPolicy))
@@ -176,17 +182,19 @@ async fn local_add_sedimentree_bypasses_put_policy() {
         .build::<Sendable, MockConnection>();
 
     let id = SedimentreeId::new([1u8; 32]);
-    let tree = Sedimentree::default();
-    let blobs = Vec::new();
 
     // Local operations succeed even with a rejecting put policy
-    let result = subduction
-        .add_sedimentree(id, tree, blobs, CallTimeout::Default)
-        .await;
-    assert!(result.is_ok(), "Local add_sedimentree should bypass policy");
+    subduction
+        .add(id, local_commit(id), AddOptions::default())
+        .await?;
+    subduction
+        .sync_with_all_peers(id, true, CallTimeout::Default)
+        .await?;
 
     let ids = subduction.sedimentree_ids().await;
     assert!(ids.contains(&id), "Sedimentree should be stored");
+
+    Ok(())
 }
 
 #[tokio::test]
@@ -202,7 +210,15 @@ async fn local_add_commit_bypasses_put_policy() {
     let (head, parents, blob) = make_commit_parts(b"test data");
 
     // Local operations succeed even with a rejecting put policy
-    let result = subduction.add_commit(id, head, parents, blob).await;
+    let result = subduction
+        .add(
+            id,
+            commit_record(id, head, parents, blob),
+            subduction_core::subduction::AddOptions {
+                sync: subduction_core::subduction::WriteSync::Forward,
+            },
+        )
+        .await;
     assert!(result.is_ok(), "Local add_commit should bypass policy");
 }
 
@@ -222,19 +238,19 @@ async fn local_adds_bypass_id_specific_policy() -> TestResult {
         .build::<Sendable, MockConnection>();
 
     // Local operations succeed for both IDs — policy only applies to remote data
-    let tree = Sedimentree::default();
-    let result = subduction
-        .add_sedimentree(allowed_id, tree.clone(), Vec::new(), CallTimeout::Default)
-        .await;
-    assert!(result.is_ok(), "Local add to allowed ID should succeed");
+    subduction
+        .add(allowed_id, local_commit(allowed_id), AddOptions::default())
+        .await?;
+    subduction
+        .sync_with_all_peers(allowed_id, true, CallTimeout::Default)
+        .await?;
 
-    let result = subduction
-        .add_sedimentree(other_id, tree, Vec::new(), CallTimeout::Default)
-        .await;
-    assert!(
-        result.is_ok(),
-        "Local add to other ID should also succeed (policy bypassed)"
-    );
+    subduction
+        .add(other_id, local_commit(other_id), AddOptions::default())
+        .await?;
+    subduction
+        .sync_with_all_peers(other_id, true, CallTimeout::Default)
+        .await?;
 
     let ids = subduction.sedimentree_ids().await;
     assert_eq!(ids.len(), 2);
@@ -245,7 +261,7 @@ async fn local_adds_bypass_id_specific_policy() -> TestResult {
 }
 
 #[tokio::test]
-async fn local_add_stores_data_despite_rejecting_policy() {
+async fn local_add_stores_data_despite_rejecting_policy() -> TestResult {
     let (subduction, _handler, _listener_fut, _actor_fut) = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(RejectPutsPolicy))
@@ -254,17 +270,20 @@ async fn local_add_stores_data_despite_rejecting_policy() {
         .build::<Sendable, MockConnection>();
 
     let id = SedimentreeId::new([1u8; 32]);
-    let tree = Sedimentree::default();
 
     // Local add succeeds (policy bypassed)
-    let result = subduction
-        .add_sedimentree(id, tree, Vec::new(), CallTimeout::Default)
-        .await;
-    assert!(result.is_ok());
+    subduction
+        .add(id, local_commit(id), AddOptions::default())
+        .await?;
+    subduction
+        .sync_with_all_peers(id, true, CallTimeout::Default)
+        .await?;
 
     // Data was stored
     let ids = subduction.sedimentree_ids().await;
     assert!(!ids.is_empty(), "Sedimentree ID should be stored");
+
+    Ok(())
 }
 
 /// A policy that rejects fetches by default but allows connections and puts.
@@ -342,7 +361,7 @@ impl StoragePolicy<Sendable> for RejectFetchPolicy {
 }
 
 #[tokio::test]
-async fn multiple_local_adds_succeed_despite_rejecting_policy() {
+async fn multiple_local_adds_succeed_despite_rejecting_policy() -> TestResult {
     let (subduction, _handler, _listener_fut, _actor_fut) = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(RejectPutsPolicy))
@@ -353,15 +372,18 @@ async fn multiple_local_adds_succeed_despite_rejecting_policy() {
     // All local operations succeed (policy bypassed)
     for i in 0..5u8 {
         let id = SedimentreeId::new([i; 32]);
-        let tree = Sedimentree::default();
-        let result = subduction
-            .add_sedimentree(id, tree, Vec::new(), CallTimeout::Default)
-            .await;
-        assert!(result.is_ok(), "Local add {i} should succeed");
+        subduction
+            .add(id, local_commit(id), AddOptions::default())
+            .await?;
+        subduction
+            .sync_with_all_peers(id, true, CallTimeout::Default)
+            .await?;
     }
 
     let ids = subduction.sedimentree_ids().await;
     assert_eq!(ids.len(), 5, "All 5 sedimentrees should be stored");
+
+    Ok(())
 }
 
 /// Both sync entry points must finish processing while telling the responder
@@ -386,11 +408,15 @@ async fn requested_data_rejection(all_peers: bool) -> TestResult {
         .timer(TokioTimeout)
         .build::<Sendable, ChannelMockConnection<SyncMessage>>();
     let id = SedimentreeId::new([73; 32]);
-    node.store_commit(
+    node.add(
         id,
-        CommitId::new([74; 32]),
-        BTreeSet::new(),
-        Blob::new(b"private".to_vec()),
+        commit_record(
+            id,
+            CommitId::new([74; 32]),
+            BTreeSet::new(),
+            Blob::new(b"private".to_vec()),
+        ),
+        AddOptions::default(),
     )
     .await?;
     let peer = PeerId::new([75; 32]);
