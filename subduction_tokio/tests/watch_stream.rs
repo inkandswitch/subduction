@@ -7,7 +7,9 @@ use sedimentree_core::{
     loose_commit::{LooseCommit, id::CommitId},
 };
 use std::{collections::BTreeSet, time::Duration};
-use subduction_core::{policy::open::OpenPolicy, storage::memory::MemoryStorage};
+use subduction_core::{
+    policy::open::OpenPolicy, storage::memory::MemoryStorage, subduction::AddOptions,
+};
 use subduction_crypto::signer::memory::MemorySigner;
 use subduction_tokio::{ErrorKind, LoadError, Node, WatchEvent};
 
@@ -29,7 +31,7 @@ async fn local_loading_stream_lives_until_closed_or_node_shutdown() {
         BlobMeta::new(&blob),
     )
     .unwrap();
-    node.store_built_batch(id, vec![(commit, blob)], vec![])
+    node.add(id, (commit, blob), AddOptions::default())
         .await
         .unwrap();
     let mut updates = node.load_and_watch(id).await.unwrap();

@@ -34,7 +34,7 @@ export function networkSuite(protocol: 'websocket' | 'longpoll') {
         await Promise.all(nodes.map(n => protocol === 'websocket' ? n.connectDiscover(address, serverAddress) : n.connectDiscoverLongPoll(address, serverAddress)));
         const tree = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, '0')).join('');
         const head = '22'.repeat(32);
-        await nodes[0].storeBatch(tree, { commits: [{ head, parents: [], blob: Uint8Array.of(1, 2, 3) }] });
+        await nodes[0].add(tree, { commits: [{ head, parents: [], blob: Uint8Array.of(1, 2, 3) }] });
         await nodes[0].syncWithAllPeers(tree);
         for await (const event of nodes[1].loadAndWatch(tree, { signal: AbortSignal.timeout(10000) })) {
           if (event.type === 'commit') return { head: event.metadata.head, blob: Array.from(event.blob) };

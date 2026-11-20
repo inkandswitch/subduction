@@ -11,6 +11,7 @@ use sedimentree_core::{
 };
 use sedimentree_wasm::storage::JsStorage;
 use std::collections::BTreeSet;
+use subduction_core::subduction::{AddOptions, Batch};
 use subduction_wasm::{
     memory_signer::JsMemorySigner,
     subduction::{JsSubductionOptions, Node},
@@ -82,10 +83,13 @@ async fn a_tree_loads_from_metadata_without_blobs() {
     .unwrap();
     let writer = node(1, &storage);
     writer
-        .store_built_batch(
-            &id,
-            vec![(commit.clone(), commit_blob)],
-            vec![(fragment.clone(), fragment_blob)],
+        .add(
+            id,
+            Batch::new(
+                vec![(commit.clone(), commit_blob)],
+                vec![(fragment.clone(), fragment_blob)],
+            ),
+            AddOptions::default(),
         )
         .await
         .unwrap();

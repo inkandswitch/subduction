@@ -13,6 +13,10 @@
 #![allow(clippy::expect_used)]
 
 use std::{collections::BTreeSet, sync::Arc};
+use subduction_core::{
+    subduction::AddOptions,
+    test_utils::{commit_record, fragment_record},
+};
 
 use future_form::Sendable;
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
@@ -110,7 +114,11 @@ async fn store_and_read(items: &[Item], seed: u64) -> [Option<BTreeSet<CommitId>
         match item {
             Item::Commit { head, parents } => {
                 writer
-                    .store_commit(TREE, *head, parents.clone(), blob(n))
+                    .add(
+                        TREE,
+                        commit_record(TREE, *head, parents.clone(), blob(n)),
+                        AddOptions::default(),
+                    )
                     .await
                     .expect("store commit");
             }
@@ -119,7 +127,11 @@ async fn store_and_read(items: &[Item], seed: u64) -> [Option<BTreeSet<CommitId>
                 boundary,
                 checkpoints,
             } => writer
-                .store_fragment(TREE, *head, boundary.clone(), checkpoints, blob(n))
+                .add(
+                    TREE,
+                    fragment_record(TREE, *head, boundary.clone(), checkpoints, blob(n)),
+                    AddOptions::default(),
+                )
                 .await
                 .expect("store fragment"),
         }
@@ -284,7 +296,19 @@ async fn unknown_is_none_and_registered_empty_is_some_empty() -> TestResult {
 async fn failed_read_is_returned_and_not_cached() -> TestResult {
     let probe = ProbeStorage::default();
     node_over(probe.clone())
-        .store_commit(TREE, commit_id(0), BTreeSet::new(), blob(0))
+        .add(
+            TREE,
+            (
+                sedimentree_core::loose_commit::LooseCommit::new(
+                    TREE,
+                    commit_id(0),
+                    BTreeSet::new(),
+                    blob(0).meta(),
+                )?,
+                blob(0),
+            ),
+            AddOptions::default(),
+        )
         .await?;
 
     let sd = node_over(probe.clone());
@@ -306,10 +330,18 @@ async fn cold_reads_load_no_blobs() -> TestResult {
     let probe = ProbeStorage::default();
     let writer = node_over(probe.clone());
     writer
-        .store_fragment(TREE, commit_id(0), BTreeSet::new(), &[], blob(0))
+        .add(
+            TREE,
+            fragment_record(TREE, commit_id(0), BTreeSet::new(), &[], blob(0)),
+            AddOptions::default(),
+        )
         .await?;
     writer
-        .store_commit(TREE, commit_id(1), BTreeSet::from([commit_id(0)]), blob(1))
+        .add(
+            TREE,
+            commit_record(TREE, commit_id(1), BTreeSet::from([commit_id(0)]), blob(1)),
+            AddOptions::default(),
+        )
         .await?;
 
     let before = probe.blob_loads();

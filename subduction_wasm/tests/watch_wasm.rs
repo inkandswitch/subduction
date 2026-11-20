@@ -8,13 +8,16 @@ use futures::{
 };
 use js_sys::{Object, Reflect, Uint8Array};
 use sedimentree_core::{
-    blob::{Blob, BlobMeta},
+    blob::Blob,
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
 };
 use sedimentree_wasm::storage::JsStorage;
 use std::{collections::BTreeSet, time::Duration};
-use subduction_core::timeout::Timeout;
+use subduction_core::{
+    subduction::{AddOptions, WriteSync},
+    timeout::Timeout,
+};
 use subduction_wasm::{
     memory_signer::JsMemorySigner,
     subduction::{JsSubductionOptions, Node},
@@ -23,6 +26,10 @@ use subduction_wasm::{
 use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::JsFuture;
 use wasm_bindgen_test::wasm_bindgen_test;
+
+const FORWARD: AddOptions = AddOptions {
+    sync: WriteSync::Forward,
+};
 
 // Exercise the same JS backend as the public wrapper, without exporting a
 // redundant Rust -> JS -> Rust factory from the library bindings.
@@ -238,9 +245,13 @@ async fn iterator_markers_stay_open_and_close_interrupts_next() {
     let node = node(1, &storage);
     let iterator: JsValue = node.load_and_watch(&id(), None).unwrap().into();
     assert_eq!(kind(&event(&iterator).await), "storageChecked");
-    node.store_commit(&id(), &CommitId::new([2; 32]), vec![], Blob::new(vec![4]))
-        .await
-        .unwrap();
+    node.add(
+        id(),
+        commit_record(id(), CommitId::new([2; 32]), Blob::new(vec![4])),
+        AddOptions::default(),
+    )
+    .await
+    .unwrap();
     let commit = event(&iterator).await;
     assert_eq!(kind(&commit), "commit");
     assert_eq!(
@@ -301,7 +312,10 @@ async fn cancelled_caller_does_not_hide_a_later_storage_completion() {
     let head = CommitId::new([3; 32]);
     let blob = Blob::new(vec![5]);
     let (abort, registration) = AbortHandle::new_pair();
-    let writing = Abortable::new(node.store_commit(&id, &head, vec![], blob), registration);
+    let writing = Abortable::new(
+        node.add(id, commit_record(id, head, blob), AddOptions::default()),
+        registration,
+    );
     let cancel = async {
         entered(&storage).await;
         abort.abort();
@@ -326,21 +340,9 @@ async fn partial_batch_failure_rescans_persisted_items() {
     let node = node(4, &storage);
     let iterator: JsValue = node.load_and_watch(&id(), None).unwrap().into();
     assert_eq!(kind(&event(&iterator).await), "storageChecked");
-    let commits = (1..=2)
-        .map(|seed| {
-            let blob = Blob::new(vec![seed]);
-            let commit = LooseCommit::new(
-                SedimentreeId::new([33; 32]),
-                CommitId::new([seed; 32]),
-                BTreeSet::new(),
-                BlobMeta::new(&blob),
-            )
-            .unwrap();
-            (commit, blob)
-        })
-        .collect();
+    let commits: Vec<_> = (1..=2).map(stream_commit).collect();
     assert!(
-        node.store_built_batch(&id(), commits, vec![])
+        node.add(id(), commits, AddOptions::default())
             .await
             .is_err()
     );
@@ -357,7 +359,7 @@ async fn overlapping_scan_and_write_cannot_miss_the_item() {
     let node = node(5, &storage);
     let iterator: JsValue = node.load_and_watch(&id(), None).unwrap().into();
     entered(&storage).await;
-    node.store_commit(&id(), &CommitId::new([6; 32]), vec![], Blob::new(vec![6]))
+    node.add(id(), stream_commit(6), AddOptions::default())
         .await
         .unwrap();
     JsFuture::from(release(&storage)).await.unwrap();
@@ -581,14 +583,9 @@ async fn cached_load_syncs_with_peer_and_receives_subscribed_updates() {
     let a = node(10, &JsValue::from(create_memory_storage()));
     let b = node(11, &JsValue::from(create_memory_storage()));
     for (node, seed) in [(&a, 10_u8), (&b, 11_u8)] {
-        node.store_commit(
-            &id(),
-            &CommitId::new([seed; 32]),
-            vec![],
-            Blob::new(vec![seed]),
-        )
-        .await
-        .unwrap();
+        node.add(id(), stream_commit(seed), AddOptions::default())
+            .await
+            .unwrap();
     }
     Node::link(&a, &b).await.unwrap();
     let options = abort_options();
@@ -605,9 +602,7 @@ async fn cached_load_syncs_with_peer_and_receives_subscribed_updates() {
         vec![11]
     );
     synced(&iterator).await;
-    b.add_commit(&id(), &CommitId::new([12; 32]), vec![], Blob::new(vec![12]))
-        .await
-        .unwrap();
+    b.add(id(), stream_commit(12), FORWARD).await.unwrap();
     let pushed = event(&iterator).await;
     assert_eq!(kind(&pushed), "commit");
     assert_eq!(
@@ -626,11 +621,20 @@ async fn cached_load_syncs_with_peer_and_receives_subscribed_updates() {
     close(&b).await;
 }
 
+fn commit_record(id: SedimentreeId, head: CommitId, blob: Blob) -> (LooseCommit, Blob) {
+    let commit = LooseCommit::new(id, head, BTreeSet::new(), blob.meta()).expect("valid commit");
+    (commit, blob)
+}
+
+fn stream_commit(seed: u8) -> (LooseCommit, Blob) {
+    commit_record(id(), CommitId::new([seed; 32]), Blob::new(vec![seed]))
+}
+
 async fn follows_connections_for_stream_lifetime(cached: bool) {
     let a = node(20, &JsValue::from(create_memory_storage()));
     let b = node(21, &JsValue::from(create_memory_storage()));
     if cached {
-        a.store_commit(&id(), &CommitId::new([1; 32]), vec![], Blob::new(vec![1]))
+        a.add(id(), stream_commit(1), AddOptions::default())
             .await
             .unwrap();
     }
@@ -640,19 +644,17 @@ async fn follows_connections_for_stream_lifetime(cached: bool) {
     }
     assert_eq!(kind(&event(&iterator).await), "storageChecked");
     tick().await;
-    b.store_commit(&id(), &CommitId::new([2; 32]), vec![], Blob::new(vec![2]))
+    b.add(id(), stream_commit(2), AddOptions::default())
         .await
         .unwrap();
     Node::link(&a, &b).await.unwrap();
     assert_eq!(kind(&event(&iterator).await), "commit");
     synced(&iterator).await;
-    b.add_commit(&id(), &CommitId::new([3; 32]), vec![], Blob::new(vec![3]))
-        .await
-        .unwrap();
+    b.add(id(), stream_commit(3), FORWARD).await.unwrap();
     assert_eq!(kind(&event(&iterator).await), "commit");
 
     unlink(&a, &b).await;
-    b.store_commit(&id(), &CommitId::new([4; 32]), vec![], Blob::new(vec![4]))
+    b.add(id(), stream_commit(4), AddOptions::default())
         .await
         .unwrap();
     Node::link(&a, &b).await.unwrap();
@@ -663,13 +665,11 @@ async fn follows_connections_for_stream_lifetime(cached: bool) {
         vec![4]
     );
     synced(&iterator).await;
-    b.add_commit(&id(), &CommitId::new([5; 32]), vec![], Blob::new(vec![5]))
-        .await
-        .unwrap();
+    b.add(id(), stream_commit(5), FORWARD).await.unwrap();
     assert_eq!(kind(&event(&iterator).await), "commit");
 
     let c = node(22, &JsValue::from(create_memory_storage()));
-    c.store_commit(&id(), &CommitId::new([6; 32]), vec![], Blob::new(vec![6]))
+    c.add(id(), stream_commit(6), AddOptions::default())
         .await
         .unwrap();
     Node::link(&a, &c).await.unwrap();
@@ -695,7 +695,7 @@ async fn cached_load_follows_late_peers_and_reconnects() {
 async fn load_from_real_peer_and_fetch_unknown_tree() {
     let a = node(6, &JsValue::from(create_memory_storage()));
     let b = node(7, &JsValue::from(create_memory_storage()));
-    b.store_commit(&id(), &CommitId::new([7; 32]), vec![], Blob::new(vec![7]))
+    b.add(id(), stream_commit(7), AddOptions::default())
         .await
         .unwrap();
     Node::link(&a, &b).await.unwrap();
@@ -704,11 +704,10 @@ async fn load_from_real_peer_and_fetch_unknown_tree() {
     assert_eq!(kind(&event(&iterator).await), "commit");
     synced(&iterator).await;
     let other_id = SedimentreeId::new([34; 32]);
-    b.store_commit(
-        &other_id,
-        &CommitId::new([8; 32]),
-        vec![],
-        Blob::new(vec![8]),
+    b.add(
+        other_id,
+        commit_record(other_id, CommitId::new([8; 32]), Blob::new(vec![8])),
+        AddOptions::default(),
     )
     .await
     .unwrap();
@@ -778,7 +777,7 @@ async fn peer_snapshots_replace_membership_and_synced_follows_data() {
     let iterator: JsValue = a.load_and_watch(&id(), None).unwrap().into();
     assert_eq!(kind(&raw_event(&iterator).await), "storageChecked");
     assert_eq!(peer_snapshot(&raw_event(&iterator).await).length(), 0);
-    b.store_commit(&id(), &CommitId::new([31; 32]), vec![], Blob::new(vec![31]))
+    b.add(id(), stream_commit(31), AddOptions::default())
         .await
         .unwrap();
     Node::link(&a, &b).await.unwrap();

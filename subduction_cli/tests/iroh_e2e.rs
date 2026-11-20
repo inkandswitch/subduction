@@ -27,6 +27,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use subduction_core::test_utils::commit_record;
 
 use future_form::Sendable;
 use sedimentree_core::{
@@ -210,7 +211,13 @@ async fn push_commit(client: &TestSubduction, sed_id: SedimentreeId, payload: &[
         bytes
     });
     client
-        .add_commit(sed_id, head, BTreeSet::new(), blob)
+        .add(
+            sed_id,
+            commit_record(sed_id, head, BTreeSet::new(), blob),
+            subduction_core::subduction::AddOptions {
+                sync: subduction_core::subduction::WriteSync::Forward,
+            },
+        )
         .await
         .expect("add commit");
 
