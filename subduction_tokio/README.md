@@ -24,7 +24,9 @@ let connection = handle
     .reconnect(ReconnectPolicy::exponential_backoff())
     .await?;
 
-handle.store_built_batch(tree_id, commits, fragments).await?;
+handle
+    .add(tree_id, subduction_tokio::Batch::new(commits, fragments), Default::default())
+    .await?;
 let result = handle
     .sync_with_peer(server_id, tree_id, true, subduction_tokio::CallTimeout::Default)
     .await?;

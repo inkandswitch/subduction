@@ -13,14 +13,14 @@ const node = new Subduction({ signer, storage, hashMetricOverride: id => id.star
     onEphemeral: (topic, sender, bytes) => { topic.toLowerCase(); sender.toLowerCase(); bytes.slice(); },
 });
 const raw = Object.freeze({ head: id, parents: Object.freeze([id]), blob: Uint8Array.of(1) });
-node.storeCommit(id, raw);
-node.storeBatch(id, { commits: [raw], fragments: [{ head: id, boundary: [], checkpoints: [id.slice(0, 24)], blob: raw.blob }] });
-node.addBatch(id, {}, { timeoutMilliseconds: 1000 });
-node.storeCommitsBatch(id, [raw]);
+node.add(id, { commits: [raw] }, { sync: "forward" });
+node.add(id, { commits: [raw], fragments: [{ head: id, boundary: [], checkpoints: [id.slice(0, 24)], blob: raw.blob }] });
+node.syncWithAllPeers(id, { timeoutMilliseconds: 1000 });
+node.add(id, { commits: [raw] });
 node.getHeads(id).then(heads => heads?.map(h => h.toLowerCase()));
 node.syncWithAllPeers(id).then(results => results[id]?.stats.remoteHeads);
 declare const metadata: CommitMetadata;
-node.storeBuiltBatch(id, { commits: [{ metadata, blob: raw.blob }] });
+node.add(id, { commits: [{ metadata, blob: raw.blob }] });
 const depth: number = node.commitDepth(id);
 createIndexedDbStorage(indexedDB).then(storage => storage.close());
 const dialer: Dialer = {
@@ -64,9 +64,9 @@ async function read() {
 // @ts-expect-error IDs are strings, not binary or wrapper objects.
 node.getHeads(new Uint8Array(32));
 // @ts-expect-error Raw publication requires a blob.
-node.storeCommit(id, { head: id, parents: [] });
+node.add(id, { commits: [{ head: id, parents: [] }] });
 // @ts-expect-error Checkpoints are hex prefixes, not byte arrays.
-node.storeFragment(id, { head: id, boundary: [], checkpoints: [new Uint8Array(12)], blob: raw.blob });
+node.add(id, { fragments: [{ head: id, boundary: [], checkpoints: [new Uint8Array(12)], blob: raw.blob }] });
 // @ts-expect-error Plain metadata has no disposal method.
 metadata.free();
 void webSigner; void read; void depth;

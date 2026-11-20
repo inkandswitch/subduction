@@ -19,9 +19,14 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::builder::SubductionBuilder,
+    subduction::{AddOptions, WriteSync, builder::SubductionBuilder},
+    test_utils::commit_record,
 };
 use testresult::TestResult;
+
+const FORWARD: AddOptions = AddOptions {
+    sync: WriteSync::Forward,
+};
 
 fn make_unique_blob(seed: u8) -> Blob {
     // Create a blob with unique content based on seed
@@ -47,7 +52,11 @@ async fn add_single_commit_is_stored() -> TestResult {
 
     // Add a commit
     subduction
-        .add_commit(sed_id, CommitId::new([0xA1; 32]), BTreeSet::new(), blob)
+        .add(
+            sed_id,
+            commit_record(sed_id, CommitId::new([0xA1; 32]), BTreeSet::new(), blob),
+            FORWARD,
+        )
         .await?;
 
     // Check in-memory state
@@ -76,7 +85,11 @@ async fn add_multiple_commits_all_stored() -> TestResult {
     for i in 0..5u8 {
         let blob = make_unique_blob(i);
         subduction
-            .add_commit(sed_id, CommitId::new([i + 100; 32]), BTreeSet::new(), blob)
+            .add(
+                sed_id,
+                commit_record(sed_id, CommitId::new([i + 100; 32]), BTreeSet::new(), blob),
+                FORWARD,
+            )
             .await?;
     }
 
@@ -107,11 +120,15 @@ async fn commits_retrievable_after_add() -> TestResult {
     for i in 0..5u8 {
         let blob = make_unique_blob(i);
         subduction
-            .add_commit(
+            .add(
                 sed_id,
-                CommitId::new([i + 110; 32]),
-                BTreeSet::new(),
-                blob.clone(),
+                commit_record(
+                    sed_id,
+                    CommitId::new([i + 110; 32]),
+                    BTreeSet::new(),
+                    blob.clone(),
+                ),
+                FORWARD,
             )
             .await?;
     }
@@ -157,7 +174,11 @@ async fn fingerprint_summary_includes_all_commits() -> TestResult {
     for i in 0..5u8 {
         let blob = make_unique_blob(i);
         subduction
-            .add_commit(sed_id, CommitId::new([i + 120; 32]), BTreeSet::new(), blob)
+            .add(
+                sed_id,
+                commit_record(sed_id, CommitId::new([i + 120; 32]), BTreeSet::new(), blob),
+                FORWARD,
+            )
             .await?;
     }
 
@@ -217,7 +238,11 @@ async fn sync_request_includes_all_local_commits() -> TestResult {
     for i in 0..5u8 {
         let blob = make_unique_blob(i);
         subduction
-            .add_commit(sed_id, CommitId::new([i + 130; 32]), BTreeSet::new(), blob)
+            .add(
+                sed_id,
+                commit_record(sed_id, CommitId::new([i + 130; 32]), BTreeSet::new(), blob),
+                FORWARD,
+            )
             .await?;
     }
 
@@ -304,7 +329,11 @@ async fn full_sync_sends_all_commits() -> TestResult {
     for i in 0..5u8 {
         let blob = make_unique_blob(i);
         client
-            .add_commit(sed_id, CommitId::new([i + 140; 32]), BTreeSet::new(), blob)
+            .add(
+                sed_id,
+                commit_record(sed_id, CommitId::new([i + 140; 32]), BTreeSet::new(), blob),
+                FORWARD,
+            )
             .await?;
     }
 

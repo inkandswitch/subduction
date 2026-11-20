@@ -21,7 +21,7 @@ const node = new Subduction({
   storage: createMemoryStorage(),
 });
 try {
-  await node.storeBatch(treeId, {
+  await node.add(treeId, {
     commits: [{ head: commitHash, parents: parentHashes, blob: changeBytes }],
   });
   const results = await node.syncWithAllPeers(treeId, { subscribe: true });
@@ -76,6 +76,14 @@ A handle's `close()` waits for disconnects it owns; its attempt timeout does not
 abandon transport cleanup. A custom transport must finish disconnecting.
 If you already have an open transport, use `connectTransport()` or
 `acceptTransport()` instead.
+
+### Local writes
+
+`add(id, { commits, fragments })` accepts raw records or built metadata with
+blobs and returns after local persistence. An empty batch is a no-op.
+`{ sync: "forward" }` schedules a best-effort push to existing authorized
+subscribers. Use an explicit sync to reach other peers or get per-peer results.
+`commitDepth(head)` still lets callers identify fragment boundaries.
 
 ### Watching document synchronization
 
@@ -138,8 +146,8 @@ This is a breaking API change; there is no implicit legacy-wrapper conversion.
 | `WebCryptoSigner.setup()` | `createWebCryptoSigner()` |
 | `new CommitInput(new LooseCommit(...), blob)` | `{ head, parents, blob }` |
 | `new FragmentInput(new Fragment(...), blob)` | `{ head, boundary, checkpoints, blob }` |
-| `storeCommit(id, head, parents, blob)` | `storeCommit(id, { head, parents, blob })` |
-| `storeBuiltBatch(id, commits, fragments)` for ordinary publication | `storeBatch(id, { commits, fragments })` |
+| `storeCommit(id, head, parents, blob)` | `add(id, { commits: [{ head, parents, blob }] })` |
+| `storeBuiltBatch(id, commits, fragments)` for ordinary publication | `add(id, { commits, fragments })` |
 | Precomputed metadata publication | `storeBuiltBatch(id, { commits: [{ metadata, blob }], fragments: [...] })` |
 | Positional sync boolean/timeout | `{ subscribe, timeoutMilliseconds }` options |
 | `PeerResultMap.getResult(peer)` / `.entries()` | `results[peer]` / `Object.entries(results)` |

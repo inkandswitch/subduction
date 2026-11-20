@@ -19,7 +19,7 @@ function node(t, options = {}) {
 }
 async function metadataFor(t, blob) {
     const fixture = node(t);
-    await fixture.storeCommit(id(1), { ...input(), blob });
+    await fixture.add(id(1), { commits: [{ ...input(), blob }] });
     return (await fixture.getCommits(id(1)))[0];
 }
 function plain(value) {
@@ -55,7 +55,7 @@ test('raw mixed batches, signed storage records and streams are recursively plai
         return save(tree, commits, fragments);
     };
     const n = node(t, { storage });
-    await n.storeBatch(id(171).toUpperCase(), {
+    await n.add(id(171).toUpperCase(), {
         commits: [input()],
         fragments: [{ head: id(3), boundary: [id(2)], checkpoints: ['AB'.repeat(12)], blob: Uint8Array.of(4) }],
     });
@@ -87,14 +87,14 @@ test('arguments are captured before any async work and frozen input is optional'
     const n = node(t);
     const commit = input();
     const batch = { commits: [commit], fragments: [] };
-    const pending = n.storeBatch(id(1), batch);
+    const pending = n.add(id(1), batch);
     commit.head = id(8); commit.parents.push(id(9)); commit.blob.fill(0);
     batch.commits.length = 0;
     await pending;
     const [saved] = await n.getCommits(id(1));
     assert.equal(saved.head, id(2)); assert.deepEqual(saved.parents, []);
     assert.deepEqual(await n.getBlobs(id(1)), [Uint8Array.of(2, 9)]);
-    await n.storeCommit(id(1), Object.freeze({ ...input(3), parents: Object.freeze([]) }));
+    await n.add(id(1), { commits: [Object.freeze({ ...input(3), parents: Object.freeze([]) })] });
 });
 
 test('all batch validation precedes signing/writing and errors identify field paths', async t => {
@@ -104,46 +104,46 @@ test('all batch validation precedes signing/writing and errors identify field pa
     const save = storage.saveBatchAll;
     storage.saveBatchAll = (...args) => { written++; return save(...args); };
     const n = node(t, { storage, signer: { verifyingKey: () => signer.verifyingKey(), sign: bytes => { signed++; return signer.sign(bytes); } } });
-    await assert.rejects(n.storeBatch(id(1), { commits: [input(), { ...input(3), head: 'zz'.repeat(32) }] }), /commits\[1\].head/);
+    await assert.rejects(n.add(id(1), { commits: [input(), { ...input(3), head: 'zz'.repeat(32) }] }), /commits\[1\].head/);
     assert.equal(signed, 0); assert.equal(written, 0);
     for (const bad of ['', '0x' + id(1), ' ' + id(1), 'é'.repeat(32)]) {
-        await assert.rejects(n.storeCommit(bad, input()), /64 hex characters/);
+        await assert.rejects(n.add(bad, { commits: [input()] }), /64 hex characters/);
     }
-    await assert.rejects(n.storeFragment(id(1), { head: id(3), boundary: [], checkpoints: [id(4)], blob: Uint8Array.of(1) }), /checkpoints\[0\]/);
-    await assert.rejects(n.storeCommit(id(1), { ...input(), blob: [1, 2] }), /Uint8Array/);
-    await assert.rejects(n.storeCommit(id(1), { ...input(), blob: new Uint8Array(new SharedArrayBuffer(2)) }), /shared-memory/);
+    await assert.rejects(n.add(id(1), { fragments: [{ head: id(3), boundary: [], checkpoints: [id(4)], blob: Uint8Array.of(1) }] }), /checkpoints\[0\]/);
+    await assert.rejects(n.add(id(1), { commits: [{ ...input(), blob: [1, 2] }] }), /Uint8Array/);
+    await assert.rejects(n.add(id(1), { commits: [{ ...input(), blob: new Uint8Array(new SharedArrayBuffer(2)) }] }), /shared-memory/);
     await assert.rejects(n.fetchBlobs(id(1), { timeoutMilliseconds: NaN }), /u32 integer/);
     await assert.rejects(n.syncWithAllPeers(id(1), { subscribe: 'yes' }), /boolean/);
     const metadata = await metadataFor(t, input().blob);
     const mismatched = { ...metadata, head: id(3), blobMeta: { ...metadata.blobMeta, sizeBytes: 99n } };
-    await assert.rejects(n.storeSedimentree(id(1), { commits: [metadata, mismatched], fragments: [] }, [input().blob]), /no matching blob/);
+    await assert.rejects(n.add(id(1), { commits: [input(), { metadata: mismatched, blob: input().blob }] }), /blob does not match/);
     assert.equal(signed, 0); assert.equal(written, 0);
 });
 
 test('count limits apply after deduplication', async t => {
     const n = node(t);
-    await n.storeCommit(id(1), { ...input(), parents: Array(300).fill(id(4)) });
+    await n.add(id(1), { commits: [{ ...input(), parents: Array(300).fill(id(4)) }] });
     const parents = Array.from({length: 256}, (_, i) => i.toString(16).padStart(64, '0'));
-    await assert.rejects(n.storeCommit(id(1), { ...input(3), parents }), /255/);
+    await assert.rejects(n.add(id(1), { commits: [{ ...input(3), parents }] }), /255/);
 });
 
-test('built records validate metadata and tree identity; whole-tree APIs remain available', async t => {
+test('built records validate metadata and tree identity in the same batch API', async t => {
     const n = node(t);
     const blob = Uint8Array.of(1, 2);
     const metadata = await metadataFor(t, blob);
-    await n.storeBuiltBatch(id(1), { commits: [{ metadata, blob }] });
-    await assert.rejects(n.storeBuiltBatch(id(3), { commits: [{ metadata, blob }] }), /different sedimentree/);
-    await assert.rejects(n.storeBuiltBatch(id(1), { commits: [{ metadata, blob: Uint8Array.of(9) }] }), /does not match/);
+    await n.add(id(1), { commits: [{ metadata, blob }] });
+    await assert.rejects(n.add(id(3), { commits: [{ metadata, blob }] }), /different sedimentree/);
+    await assert.rejects(n.add(id(1), { commits: [{ metadata, blob: Uint8Array.of(9) }] }), /does not match/);
     const other = node(t);
-    await other.storeSedimentree(id(1), { commits: [metadata], fragments: [] }, [blob]);
+    await other.add(id(1), { commits: [{ metadata, blob }] });
     assert.deepEqual(await other.getHeads(id(1)), [id(2)]);
-    assert.deepEqual(await other.addBatch(id(1), {}), {});
+    await other.add(id(1), {});
 });
 
 test('callback storage failures retain their cause and corrupt blobs are rejected', async t => {
     const storage = createMemoryStorage();
     const n = node(t, { storage });
-    await n.storeCommit(id(1), input());
+    await n.add(id(1), { commits: [input()] });
     const stored = await storage.loadCommit(id(1), id(2));
     const cause = new Error('backend failure');
     const loadMetas = storage.loadAllCommitMetas;
@@ -167,7 +167,7 @@ test('link, hex policies, result keys and live streams work without value wrappe
     };
     const a = node(t, { policy }), b = node(t, { policy });
     await deadline(Subduction.link(a, b));
-    await a.storeCommit(id(1), input());
+    await a.add(id(1), { commits: [input()] });
     const result = await deadline(a.syncWithAllPeers(id(1)));
     plain(result);
     assert.equal(Object.keys(result).length, 1);
@@ -191,7 +191,7 @@ test('peer snapshots are complete plain objects and synced follows accepted data
     try {
         assert.deepEqual(await next(), { type: 'storageChecked' });
         assert.deepEqual(await next(), { type: 'peerStates', peers: [] });
-        await b.storeCommit(id(1), input());
+        await b.add(id(1), { commits: [input()] });
         await deadline(Subduction.link(a, b));
         const syncing = await next();
         assert.equal(syncing.type, 'peerStates');
@@ -382,8 +382,8 @@ test('settlement expiry and close do not abandon an owned disconnect', async t =
 test('single-fragment publication preserves checkpoint prefixes exactly', async t => {
     const n = node(t);
     const fragment = { head: id(2), boundary: [id(3)], checkpoints: ['CD'.repeat(12), 'ab'.repeat(12), 'AB'.repeat(12)], blob: Uint8Array.of(6) };
-    await n.storeFragment(id(1), fragment);
-    await n.addFragment(id(1), fragment);
+    await n.add(id(1), { fragments: [fragment] });
+    await n.add(id(1), { fragments: [fragment] }, { sync: "forward" });
     const [metadata] = await n.getFragments(id(1));
     assert.deepEqual(metadata.checkpoints, ['ab'.repeat(12), 'cd'.repeat(12)]);
     const reloaded = node(t, { storage: n.storage });
@@ -398,7 +398,7 @@ test('abort and close preserve lifecycle behavior', async t => {
     controller.abort(reason);
     await assert.rejects(stream.next(), e => e === reason);
     await n.close();
-    await assert.rejects(n.storeCommit(id(1), input()), e => e.name === 'SubductionClosedError');
+    await assert.rejects(n.add(id(1), { commits: [input()] }), e => e.name === 'SubductionClosedError');
     assert.throws(() => n.loadAndWatch(id(1)), e => e.name === 'SubductionClosedError');
 });
 
@@ -407,7 +407,7 @@ test('IndexedDB preserves the version-1 record layout and reopens without wrappe
     const storage = await createIndexedDbStorage(indexedDB, name);
     t.after(() => storage.close());
     const n = node(t, { storage });
-    await n.storeBatch(id(1), { commits: [input()], fragments: [{ head: id(3), boundary: [], checkpoints: [], blob: Uint8Array.of(7) }] });
+    await n.add(id(1), { commits: [input()], fragments: [{ head: id(3), boundary: [], checkpoints: [], blob: Uint8Array.of(7) }] });
     await n.close();
     storage.close();
     const reopened = await createIndexedDbStorage(indexedDB, name);
@@ -429,13 +429,13 @@ test('cross-realm arrays and Buffer slices are copied, not coerced', async t => 
     const vm = require('node:vm');
     const n = node(t);
     const foreign = vm.runInNewContext('({ parents: [], blob: Uint8Array.of(3, 4) })');
-    await n.storeCommit(id(1), { head: id(2), ...foreign });
+    await n.add(id(1), { commits: [{ head: id(2), ...foreign }] });
     const buffer = Buffer.from([99, 5, 6, 99]);
-    await n.storeCommit(id(1), { head: id(3), parents: [], blob: buffer.subarray(1, 3) });
+    await n.add(id(1), { commits: [{ head: id(3), parents: [], blob: buffer.subarray(1, 3) }] });
     assert.deepEqual((await n.getBlobs(id(1))).map(b => [...b]).sort(), [[3, 4], [5, 6]]);
     const bytes = Uint8Array.of(1);
     structuredClone(bytes.buffer, { transfer: [bytes.buffer] });
-    await assert.rejects(n.storeCommit(id(1), { head: id(4), parents: [], blob: bytes }));
+    await assert.rejects(n.add(id(1), { commits: [{ head: id(4), parents: [], blob: bytes }] }));
 });
 
 test('JS storage copies foreign-realm views and distinguishes shared from detached buffers', async t => {
@@ -465,21 +465,21 @@ test('getter failures reject without signing and each input field is read once',
     const n = node(t);
     const reason = new Error('getter failed');
     let promise;
-    assert.doesNotThrow(() => { promise = n.storeCommit(id(1), { get head() { throw reason; } }); });
+    assert.doesNotThrow(() => { promise = n.add(id(1), { commits: [{ get head() { throw reason; } }] }); });
     await assert.rejects(promise, error => error === reason);
     const parents = [];
     Object.defineProperty(parents, 0, { get() { throw reason; } });
-    assert.doesNotThrow(() => { promise = n.storeCommit(id(1), { ...input(), parents }); });
+    assert.doesNotThrow(() => { promise = n.add(id(1), { commits: [{ ...input(), parents }] }); });
     await assert.rejects(promise, error => error === reason);
     const revoked = Proxy.revocable([], {}); revoked.revoke();
-    assert.doesNotThrow(() => { promise = n.storeCommit(id(1), { ...input(), parents: revoked.proxy }); });
+    assert.doesNotThrow(() => { promise = n.add(id(1), { commits: [{ ...input(), parents: revoked.proxy }] }); });
     await assert.rejects(promise, TypeError);
     const reads = { head: 0, parents: 0, blob: 0 };
-    await n.storeCommit(id(1), {
+    await n.add(id(1), { commits: [{
         get head() { reads.head++; return id(2); },
         get parents() { reads.parents++; return []; },
         get blob() { reads.blob++; return Uint8Array.of(1); },
-    });
+    }] });
     assert.deepEqual(reads, { head: 1, parents: 1, blob: 1 });
 });
 
@@ -519,13 +519,12 @@ test('admitted custom transports are owned even when close precedes the first po
 test('custom metrics receive canonical commit IDs and return numeric depths', async t => {
     const ids = [];
     const n = node(t, { hashMetricOverride: commit => { ids.push(commit); return 1; } });
-    const request = await n.storeCommit(id(1), { ...input(), head: 'AB'.repeat(32) });
-    assert.deepEqual(request, { head: 'ab'.repeat(32), depth: 1 });
+    await n.add(id(1), { commits: [{ ...input(), head: 'AB'.repeat(32) }] });
     assert.ok(ids.every(id => /^[0-9a-f]{64}$/.test(id)));
     assert.equal(n.commitDepth(id(2)), 1);
     const [metadata] = await n.getCommits(id(1));
     const wrongSize = { ...metadata, blobMeta: { ...metadata.blobMeta, sizeBytes: 2 } };
-    await assert.rejects(n.storeBuiltBatch(id(1), { commits: [{ metadata: wrongSize, blob: input().blob }] }), /bigint/);
+    await assert.rejects(n.add(id(1), { commits: [{ metadata: wrongSize, blob: input().blob }] }), /bigint/);
 });
 
 // onRemoteHeads: reports are filtered per (peer, tree) and forwarded only when the heads change.
@@ -563,7 +562,7 @@ test('onRemoteHeads goes quiet when the app syncs on every callback', async t =>
     const a = watched(t, { syncBack: true }), b = watched(t, { syncBack: true });
     await deadline(Subduction.link(a.n, b.n));
     await deadline(b.n.syncWithPeer(a.peer, id(9)));
-    for (let k = 1; k <= 5; k++) await a.n.addCommit(id(9), input(k));
+    for (let k = 1; k <= 5; k++) await a.n.add(id(9), { commits: [input(k)] }, { sync: 'forward' });
     await quiet(() => a.seen.length + b.seen.length);
     assert.deepEqual(sorted(await b.n.getHeads(id(9))), sorted(await a.n.getHeads(id(9))));
 });
@@ -571,7 +570,7 @@ test('onRemoteHeads goes quiet when the app syncs on every callback', async t =>
 test('syncing a converged tree again reports nothing', async t => {
     const a = watched(t), b = watched(t);
     await deadline(Subduction.link(a.n, b.n));
-    await a.n.storeCommit(id(8), input(3));
+    await a.n.add(id(8), { commits: [input(3)] });
     await deadline(b.n.syncWithPeer(a.peer, id(8)));
     const before = b.seen.length;
     assert.ok(before >= 1, 'the first sync reports the heads');
@@ -584,7 +583,7 @@ test('reported heads are sorted and deduplicated', async t => {
     await deadline(Subduction.link(a.n, b.n));
     // Hash-derived heads, so set order is unrelated to sorted order.
     const heads = Array.from({ length: 8 }, (_, k) => require('node:crypto').createHash('sha256').update(`head ${k}`).digest('hex'));
-    for (const [k, head] of heads.entries()) await a.n.storeCommit(id(6), { head, parents: [], blob: Uint8Array.of(k) });
+    for (const [k, head] of heads.entries()) await a.n.add(id(6), { commits: [{ head, parents: [], blob: Uint8Array.of(k) }] });
     await deadline(b.n.syncWithPeer(a.peer, id(6)));
     const reported = b.seen.at(-1).heads;
     assert.deepEqual(reported, [...heads].sort());
@@ -593,7 +592,7 @@ test('reported heads are sorted and deduplicated', async t => {
 test('disconnectFromPeer clears the filter, so a re-linked peer is reported again', async t => {
     const a = watched(t), b = watched(t);
     await deadline(Subduction.link(a.n, b.n));
-    await a.n.storeCommit(id(5), input(4));
+    await a.n.add(id(5), { commits: [input(4)] });
     await deadline(b.n.syncWithPeer(a.peer, id(5)));
     await deadline(b.n.syncWithPeer(a.peer, id(5)));
     const before = b.seen.length;

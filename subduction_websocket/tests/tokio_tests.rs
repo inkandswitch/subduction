@@ -19,7 +19,11 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder, listener_future::ListenerFuture},
+    subduction::{
+        AddOptions, Subduction, WriteSync, builder::SubductionBuilder,
+        listener_future::ListenerFuture,
+    },
+    test_utils::commit_record,
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -34,6 +38,10 @@ use subduction_websocket::{
 use testresult::TestResult;
 use tokio_util::task::TaskTracker;
 use tungstenite::http::Uri;
+
+const FORWARD: AddOptions = AddOptions {
+    sync: WriteSync::Forward,
+};
 
 static TRACING: OnceLock<()> = OnceLock::new();
 
@@ -245,7 +253,11 @@ async fn multiple_concurrent_clients() -> TestResult {
     // Add initial commit to server
     let (head1, parents1, blob1) = random_commit();
     server_subduction
-        .add_commit(sed_id, head1, parents1, blob1)
+        .add(
+            sed_id,
+            commit_record(sed_id, head1, parents1, blob1),
+            FORWARD,
+        )
         .await?;
 
     let server = TokioWebSocketServer::new(
@@ -318,7 +330,9 @@ async fn multiple_concurrent_clients() -> TestResult {
     // Phase 2: Each client adds its own commit
     for (client, _) in &clients {
         let (head, parents, blob) = random_commit();
-        client.add_commit(sed_id, head, parents, blob).await?;
+        client
+            .add(sed_id, commit_record(sed_id, head, parents, blob), FORWARD)
+            .await?;
     }
 
     // Phase 3: All clients sync again to push their commits to the server
@@ -455,7 +469,11 @@ async fn large_message_handling() -> TestResult {
 
     // Add large commit
     client
-        .add_commit(sed_id, random_commit_id(), BTreeSet::new(), large_blob)
+        .add(
+            sed_id,
+            commit_record(sed_id, random_commit_id(), BTreeSet::new(), large_blob),
+            FORWARD,
+        )
         .await?;
 
     // Sync with server
@@ -546,7 +564,9 @@ async fn message_ordering() -> TestResult {
     // Add multiple commits in order
     for _ in 0..5 {
         let (head, parents, blob) = random_commit();
-        client.add_commit(sed_id, head, parents, blob).await?;
+        client
+            .add(sed_id, commit_record(sed_id, head, parents, blob), FORWARD)
+            .await?;
     }
 
     // Sync all commits to server
@@ -794,7 +814,11 @@ async fn bidirectional_sync_multiple_commits() -> TestResult {
         let mut data = b"server-commit-".to_vec();
         data.push(i);
         server_subduction
-            .add_commit(sed_id, random_commit_id(), BTreeSet::new(), Blob::new(data))
+            .add(
+                sed_id,
+                commit_record(sed_id, random_commit_id(), BTreeSet::new(), Blob::new(data)),
+                FORWARD,
+            )
             .await?;
     }
 
@@ -803,7 +827,11 @@ async fn bidirectional_sync_multiple_commits() -> TestResult {
         let mut data = b"client-commit-".to_vec();
         data.push(i);
         client
-            .add_commit(sed_id, random_commit_id(), BTreeSet::new(), Blob::new(data))
+            .add(
+                sed_id,
+                commit_record(sed_id, random_commit_id(), BTreeSet::new(), Blob::new(data)),
+                FORWARD,
+            )
             .await?;
     }
 
