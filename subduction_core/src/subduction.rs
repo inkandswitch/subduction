@@ -31,14 +31,13 @@
 //!
 //! | Method | Description |
 //! |--------|-------------|
-//! | [`add_sedimentree`] | Add a sedimentree locally and broadcast to subscribers |
-//! | [`add_commit`] | Add a commit locally and broadcast to subscribers |
-//! | [`add_fragment`] | Add a fragment locally and broadcast to subscribers |
+//! | [`add`] | Persist local records with optional subscriber pushes |
 //! | [`remove_sedimentree`] | Remove a sedimentree and associated data |
 //!
 //! [`disconnect`]: Subduction::disconnect
 //! [`disconnect_all`]: Subduction::disconnect_all
 //! [`disconnect_from_peer`]: Subduction::disconnect_from_peer
+//! [`add`]: Subduction::add
 //! [`add_connection`]: Subduction::add_connection
 //! [`get_blob`]: Subduction::get_blob
 //! [`get_blobs`]: Subduction::get_blobs
@@ -48,18 +47,15 @@
 //! [`sync_with_all_peers`]: Subduction::sync_with_all_peers
 //! [`full_sync_with_peer`]: Subduction::full_sync_with_peer
 //! [`full_sync_with_all_peers`]: Subduction::full_sync_with_all_peers
-//! [`add_sedimentree`]: Subduction::add_sedimentree
-//! [`add_commit`]: Subduction::add_commit
-//! [`add_fragment`]: Subduction::add_fragment
 //! [`remove_sedimentree`]: Subduction::remove_sedimentree
 
+mod batch;
 pub mod builder;
 pub mod error;
-pub mod fragment_batch_item;
+pub use batch::{AddError, AddOptions, Batch, MissingBlob, WriteSync};
 pub mod listener_future;
 mod multiplexer_map;
 pub mod per_peer_sync;
-pub mod request;
 
 pub mod dispatch_completion;
 pub(crate) mod ingest;
@@ -110,15 +106,12 @@ use crate::{
     timeout::{Timeout, call::CallTimeout},
     watch::WatchStream,
 };
-use alloc::{collections::BTreeSet, string::ToString, sync::Arc, vec::Vec};
+use alloc::{string::ToString, sync::Arc, vec::Vec};
 use async_channel::{Sender, bounded};
 use async_lock::{Mutex, SemaphoreGuardArc};
 use core::{fmt::Debug, marker::PhantomData, time::Duration};
 use dispatch_completion::{DispatchCompletion, DispatchOutcome};
-use error::{
-    AddConnectionError, IoError, ListenError, SendRequestedDataError, Unauthorized, WriteError,
-};
-use fragment_batch_item::FragmentBatchItem;
+use error::{AddConnectionError, IoError, ListenError, SendRequestedDataError, Unauthorized};
 use future_form::{FutureForm, Local, Sendable, future_form};
 use futures::{
     FutureExt, StreamExt,
@@ -129,9 +122,8 @@ use listener_future::ListenerFuture;
 use multiplexer_map::MultiplexerMap;
 use nonempty::NonEmpty;
 use per_peer_sync::PerPeerSync;
-use request::FragmentRequested;
 use sedimentree_core::{
-    blob::{Blob, verified::VerifiedBlobMeta},
+    blob::Blob,
     codec::{decode::Decode, encode::Encode},
     collections::{
         Map, Set,
@@ -1254,237 +1246,6 @@ where
         Ok(())
     }
 
-    /***********************
-     * INCREMENTAL CHANGES *
-     ***********************/
-
-    /// Persist a new (incremental) commit locally — **no network**.
-    ///
-    /// The persistence half of [`add_commit`](Self::add_commit): constructs
-    /// and signs the commit, inserts it into local storage and the
-    /// in-memory tree, and re-minimizes. It never contacts peers, so it
-    /// returns as soon as the write is durable. Propagate later via
-    /// [`add_commit`](Self::add_commit) (which pushes the delta) or a sync.
-    ///
-    /// # Returns
-    ///
-    /// * `Ok(None)` if the commit is not on a fragment boundary.
-    /// * `Ok(Some(FragmentRequested))` if the commit is on a [`Fragment`]
-    ///   boundary — create the requested fragment and call
-    ///   [`store_fragment`](Self::store_fragment) / [`add_fragment`](Self::add_fragment).
-    ///
-    /// # Errors
-    ///
-    /// * [`WriteError::Io`] (`IoError::Storage`) if a storage error occurs.
-    ///
-    /// Note: `WriteError::PutDisallowed` is unreachable for local writes.
-    ///
-    /// See [metadata validity](crate#metadata-validity) for validation errors.
-    pub async fn store_commit(
-        &self,
-        id: SedimentreeId,
-        head: CommitId,
-        parents: BTreeSet<CommitId>,
-        blob: Blob,
-    ) -> Result<
-        Option<FragmentRequested>,
-        WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>,
-    > {
-        let putter = self.storage.local_putter(id);
-
-        let verified_blob = VerifiedBlobMeta::new(blob);
-        let verified_meta: VerifiedMeta<LooseCommit> =
-            VerifiedMeta::seal::<Async, _>(&self.signer, (id, head, parents), verified_blob)
-                .await?;
-        let commit_head = verified_meta.payload().head();
-
-        self.insert_commit_locally(&putter, verified_meta)
-            .await
-            .map_err(|e| WriteError::Io(IoError::from(e)))?;
-
-        self.minimize_tree(id).await;
-
-        let depth = self.depth_metric.to_depth(commit_head);
-        Ok(depth
-            .is_boundary()
-            .then(|| FragmentRequested::new(commit_head, depth)))
-    }
-
-    /// Add a new (incremental) commit locally and push it to authorized
-    /// subscribers.
-    ///
-    /// The commit is constructed internally from the provided parts, ensuring
-    /// that the blob metadata is computed correctly from the blob.
-    ///
-    /// This is the store+propagate combinator for a single commit. The push
-    /// is a best-effort `Connection::send` to peers subscribed to `id` that
-    /// pass [`filter_authorized_fetch`]; it does not block on peer acks.
-    /// Unsubscribed peers receive nothing, so for a new tree follow up with
-    /// [`sync_with_all_peers`](Self::sync_with_all_peers)`(id, true, ..)`, as
-    /// [`add_commits_batch`](Self::add_commits_batch) does. For a durable
-    /// write with no propagation, use [`store_commit`](Self::store_commit).
-    ///
-    /// [`filter_authorized_fetch`]: crate::policy::storage::StoragePolicy::filter_authorized_fetch
-    ///
-    /// # Returns
-    ///
-    /// * `Ok(None)` if the commit is not on a fragment boundary.
-    /// * `Ok(Some(FragmentRequested))` if the commit is on a [`Fragment`] boundary.
-    ///   In this case, please call `add_fragment` after creating the requested fragment.
-    ///
-    /// # Errors
-    ///
-    /// * [`WriteError::Io`] if a storage or network error occurs.
-    ///
-    /// Note: `WriteError::PutDisallowed` is unreachable for local writes
-    /// (the node trusts itself via [`local_putter`](crate::storage::powerbox::StoragePowerbox::local_putter)).
-    ///
-    /// See [metadata validity](crate#metadata-validity) for validation errors.
-    pub async fn add_commit(
-        &self,
-        id: SedimentreeId,
-        head: CommitId,
-        parents: BTreeSet<CommitId>,
-        blob: Blob,
-    ) -> Result<
-        Option<FragmentRequested>,
-        WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>,
-    > {
-        let self_id = self.peer_id();
-        let putter = self.storage.local_putter(id);
-
-        let verified_blob = VerifiedBlobMeta::new(blob);
-        let verified_meta: VerifiedMeta<LooseCommit> =
-            VerifiedMeta::seal::<Async, _>(&self.signer, (id, head, parents), verified_blob)
-                .await?;
-
-        let commit_head = verified_meta.payload().head();
-        tracing::debug!(commit = ?commit_head, tree = ?id, "adding commit to sedimentree");
-
-        let signed_for_wire = verified_meta.signed().clone();
-        let blob = verified_meta.blob().clone();
-
-        self.insert_commit_locally(&putter, verified_meta)
-            .await
-            .map_err(|e| WriteError::Io(IoError::from(e)))?;
-
-        self.minimize_tree(id).await;
-
-        self.push_to_subscribers(
-            id,
-            &self_id,
-            &ingest::Ingested::commit(signed_for_wire, blob),
-        )
-        .await;
-
-        let mut maybe_requested_fragment = None;
-        let depth = self.depth_metric.to_depth(commit_head);
-        if depth.is_boundary() {
-            maybe_requested_fragment = Some(FragmentRequested::new(commit_head, depth));
-        }
-
-        Ok(maybe_requested_fragment)
-    }
-
-    /// Persist a new (incremental) fragment locally — **no network**.
-    ///
-    /// The persistence half of [`add_fragment`](Self::add_fragment):
-    /// constructs and signs the fragment, inserts it into local storage and
-    /// the in-memory tree, and re-minimizes. It never contacts peers, so it
-    /// returns as soon as the write is durable. Propagate later via
-    /// [`add_fragment`](Self::add_fragment) or a sync.
-    ///
-    /// # Errors
-    ///
-    /// * [`WriteError::Io`] (`IoError::Storage`) if a storage error occurs.
-    /// * [Metadata validation errors](crate#metadata-validity).
-    pub async fn store_fragment(
-        &self,
-        id: SedimentreeId,
-        head: CommitId,
-        boundary: BTreeSet<CommitId>,
-        checkpoints: &[CommitId],
-        blob: Blob,
-    ) -> Result<(), WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>> {
-        let verified_blob = VerifiedBlobMeta::new(blob);
-        let putter = self.storage.local_putter(id);
-
-        let verified_meta: VerifiedMeta<Fragment> = VerifiedMeta::seal::<Async, _>(
-            &self.signer,
-            (id, head, boundary, checkpoints.to_vec()),
-            verified_blob,
-        )
-        .await?;
-
-        self.insert_fragment_locally(&putter, verified_meta)
-            .await
-            .map_err(|e| WriteError::Io(IoError::from(e)))?;
-
-        self.minimize_tree(id).await;
-
-        Ok(())
-    }
-
-    /// Add a new (incremental) fragment locally and push it to authorized
-    /// subscribers.
-    ///
-    /// The fragment is constructed internally from the provided parts, ensuring
-    /// that the blob metadata is computed correctly from the blob.
-    ///
-    /// This is the store+propagate combinator for a single fragment;
-    /// propagation is a best-effort push (`Connection::send`) to peers that
-    /// are subscribed to `id` *and* pass
-    /// [`filter_authorized_fetch`](crate::policy::storage::StoragePolicy::filter_authorized_fetch),
-    /// so it does not block on peer acks. Unsubscribed peers receive nothing;
-    /// see [`add_commit`](Self::add_commit) for how a new tree first reaches
-    /// peers. For a durable write with no propagation, use
-    /// [`store_fragment`](Self::store_fragment).
-    ///
-    /// # Errors
-    ///
-    /// * [`IoError`] if a storage or network error occurs.
-    /// * [Metadata validation errors](crate#metadata-validity).
-    pub async fn add_fragment(
-        &self,
-        id: SedimentreeId,
-        head: CommitId,
-        boundary: BTreeSet<CommitId>,
-        checkpoints: &[CommitId],
-        blob: Blob,
-    ) -> Result<(), WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>> {
-        let verified_blob = VerifiedBlobMeta::new(blob);
-
-        let self_id = self.peer_id();
-        let putter = self.storage.local_putter(id);
-
-        let verified_meta: VerifiedMeta<Fragment> = VerifiedMeta::seal::<Async, _>(
-            &self.signer,
-            (id, head, boundary, checkpoints.to_vec()),
-            verified_blob,
-        )
-        .await?;
-        let fragment_digest = Digest::hash(verified_meta.payload());
-
-        tracing::debug!(digest = ?fragment_digest, tree = ?id, "adding fragment to sedimentree");
-        let signed_for_wire = verified_meta.signed().clone();
-        let blob = verified_meta.blob().clone();
-
-        self.insert_fragment_locally(&putter, verified_meta)
-            .await
-            .map_err(|e| WriteError::Io(IoError::from(e)))?;
-
-        self.minimize_tree(id).await;
-
-        self.push_to_subscribers(
-            id,
-            &self_id,
-            &ingest::Ingested::fragment(signed_for_wire, blob),
-        )
-        .await;
-
-        Ok(())
-    }
-
     /// Push `ingested` items for `id` to every subscriber that is authorized
     /// to fetch it, excluding `origin` (the peer the data came from, or this
     /// node for local writes). `SyncHandler` has the inbound equivalent; see
@@ -1529,165 +1290,88 @@ where
 
     // ── Batch / Bulk Ingestion ──────────────────────────────────────────
 
-    /// Bulk-insert commits without per-commit minimization or broadcasting.
+    /// Persist local records. A built record paired with its blob converts
+    /// to a one-record batch. An empty batch is a no-op.
     ///
-    /// Unlike [`add_commit`](Self::add_commit), which calls `minimize_tree`
-    /// and broadcasts to peers after _every_ commit (O(n^2) for n commits),
-    /// this method inserts all commits first and runs `minimize_tree` once
-    /// at the end.
-    ///
-    /// No messages are broadcast to peers — use
-    /// [`sync_with_peer`](Self::sync_with_peer) afterward to propagate.
-    ///
-    /// # Errors
-    ///
-    /// * [`WriteError::Io`] (`IoError::Storage`) if a storage error occurs.
-    ///   On non-transactional [`Storage`](crate::storage::traits::Storage)
-    ///   backends `save_batch` may have persisted some commits before
-    ///   surfacing an error. The cached tree is invalidated so its next read
-    ///   rehydrates the actual stored contents; the error does not imply rollback.
-    ///
-    /// Note: `WriteError::PutDisallowed` is unreachable for local writes
-    /// (the node trusts itself via [`local_putter`](crate::storage::powerbox::StoragePowerbox::local_putter)).
-    ///
-    /// See [metadata validity](crate#metadata-validity) for validation errors and
-    /// batch validation semantics.
-    pub async fn store_commits_batch(
-        &self,
-        id: SedimentreeId,
-        commits: Vec<(CommitId, BTreeSet<CommitId>, Blob)>,
-    ) -> Result<(), WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>> {
-        // Validate the entire batch before signing or touching storage.
-        let commits = commits
-            .into_iter()
-            .map(|(head, parents, blob)| {
-                LooseCommit::new(id, head, parents, blob.meta()).map(|commit| (commit, blob))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        self.store_built_batch(id, commits, Vec::new()).await
-    }
-
-    /// Bulk-insert fragments without per-fragment minimization or broadcasting.
-    ///
-    /// Unlike [`add_fragment`](Self::add_fragment), which calls `minimize_tree`
-    /// and broadcasts to peers after _every_ fragment, this method inserts all
-    /// fragments first and runs `minimize_tree` once at the end.
-    ///
-    /// No messages are broadcast to peers — use
-    /// [`sync_with_peer`](Self::sync_with_peer) afterward to propagate.
+    /// [`WriteSync::Forward`] schedules a best-effort push to existing
+    /// subscribers after persistence, without waiting for authorization or
+    /// delivery. Use explicit sync to reconcile with peers that are not
+    /// subscribed or when a per-peer result is needed. Use
+    /// [`Self::commit_depth`] to check for fragment boundaries.
     ///
     /// # Errors
-    ///
-    /// * [`WriteError::Io`] (`IoError::Storage`) if a storage error occurs.
-    ///   On non-transactional [`Storage`](crate::storage::traits::Storage)
-    ///   backends `save_batch` may have persisted some fragments before
-    ///   surfacing an error. The cached tree is invalidated so its next read
-    ///   rehydrates the actual stored contents; the error does not imply rollback.
-    ///
-    /// Note: `WriteError::PutDisallowed` is unreachable for local writes
-    /// (the node trusts itself via [`local_putter`](crate::storage::powerbox::StoragePowerbox::local_putter)).
-    ///
-    /// See [metadata validity](crate#metadata-validity) for validation errors and
-    /// batch validation semantics.
-    pub async fn store_fragments_batch(
-        &self,
+    /// Returns an input or storage error. Nontransactional storage can
+    /// persist some items before reporting an error.
+    #[allow(clippy::type_complexity)]
+    pub async fn add(
+        self: &Arc<Self>,
         id: SedimentreeId,
-        fragments: Vec<FragmentBatchItem>,
-    ) -> Result<(), WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>> {
-        // Normalize and validate every fragment before signing or touching storage.
-        let fragments = fragments
-            .into_iter()
-            .map(|item| {
-                Fragment::new(
-                    id,
-                    item.head,
-                    item.boundary,
-                    &item.checkpoints,
-                    item.blob.meta(),
-                )
-                .map(|fragment| (fragment, item.blob))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        self.store_built_batch(id, Vec::new(), fragments).await
-    }
-
-    /// Persist already-built [`LooseCommit`] and [`Fragment`] payloads
-    /// alongside their blobs to local storage and the in-memory tree —
-    /// **no network**.
-    ///
-    /// The persistence half of [`add_built_batch`](Self::add_built_batch):
-    /// it signs each payload, flushes to storage in a single `save_batch`
-    /// call, merges the updates into the minimized tree store, and
-    /// minimizes once. It never contacts peers, so it returns the instant
-    /// the write is durable — a wedged peer cannot stall it. Pair with
-    /// [`sync_with_all_peers`](Self::sync_with_all_peers) (or let the host
-    /// drive it in the background) to propagate.
-    ///
-    /// Commits are inserted before fragments. Passing two empty vectors is a
-    /// no-op (no minimize).
-    ///
-    /// # Errors
-    ///
-    /// * [`WriteError::Io`] (`IoError::Storage`) if a storage error occurs.
-    ///   On non-transactional [`Storage`](crate::storage::traits::Storage)
-    ///   backends `save_batch` may have persisted some items before
-    ///   surfacing an error. The cached tree is invalidated so its next read
-    ///   rehydrates the actual stored contents; the error does not imply rollback.
-    /// * [`WriteError::Io`] (`IoError::BlobMismatch`) if any provided blob's
-    ///   digest does not match its payload's claimed
-    ///   [`BlobMeta`](sedimentree_core::blob::BlobMeta).
-    ///
-    /// Note: `WriteError::PutDisallowed` is unreachable for local writes
-    /// (the node trusts itself via [`local_putter`](crate::storage::powerbox::StoragePowerbox::local_putter)).
-    pub async fn store_built_batch(
-        &self,
-        id: SedimentreeId,
-        commits: Vec<(LooseCommit, Blob)>,
-        fragments: Vec<(Fragment, Blob)>,
-    ) -> Result<(), WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>> {
-        if commits.is_empty() && fragments.is_empty() {
+        batch: impl Into<Batch>,
+        options: AddOptions,
+    ) -> Result<(), AddError<E::StorageError>>
+    where
+        'a: 'static,
+        Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
+    {
+        let batch = batch.into();
+        if batch.is_empty() {
             return Ok(());
         }
+        if !batch.belongs_to(id) {
+            return Err(AddError::WrongTree);
+        }
 
+        let mut commits = Vec::with_capacity(batch.commits.len());
+        let mut fragments = Vec::with_capacity(batch.fragments.len());
+        for (commit, blob) in batch.commits {
+            commits.push(VerifiedMeta::new(
+                Signed::seal::<Async, _>(&self.signer, commit).await,
+                blob,
+            )?);
+        }
+        for (fragment, blob) in batch.fragments {
+            fragments.push(VerifiedMeta::new(
+                Signed::seal::<Async, _>(&self.signer, fragment).await,
+                blob,
+            )?);
+        }
+        let push = (options.sync == WriteSync::Forward).then(|| {
+            (
+                commits
+                    .iter()
+                    .map(|item| (item.signed().clone(), item.blob().clone()))
+                    .collect(),
+                fragments
+                    .iter()
+                    .map(|item| (item.signed().clone(), item.blob().clone()))
+                    .collect(),
+            )
+        });
         let putter = self.storage.local_putter(id);
-        let commit_count = commits.len();
-        let fragment_count = fragments.len();
-        tracing::info!(
-            commit_count,
-            fragment_count,
-            tree = ?id,
-            "bulk-inserting commits and fragments into sedimentree (no broadcast)"
-        );
-
-        // Sign every commit and fragment first; defer all storage I/O so we
-        // can hit the adapter exactly once via `save_batch`.
-        let mut verified_commits: Vec<VerifiedMeta<LooseCommit>> = Vec::with_capacity(commit_count);
-        for (commit, blob) in commits {
-            let verified_sig = Signed::seal::<Async, _>(&self.signer, commit).await;
-            let verified_meta = VerifiedMeta::new(verified_sig, blob)
-                .map_err(|e| WriteError::Io(IoError::BlobMismatch(e)))?;
-            verified_commits.push(verified_meta);
+        match (commits.len(), fragments.len()) {
+            (1, 0) => {
+                if let Some(item) = commits.pop() {
+                    self.insert_commit_locally(&putter, item).await?;
+                }
+            }
+            (0, 1) => {
+                if let Some(item) = fragments.pop() {
+                    self.insert_fragment_locally(&putter, item).await?;
+                }
+            }
+            _ => {
+                putter.save_batch(commits, fragments).await?;
+            }
         }
-
-        let mut verified_fragments: Vec<VerifiedMeta<Fragment>> =
-            Vec::with_capacity(fragment_count);
-        for (fragment, blob) in fragments {
-            let verified_sig = Signed::seal::<Async, _>(&self.signer, fragment).await;
-            let verified_meta = VerifiedMeta::new(verified_sig, blob)
-                .map_err(|e| WriteError::Io(IoError::BlobMismatch(e)))?;
-            verified_fragments.push(verified_meta);
-        }
-
-        self.insert_sedimentree_locally(&putter, verified_commits, verified_fragments)
-            .await
-            .map_err(|error| WriteError::Io(IoError::from(error)))?;
         self.minimize_tree(id).await;
-
-        tracing::info!(
-            commit_count,
-            fragment_count,
-            "bulk-insert of commits and fragments complete, tree minimized"
-        );
+        if let Some((commits, fragments)) = push {
+            self.spawner.spawn(Async::push_local_write(
+                self.clone(),
+                id,
+                commits,
+                fragments,
+            ));
+        }
         Ok(())
     }
 
@@ -1718,274 +1402,6 @@ where
         self.minimize_tree(id).await;
         self.push_to_subscribers(id, from, &ingested).await;
         Ok(())
-    }
-
-    /// Persist a whole sedimentree (its commits and fragments, paired with
-    /// `blobs`) to local storage and the in-memory tree — **no network**.
-    ///
-    /// The persistence half of [`add_sedimentree`](Self::add_sedimentree):
-    /// it signs each item, pairs it with its blob, and flushes locally. It
-    /// never contacts peers, so it returns as soon as the write is durable.
-    /// Pair with [`sync_with_all_peers`](Self::sync_with_all_peers) to
-    /// propagate.
-    ///
-    /// # Errors
-    ///
-    /// * [`WriteError::MissingBlob`] if a commit/fragment references a blob
-    ///   not present in `blobs`.
-    /// * [`WriteError::Io`] if a storage error occurs.
-    ///
-    /// Note: `WriteError::PutDisallowed` is unreachable for local writes
-    /// (the node trusts itself via [`local_putter`](crate::storage::powerbox::StoragePowerbox::local_putter)).
-    pub async fn store_sedimentree(
-        &self,
-        id: SedimentreeId,
-        sedimentree: Sedimentree,
-        blobs: Vec<Blob>,
-    ) -> Result<(), WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>> {
-        use sedimentree_core::collections::Map;
-
-        let putter = self.storage.local_putter(id);
-
-        // Index blobs by digest for matching with commits/fragments
-        let blobs_by_digest: Map<Digest<Blob>, Blob> =
-            blobs.into_iter().map(|b| (Digest::hash(&b), b)).collect();
-
-        // Sign commits and pair with their blobs
-        let mut verified_commits = Vec::with_capacity(sedimentree.loose_commits().count());
-        for commit in sedimentree.loose_commits() {
-            let blob_digest = commit.blob_meta().digest();
-            let blob = blobs_by_digest
-                .get(&blob_digest)
-                .cloned()
-                .ok_or_else(|| WriteError::MissingBlob(blob_digest))?;
-            let verified_sig = Signed::seal::<Async, _>(&self.signer, commit.clone()).await;
-            let verified_meta = VerifiedMeta::new(verified_sig, blob)
-                .map_err(|e| WriteError::Io(IoError::BlobMismatch(e)))?;
-            verified_commits.push(verified_meta);
-        }
-
-        // Sign fragments and pair with their blobs
-        let mut verified_fragments = Vec::with_capacity(sedimentree.fragments().count());
-        for fragment in sedimentree.fragments() {
-            let blob_digest = fragment.summary().blob_meta().digest();
-            let blob = blobs_by_digest
-                .get(&blob_digest)
-                .cloned()
-                .ok_or_else(|| WriteError::MissingBlob(blob_digest))?;
-            let verified_sig = Signed::seal::<Async, _>(&self.signer, fragment.clone()).await;
-            let verified_meta = VerifiedMeta::new(verified_sig, blob)
-                .map_err(|e| WriteError::Io(IoError::BlobMismatch(e)))?;
-            verified_fragments.push(verified_meta);
-        }
-
-        self.insert_sedimentree_locally(&putter, verified_commits, verified_fragments)
-            .await
-            .map_err(|e| WriteError::Io(IoError::from(e)))?;
-
-        Ok(())
-    }
-
-    /// Persist a whole sedimentree **and** propagate it to peers — the
-    /// convenience combinator of
-    /// [`store_sedimentree`](Self::store_sedimentree) +
-    /// [`sync_with_all_peers`](Self::sync_with_all_peers).
-    ///
-    /// Awaits the broadcast and returns its per-peer outcome
-    /// ([`PerPeerSync`]); a wedged peer can stall this for up to `timeout`
-    /// ([`CallTimeout::Default`] = configured `roundtrip_timeout`). For a
-    /// durable write that does not wait on peers, use
-    /// [`store_sedimentree`](Self::store_sedimentree) and drive sync
-    /// separately.
-    ///
-    /// # Errors
-    ///
-    /// * [`WriteError::MissingBlob`] / [`WriteError::Io`] as for
-    ///   [`store_sedimentree`](Self::store_sedimentree). Per-peer transport
-    ///   failures are reported in the returned map, not as `Err`.
-    ///
-    /// Note: `WriteError::PutDisallowed` is unreachable for local writes.
-    pub async fn add_sedimentree(
-        &self,
-        id: SedimentreeId,
-        sedimentree: Sedimentree,
-        blobs: Vec<Blob>,
-        timeout: CallTimeout,
-    ) -> Result<
-        PerPeerSync<Conn, Async, <Conn as Connection<Async, Hdl::Message>>::SendError>,
-        WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>,
-    > {
-        self.store_sedimentree(id, sedimentree, blobs).await?;
-        let per_peer = self
-            .sync_with_all_peers(id, true, timeout)
-            .await
-            .map_err(WriteError::Io)?;
-        Ok(per_peer)
-    }
-
-    /// Persist already-built [`LooseCommit`] and [`Fragment`] payloads
-    /// **and** propagate them to peers — the convenience combinator of
-    /// [`store_built_batch`](Self::store_built_batch) +
-    /// [`sync_with_all_peers`](Self::sync_with_all_peers).
-    ///
-    /// Used by callers that already have payloads in their canonical,
-    /// post-truncation form (notably the Wasm bindings, which carry
-    /// [`Fragment`] values whose checkpoints are already truncated) and
-    /// want both phases in one call.
-    ///
-    /// This **awaits the broadcast** and returns its per-peer outcome
-    /// ([`PerPeerSync`]). A byte-connected but protocol-unresponsive peer
-    /// can therefore stall this call for up to `timeout` (or the
-    /// configured `roundtrip_timeout` for [`CallTimeout::Default`]). Callers that need
-    /// the durable write to return *without* waiting on peers should call
-    /// [`store_built_batch`](Self::store_built_batch) and drive
-    /// [`sync_with_all_peers`](Self::sync_with_all_peers) separately (or let
-    /// the host run it in the background).
-    ///
-    /// Commits are inserted before fragments. Passing two empty vectors is a
-    /// no-op (no minimize, no broadcast) and yields an empty map.
-    ///
-    /// # Errors
-    ///
-    /// * [`WriteError::Io`] (`IoError::Storage`) if a local storage error
-    ///   occurs while persisting the batch, or if ingestion of inbound data
-    ///   during the trailing [`sync_with_all_peers`](Self::sync_with_all_peers)
-    ///   call hits a storage error. On non-transactional
-    ///   [`Storage`](crate::storage::traits::Storage) backends `save_batch`
-    ///   may have persisted some items before surfacing an error; in that
-    ///   case the cached tree is invalidated so its next read rehydrates actual
-    ///   storage contents. The error does not imply rollback.
-    /// * [`WriteError::Io`] (`IoError::BlobMismatch`) if any provided blob's
-    ///   digest does not match its payload's claimed
-    ///   [`BlobMeta`](sedimentree_core::blob::BlobMeta).
-    ///
-    /// Per-peer transport failures during the broadcast are *not* surfaced as
-    /// `Err`; they appear in the returned [`PerPeerSync`] map (per-peer
-    /// success flag + per-connection
-    /// [`CallError`]s).
-    ///
-    /// Note: `WriteError::PutDisallowed` is unreachable for local writes
-    /// (the node trusts itself via [`local_putter`](crate::storage::powerbox::StoragePowerbox::local_putter)).
-    pub async fn add_built_batch(
-        &self,
-        id: SedimentreeId,
-        commits: Vec<(LooseCommit, Blob)>,
-        fragments: Vec<(Fragment, Blob)>,
-        timeout: CallTimeout,
-    ) -> Result<
-        PerPeerSync<Conn, Async, <Conn as Connection<Async, Hdl::Message>>::SendError>,
-        WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>,
-    > {
-        if commits.is_empty() && fragments.is_empty() {
-            return Ok(PerPeerSync::default());
-        }
-
-        // Storage write first (cancel-safety: storage is the source of truth;
-        // a cancel between this and the broadcast self-heals on rehydrate).
-        self.store_built_batch(id, commits, fragments).await?;
-        let per_peer = self
-            .sync_with_all_peers(id, true, timeout)
-            .await
-            .map_err(WriteError::Io)?;
-        Ok(per_peer)
-    }
-
-    /// Bulk-insert commits **and** propagate them to peers — the convenience
-    /// combinator of [`store_commits_batch`](Self::store_commits_batch) +
-    /// [`sync_with_all_peers`](Self::sync_with_all_peers).
-    ///
-    /// Prefer this over looping [`add_commit`](Self::add_commit): the batch
-    /// path runs a single `save_batch` and one `minimize`, then a single
-    /// broadcast, instead of re-minimizing and pushing per commit.
-    ///
-    /// This **awaits the broadcast** and returns its per-peer outcome
-    /// ([`PerPeerSync`]); a byte-connected but protocol-unresponsive peer can
-    /// stall the call for up to `timeout` (or the configured
-    /// `roundtrip_timeout` for [`CallTimeout::Default`]). Callers that want the
-    /// durable write to return *without* waiting on peers should call
-    /// [`store_commits_batch`](Self::store_commits_batch) and drive
-    /// [`sync_with_all_peers`](Self::sync_with_all_peers) separately. An empty
-    /// list is a no-op (no minimize, no broadcast) and yields an empty map.
-    ///
-    /// # Errors
-    ///
-    /// * [`WriteError::Io`] (`IoError::Storage`) if a local storage error
-    ///   occurs while persisting the batch, or if ingestion during the
-    ///   trailing broadcast hits a storage error.
-    ///
-    /// Per-peer transport failures during the broadcast are *not* surfaced as
-    /// `Err`; they appear in the returned [`PerPeerSync`] map.
-    ///
-    /// Note: `WriteError::PutDisallowed` is unreachable for local writes
-    /// (the node trusts itself via [`local_putter`](crate::storage::powerbox::StoragePowerbox::local_putter)).
-    pub async fn add_commits_batch(
-        &self,
-        id: SedimentreeId,
-        commits: Vec<(CommitId, BTreeSet<CommitId>, Blob)>,
-        timeout: CallTimeout,
-    ) -> Result<
-        PerPeerSync<Conn, Async, <Conn as Connection<Async, Hdl::Message>>::SendError>,
-        WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>,
-    > {
-        if commits.is_empty() {
-            return Ok(PerPeerSync::default());
-        }
-
-        self.store_commits_batch(id, commits).await?;
-        let per_peer = self
-            .sync_with_all_peers(id, true, timeout)
-            .await
-            .map_err(WriteError::Io)?;
-        Ok(per_peer)
-    }
-
-    /// Bulk-insert fragments **and** propagate them to peers — the convenience
-    /// combinator of [`store_fragments_batch`](Self::store_fragments_batch) +
-    /// [`sync_with_all_peers`](Self::sync_with_all_peers).
-    ///
-    /// Prefer this over looping [`add_fragment`](Self::add_fragment): the
-    /// batch path runs a single `save_batch` and one `minimize`, then a single
-    /// broadcast, instead of re-minimizing and pushing per fragment.
-    ///
-    /// This **awaits the broadcast** and returns its per-peer outcome
-    /// ([`PerPeerSync`]); a byte-connected but protocol-unresponsive peer can
-    /// stall the call for up to `timeout` (or the configured
-    /// `roundtrip_timeout` for [`CallTimeout::Default`]). Callers that want the
-    /// durable write to return *without* waiting on peers should call
-    /// [`store_fragments_batch`](Self::store_fragments_batch) and drive
-    /// [`sync_with_all_peers`](Self::sync_with_all_peers) separately. An empty
-    /// list is a no-op (no minimize, no broadcast) and yields an empty map.
-    ///
-    /// # Errors
-    ///
-    /// * [`WriteError::Io`] (`IoError::Storage`) if a local storage error
-    ///   occurs while persisting the batch, or if ingestion during the
-    ///   trailing broadcast hits a storage error.
-    ///
-    /// Per-peer transport failures during the broadcast are *not* surfaced as
-    /// `Err`; they appear in the returned [`PerPeerSync`] map.
-    ///
-    /// Note: `WriteError::PutDisallowed` is unreachable for local writes
-    /// (the node trusts itself via [`local_putter`](crate::storage::powerbox::StoragePowerbox::local_putter)).
-    pub async fn add_fragments_batch(
-        &self,
-        id: SedimentreeId,
-        fragments: Vec<FragmentBatchItem>,
-        timeout: CallTimeout,
-    ) -> Result<
-        PerPeerSync<Conn, Async, <Conn as Connection<Async, Hdl::Message>>::SendError>,
-        WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>,
-    > {
-        if fragments.is_empty() {
-            return Ok(PerPeerSync::default());
-        }
-
-        self.store_fragments_batch(id, fragments).await?;
-        let per_peer = self
-            .sync_with_all_peers(id, true, timeout)
-            .await
-            .map_err(WriteError::Io)?;
-        Ok(per_peer)
     }
 
     /// Forward an inbound subscription for `id` to every peer this node
@@ -2728,26 +2144,6 @@ where
     /*******************
      * PRIVATE METHODS *
      *******************/
-
-    async fn insert_sedimentree_locally(
-        &self,
-        putter: &Putter<Async, E::Storage>,
-        verified_commits: Vec<VerifiedMeta<LooseCommit>>,
-        verified_fragments: Vec<VerifiedMeta<Fragment>>,
-    ) -> Result<(), MutationError<E::StorageError>> {
-        let id = putter.sedimentree_id();
-        tracing::debug!(tree = ?id, "adding sedimentree");
-
-        // ID registration happens inside `save_batch` per the
-        // `Storage::save_batch` contract — no explicit
-        // `save_sedimentree_id` call needed here.
-
-        putter
-            .save_batch(verified_commits, verified_fragments)
-            .await?;
-
-        Ok(())
-    }
 
     /// Send requested data back to a peer (fire-and-forget for bidirectional sync).
     ///
@@ -3845,6 +3241,17 @@ pub trait NodeTasks<
     + Sized where
     Hdl::HandlerError: Into<ListenError<Self, E::Storage, Conn, WireMsg>>,
 {
+    /// Push a persisted batch without keeping the writer waiting.
+    #[allow(clippy::type_complexity)]
+    fn push_local_write(
+        node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
+        id: SedimentreeId,
+        commits: Vec<(Signed<LooseCommit>, Blob)>,
+        fragments: Vec<(Signed<Fragment>, Blob)>,
+    ) -> Self::Future<'static, ()>
+    where
+        'a: 'static;
+
     /// Register the watch before scheduling its coordinator.
     #[allow(clippy::type_complexity)]
     fn start_watch(
@@ -3952,6 +3359,26 @@ where
     Hdl::HandlerError: Into<ListenError<Async, E::Storage, Conn, WireMsg>>,
     WireMsg: Encode + Decode + Clone + Send + Debug + From<SyncMessage> + 'static,
 {
+    fn push_local_write(
+        node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
+        id: SedimentreeId,
+        commits: Vec<(Signed<LooseCommit>, Blob)>,
+        fragments: Vec<(Signed<Fragment>, Blob)>,
+    ) -> Self::Future<'static, ()>
+    where
+        'a: 'static,
+    {
+        Async::from_future(async move {
+            let records = ingest::Ingested {
+                commits,
+                fragments,
+                stored_content: true,
+            };
+            node.push_to_subscribers(id, &node.peer_id(), &records)
+                .await;
+        })
+    }
+
     #[allow(clippy::type_complexity)]
     fn start_watch(
         node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
@@ -4152,6 +3579,7 @@ mod tests {
         nonce_cache::NonceCache,
         policy::open::OpenPolicy,
         storage::memory::MemoryStorage,
+        test_utils::{commit_record, fragment_record},
     };
     use alloc::collections::BTreeSet;
     use async_lock::Mutex;
@@ -4345,15 +3773,13 @@ mod tests {
         let id = SedimentreeId::new([0x5A; 32]);
 
         // Write a commit and a fragment via the public (persist-only) API.
-        let (_chead, cparents, cblob) = make_commit_parts();
-        subduction
-            .store_commit(id, CommitId::new([0xC0; 32]), cparents, cblob)
-            .await?;
+        let (_, parents, blob) = make_commit_parts();
+        let commit = commit_record(id, CommitId::new([0xC0; 32]), parents, blob);
+        subduction.add(id, commit, AddOptions::default()).await?;
 
-        let (fhead, fboundary, fcheckpoints, fblob) = make_fragment_parts();
-        subduction
-            .store_fragment(id, fhead, fboundary, &fcheckpoints, fblob)
-            .await?;
+        let (head, boundary, checkpoints, blob) = make_fragment_parts();
+        let fragment = fragment_record(id, head, boundary, &checkpoints, blob);
+        subduction.add(id, fragment, AddOptions::default()).await?;
 
         // Snapshot the resident tree, then evict it from the store
         // ONLY (this does not delete anything from storage). The writes ran

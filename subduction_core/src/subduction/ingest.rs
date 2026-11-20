@@ -51,22 +51,6 @@ pub(crate) struct Ingested {
 }
 
 impl Ingested {
-    pub(crate) fn commit(signed: Signed<LooseCommit>, blob: Blob) -> Self {
-        Self {
-            commits: alloc::vec![(signed, blob)],
-            fragments: Vec::new(),
-            stored_content: true,
-        }
-    }
-
-    pub(crate) fn fragment(signed: Signed<Fragment>, blob: Blob) -> Self {
-        Self {
-            commits: Vec::new(),
-            fragments: alloc::vec![(signed, blob)],
-            stored_content: true,
-        }
-    }
-
     pub(crate) const fn is_empty(&self) -> bool {
         self.commits.is_empty() && self.fragments.is_empty()
     }
@@ -388,8 +372,8 @@ pub(crate) async fn minimize_tree<
 ///
 /// Returns `None` only when the tree does not exist. Existence is recorded
 /// by the sedimentree-id index, *not* by having commits/fragments: a tree
-/// may be registered while empty (e.g. an `add_sedimentree` of an empty
-/// tree), in which case this returns `Some(empty tree)`. A miss with no
+/// may be registered while empty (for example after a failed batch
+/// save on nontransactional storage), in which case this returns `Some(empty tree)`. A miss with no
 /// stored data therefore consults the id index to distinguish "registered
 /// but empty" (→ `Some`) from "never stored" (→ `None`).
 pub(crate) async fn get_or_hydrate<

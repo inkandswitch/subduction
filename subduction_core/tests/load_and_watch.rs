@@ -7,6 +7,7 @@ use std::{collections::BTreeSet, time::Duration};
 use subduction_core::{
     connection::test_utils::new_test_subduction,
     peer::id::PeerId,
+    subduction::AddOptions,
     timeout::call::CallTimeout,
     watch::{LoadError, PeerState, PeerSyncState, StoredItem, WatchEvent, WatchStream},
 };
@@ -46,11 +47,15 @@ async fn next(stream: &mut WatchStream) -> WatchEvent {
 async fn cached_loading_uses_local_contents_without_peer_markers() {
     let (node, _listener, _manager) = new_test_subduction();
     let id = SedimentreeId::new([20; 32]);
-    node.store_commit(
+    node.add(
         id,
-        CommitId::new([1; 32]),
-        BTreeSet::new(),
-        Blob::new(vec![1]),
+        subduction_core::test_utils::commit_record(
+            id,
+            CommitId::new([1; 32]),
+            BTreeSet::new(),
+            Blob::new(vec![1]),
+        ),
+        AddOptions::default(),
     )
     .await
     .expect("seed");
@@ -63,12 +68,16 @@ async fn cached_loading_uses_local_contents_without_peer_markers() {
         next(&mut stream).await,
         WatchEvent::StorageChecked
     ));
-    node.store_fragment(
+    node.add(
         id,
-        CommitId::new([2; 32]),
-        BTreeSet::new(),
-        &[],
-        Blob::new(vec![2]),
+        subduction_core::test_utils::fragment_record(
+            id,
+            CommitId::new([2; 32]),
+            BTreeSet::new(),
+            &[],
+            Blob::new(vec![2]),
+        ),
+        AddOptions::default(),
     )
     .await
     .expect("ongoing write");
@@ -87,21 +96,29 @@ async fn collecting_fetch_distinguishes_metadata_identities_not_causal_heads_or_
     let (node, _listener, _manager) = new_test_subduction();
     let id = SedimentreeId::new([22; 32]);
     for bytes in [vec![1], vec![2]] {
-        node.store_commit(
+        node.add(
             id,
-            CommitId::new([1; 32]),
-            BTreeSet::new(),
-            Blob::new(bytes),
+            subduction_core::test_utils::commit_record(
+                id,
+                CommitId::new([1; 32]),
+                BTreeSet::new(),
+                Blob::new(bytes),
+            ),
+            AddOptions::default(),
         )
         .await
         .expect("equivocating metadata");
     }
-    node.store_fragment(
+    node.add(
         id,
-        CommitId::new([1; 32]),
-        BTreeSet::new(),
-        &[],
-        Blob::new(vec![1]),
+        subduction_core::test_utils::fragment_record(
+            id,
+            CommitId::new([1; 32]),
+            BTreeSet::new(),
+            &[],
+            Blob::new(vec![1]),
+        ),
+        AddOptions::default(),
     )
     .await
     .expect("other item kind");

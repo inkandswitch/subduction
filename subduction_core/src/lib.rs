@@ -67,12 +67,9 @@
 //! ensure that the metadata can be encoded; they do not establish that a
 //! fragment correctly describes application history or is at the right depth.
 //!
-//! Methods accepting raw commit or fragment fields validate them before signing,
-//! storing, or propagating them. Oversized sets return
-//! [`WriteError::InvalidLooseCommit`](subduction::error::WriteError::InvalidLooseCommit)
-//! or [`WriteError::InvalidFragment`](subduction::error::WriteError::InvalidFragment).
-//! Raw batch methods validate the entire batch first: if any item exceeds a
-//! limit, none of the batch is signed or written.
+//! Rust callers use the fallible commit and fragment constructors. The JS
+//! binding validates the entire raw batch before calling
+//! [`Subduction::add`](subduction::Subduction::add).
 //!
 //! Validation and persistence are separate steps. Once validation succeeds,
 //! storage can still fail after writing some items on a non-transactional

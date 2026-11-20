@@ -25,7 +25,7 @@ use subduction_core::{
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
     remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{AddOptions, Subduction, builder::SubductionBuilder},
     timeout::call::CallTimeout,
     watch::{PeerSyncState, WatchEvent, WatchStream},
 };
@@ -114,12 +114,16 @@ fn node() -> (Arc<Node>, async_channel::Receiver<(PeerId, SedimentreeId)>) {
     (node, checks)
 }
 
-async fn seed(node: &Node) -> TestResult {
-    node.store_commit(
+async fn seed(node: &Arc<Node>) -> TestResult {
+    node.add(
         ID,
-        CommitId::new([3; 32]),
-        BTreeSet::new(),
-        Blob::new(b"private".to_vec()),
+        subduction_core::test_utils::commit_record(
+            ID,
+            CommitId::new([3; 32]),
+            BTreeSet::new(),
+            Blob::new(b"private".to_vec()),
+        ),
+        AddOptions::default(),
     )
     .await?;
     Ok(())

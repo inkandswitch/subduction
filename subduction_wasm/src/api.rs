@@ -2,7 +2,7 @@
 //! core results exactly once on output. Node state has no wasm-bindgen ABI.
 use super::{JsSubductionOptions, Node, PeerSyncResult, PeerSyncResults};
 use crate::{
-    error::{WasmConnectError, WasmHandshakeError, WasmWriteError},
+    error::{WasmConnectError, WasmHandshakeError},
     handler::JsFrameHandler,
     transport::{JsTransport, authenticated},
 };
@@ -22,7 +22,11 @@ use sedimentree_core::{
     loose_commit::{LooseCommit, id::CommitId},
 };
 use sedimentree_wasm::pojo as p;
-use subduction_core::{connection::stats::SyncStats, peer::id::PeerId, timeout::call::CallTimeout};
+use subduction_core::{
+    connection::stats::SyncStats,
+    peer::id::PeerId,
+    subduction::{AddError, AddOptions, Batch, WriteSync},
+};
 use subduction_ephemeral::topic::Topic;
 use subduction_keyhive::SyncMode;
 use wasm_bindgen::prelude::*;
@@ -69,221 +73,6 @@ impl SubductionApi {
                 })
             }
         }
-    }
-
-    fn commit(&self, id: &JsValue, input: &JsValue, push: bool) -> js_sys::Promise {
-        self.admit(
-            || {
-                let id = p::tree(id, "id")?;
-                Ok((id, p::commit_input(id, input, "commit")?))
-            },
-            move |node, (id, (commit, blob))| async move {
-                let result = if push {
-                    node.core
-                        .add_commit(id, commit.head(), commit.parents().clone(), blob)
-                        .await
-                } else {
-                    node.core
-                        .store_commit(id, commit.head(), commit.parents().clone(), blob)
-                        .await
-                }
-                .map_err(WasmWriteError::from)?;
-                Ok(result.map(|request| {
-                    p::object(&[
-                        ("head", p::hex(request.head().as_bytes()).into()),
-                        ("depth", request.depth().0.into()),
-                    ])
-                }))
-            },
-        )
-    }
-
-    fn fragment(&self, id: &JsValue, input: &JsValue, push: bool) -> js_sys::Promise {
-        self.admit(
-            || {
-                let id = p::tree(id, "id")?;
-                Ok((id, p::fragment_input(id, input, "fragment")?))
-            },
-            move |node, (id, (fragment, blob))| async move {
-                // The core raw single-item API truncates these IDs to 12-byte
-                // prefixes unconditionally. Padding preserves exactly the input
-                // checkpoint set and the existing single-item push semantics.
-                let checkpoints: Vec<_> = fragment
-                    .checkpoints()
-                    .iter()
-                    .map(|cp| {
-                        let mut bytes = [0; 32];
-                        bytes[..12].copy_from_slice(cp.as_bytes());
-                        CommitId::new(bytes)
-                    })
-                    .collect();
-                if push {
-                    node.core
-                        .add_fragment(
-                            id,
-                            fragment.head(),
-                            fragment.boundary().clone(),
-                            &checkpoints,
-                            blob,
-                        )
-                        .await
-                } else {
-                    node.core
-                        .store_fragment(
-                            id,
-                            fragment.head(),
-                            fragment.boundary().clone(),
-                            &checkpoints,
-                            blob,
-                        )
-                        .await
-                }
-                .map_err(WasmWriteError::from)?;
-                Ok(())
-            },
-        )
-    }
-
-    fn batch(
-        &self,
-        id: &JsValue,
-        input: &JsValue,
-        options: &JsValue,
-        broadcast: bool,
-        built: bool,
-    ) -> js_sys::Promise {
-        self.admit(
-            || {
-                let id = p::tree(id, "id")?;
-                p::record(input, "batch")?;
-                let commits = p::field(input, "commits")?;
-                let fragments = p::field(input, "fragments")?;
-                let commits = optional_array(&commits, "commits")?
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        if built {
-                            p::built_commit_input(id, v, &format!("commits[{i}]"))
-                        } else {
-                            p::commit_input(id, v, &format!("commits[{i}]"))
-                        }
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                let fragments = optional_array(&fragments, "fragments")?
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        if built {
-                            p::built_fragment_input(id, v, &format!("fragments[{i}]"))
-                        } else {
-                            p::fragment_input(id, v, &format!("fragments[{i}]"))
-                        }
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok((id, commits, fragments, timeout(options)?))
-            },
-            move |node, (id, commits, fragments, timeout)| async move {
-                if broadcast {
-                    let result = node
-                        .core
-                        .add_built_batch(
-                            id,
-                            commits,
-                            fragments,
-                            CallTimeout::from(timeout.map(u64::from)),
-                        )
-                        .await
-                        .map_err(WasmWriteError::from)?;
-                    Ok(result.output())
-                } else {
-                    node.core
-                        .store_built_batch(id, commits, fragments)
-                        .await
-                        .map_err(WasmWriteError::from)?;
-                    Ok(JsValue::UNDEFINED)
-                }
-            },
-        )
-    }
-
-    fn sedimentree(
-        &self,
-        id: &JsValue,
-        tree: &JsValue,
-        blobs: &JsValue,
-        options: &JsValue,
-        broadcast: bool,
-    ) -> js_sys::Promise {
-        self.admit(
-            || {
-                let id = p::tree(id, "id")?;
-                p::record(tree, "tree")?;
-                let commits = p::array(&p::field(tree, "commits")?, "commits")?
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| p::read_commit(v, &format!("commits[{i}]")))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let fragments = p::array(&p::field(tree, "fragments")?, "fragments")?
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| p::read_fragment(v, &format!("fragments[{i}]")))
-                    .collect::<Result<Vec<_>, _>>()?;
-                if commits.iter().any(|c| c.sedimentree_id() != id)
-                    || fragments.iter().any(|f| f.sedimentree_id() != id)
-                {
-                    return Err(p::invalid(
-                        "tree",
-                        "metadata belongs to a different sedimentree",
-                    ));
-                }
-                let blobs = p::array(blobs, "blobs")?
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| p::bytes(v, &format!("blobs[{i}]")).map(Blob::new))
-                    .collect::<Result<Vec<_>, _>>()?;
-                // The core whole-tree path signs while pairing items. Check all
-                // pairs here first so a late missing/mismatched blob cannot cause
-                // partial signer side effects during validation.
-                let metas: alloc::collections::BTreeSet<_> = blobs
-                    .iter()
-                    .map(sedimentree_core::blob::BlobMeta::new)
-                    .collect();
-                for (i, commit) in commits.iter().enumerate() {
-                    if !metas.contains(commit.blob_meta()) {
-                        return Err(p::invalid(
-                            &format!("commits[{i}].blobMeta"),
-                            "no matching blob supplied",
-                        ));
-                    }
-                }
-                for (i, fragment) in fragments.iter().enumerate() {
-                    if !metas.contains(&fragment.summary().blob_meta()) {
-                        return Err(p::invalid(
-                            &format!("fragments[{i}].blobMeta"),
-                            "no matching blob supplied",
-                        ));
-                    }
-                }
-                let tree = sedimentree_core::sedimentree::Sedimentree::new(fragments, commits);
-                Ok((id, tree, blobs, timeout(options)?))
-            },
-            move |node, (id, tree, blobs, timeout)| async move {
-                if broadcast {
-                    let result = node
-                        .core
-                        .add_sedimentree(id, tree, blobs, CallTimeout::from(timeout.map(u64::from)))
-                        .await
-                        .map_err(WasmWriteError::from)?;
-                    Ok(result.output())
-                } else {
-                    node.core
-                        .store_sedimentree(id, tree, blobs)
-                        .await
-                        .map_err(WasmWriteError::from)?;
-                    Ok(JsValue::UNDEFINED)
-                }
-            },
-        )
     }
 
     fn topics(&self, input: &JsValue, subscribe: bool) -> js_sys::Promise {
@@ -440,102 +229,42 @@ impl SubductionApi {
         self.0.storage()
     }
 
-    /// Persist a raw commit locally without network work.
-    #[wasm_bindgen(js_name = storeCommit)]
-    pub fn store_commit(&self, id: &JsValue, commit: &JsValue) -> js_sys::Promise {
-        self.commit(id, commit, false)
-    }
-    /// Persist a raw commit and best-effort push it to authorized subscribers.
-    #[wasm_bindgen(js_name = addCommit)]
-    pub fn add_commit(&self, id: &JsValue, commit: &JsValue) -> js_sys::Promise {
-        self.commit(id, commit, true)
-    }
-    /// Persist a raw fragment using checkpoint prefixes, without network work.
-    #[wasm_bindgen(js_name = storeFragment)]
-    pub fn store_fragment(&self, id: &JsValue, fragment: &JsValue) -> js_sys::Promise {
-        self.fragment(id, fragment, false)
-    }
-    /// Persist a fragment and best-effort push it to authorized subscribers.
-    #[wasm_bindgen(js_name = addFragment)]
-    pub fn add_fragment(&self, id: &JsValue, fragment: &JsValue) -> js_sys::Promise {
-        self.fragment(id, fragment, true)
-    }
-    /// Validate and persist a mixed raw batch with one minimization.
-    #[wasm_bindgen(js_name = storeBatch)]
-    pub fn store_batch(&self, id: &JsValue, batch: &JsValue) -> js_sys::Promise {
-        self.batch(id, batch, &JsValue::UNDEFINED, false, false)
-    }
-    /// Persist a raw batch and await broadcast, returning results keyed by peer.
-    #[wasm_bindgen(js_name = addBatch)]
-    pub fn add_batch(&self, id: &JsValue, batch: &JsValue, options: &JsValue) -> js_sys::Promise {
-        self.batch(id, batch, options, true, false)
-    }
-    /// Validate metadata/blob agreement and persist a built batch locally.
-    #[wasm_bindgen(js_name = storeBuiltBatch)]
-    pub fn store_built_batch(&self, id: &JsValue, batch: &JsValue) -> js_sys::Promise {
-        self.batch(id, batch, &JsValue::UNDEFINED, false, true)
-    }
-    /// Persist a validated built batch and await broadcast.
-    #[wasm_bindgen(js_name = addBuiltBatch)]
-    pub fn add_built_batch(
-        &self,
-        id: &JsValue,
-        batch: &JsValue,
-        options: &JsValue,
-    ) -> js_sys::Promise {
-        self.batch(id, batch, options, true, true)
-    }
-    /// Commit-only convenience form of `storeBatch`.
-    #[wasm_bindgen(js_name = storeCommitsBatch)]
-    pub fn store_commits_batch(&self, id: &JsValue, commits: &JsValue) -> js_sys::Promise {
-        self.store_batch(id, &p::object(&[("commits", commits.clone())]))
-    }
-    /// Commit-only convenience form of `addBatch`.
-    #[wasm_bindgen(js_name = addCommitsBatch)]
-    pub fn add_commits_batch(
-        &self,
-        id: &JsValue,
-        commits: &JsValue,
-        options: &JsValue,
-    ) -> js_sys::Promise {
-        self.add_batch(id, &p::object(&[("commits", commits.clone())]), options)
-    }
-    /// Fragment-only convenience form of `storeBatch`.
-    #[wasm_bindgen(js_name = storeFragmentsBatch)]
-    pub fn store_fragments_batch(&self, id: &JsValue, fragments: &JsValue) -> js_sys::Promise {
-        self.store_batch(id, &p::object(&[("fragments", fragments.clone())]))
-    }
-    /// Fragment-only convenience form of `addBatch`.
-    #[wasm_bindgen(js_name = addFragmentsBatch)]
-    pub fn add_fragments_batch(
-        &self,
-        id: &JsValue,
-        fragments: &JsValue,
-        options: &JsValue,
-    ) -> js_sys::Promise {
-        self.add_batch(id, &p::object(&[("fragments", fragments.clone())]), options)
-    }
-
-    /// Persist a whole metadata tree and its blobs locally.
-    #[wasm_bindgen(js_name = storeSedimentree)]
-    pub fn store_sedimentree(
-        &self,
-        id: &JsValue,
-        tree: &JsValue,
-        blobs: &JsValue,
-    ) -> js_sys::Promise {
-        self.sedimentree(id, tree, blobs, &JsValue::UNDEFINED, false)
-    }
-    /// Persist a whole metadata tree and await broadcast.
-    #[wasm_bindgen(js_name = addSedimentree)]
-    pub fn add_sedimentree(
-        &self,
-        id: &JsValue,
-        tree: &JsValue,
-        blobs: &JsValue,
-        options: &JsValue,
-    ) -> js_sys::Promise {
-        self.sedimentree(id, tree, blobs, options, true)
+    /// Persist a batch locally, optionally scheduling background forwarding.
+    #[wasm_bindgen(js_name = add)]
+    pub fn add(&self, id: &JsValue, batch: &JsValue, options: &JsValue) -> js_sys::Promise {
+        self.admit(
+            || {
+                let id = p::tree(id, "id")?;
+                p::record(batch, "batch")?;
+                let commits = optional_array(&p::field(batch, "commits")?, "commits")?
+                    .iter()
+                    .enumerate()
+                    .map(|(i, value)| {
+                        let path = format!("commits[{i}]");
+                        if built(value, &path)? {
+                            p::built_commit_input(id, value, &path)
+                        } else {
+                            p::commit_input(id, value, &path)
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let fragments = optional_array(&p::field(batch, "fragments")?, "fragments")?
+                    .iter()
+                    .enumerate()
+                    .map(|(i, value)| {
+                        let path = format!("fragments[{i}]");
+                        if built(value, &path)? {
+                            p::built_fragment_input(id, value, &path)
+                        } else {
+                            p::fragment_input(id, value, &path)
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let sync = write_sync(options)?;
+                Ok((id, Batch::new(commits, fragments), AddOptions { sync }))
+            },
+            |node, (id, batch, options)| async move { node.add(id, batch, options).await },
+        )
     }
     /// Remove a tree and its associated local data.
     #[wasm_bindgen(js_name = removeSedimentree)]
@@ -944,6 +673,36 @@ fn option(options: &JsValue, name: &str) -> Result<JsValue, JsValue> {
         p::field(options, name)
     }
 }
+fn built(value: &JsValue, path: &str) -> Result<bool, JsValue> {
+    p::record(value, path)?;
+    js_sys::Reflect::has(value, &JsValue::from_str("metadata"))
+}
+
+pub(super) fn add_error(error: &AddError<sedimentree_wasm::storage::JsStorageError>) -> JsValue {
+    if matches!(error, AddError::WrongTree | AddError::BlobMismatch(_)) {
+        return p::invalid("batch", &error.to_string());
+    }
+    let js = js_sys::Error::new(&error.to_string());
+    js.set_name("WriteError");
+    js.into()
+}
+
+fn write_sync(options: &JsValue) -> Result<WriteSync, JsValue> {
+    if options.is_undefined() {
+        return Ok(WriteSync::LocalOnly);
+    }
+    p::record(options, "options")?;
+    let mode = p::field(options, "sync")?;
+    if mode.is_undefined() {
+        return Ok(WriteSync::LocalOnly);
+    }
+    match mode.as_string().as_deref() {
+        Some("localOnly") => Ok(WriteSync::LocalOnly),
+        Some("forward") => Ok(WriteSync::Forward),
+        _ => Err(p::invalid("options.sync", "expected localOnly or forward")),
+    }
+}
+
 fn timeout(options: &JsValue) -> Result<Option<u32>, JsValue> {
     let value = option(options, "timeoutMilliseconds")?;
     if value.is_undefined() {
