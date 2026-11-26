@@ -95,7 +95,7 @@
 pub(crate) mod cache;
 
 use crate::{
-    subduction::watch_driver::Settlement,
+    subduction::watch_driver::LookupProgress,
     watch::{CheckpointedBuffer, Delivery, PeerState, StoredItem},
 };
 use alloc::{
@@ -405,7 +405,7 @@ impl Drop for TrackedMutation {
 #[derive(Debug)]
 pub(crate) enum WatchCheckpoint {
     PeerStates(Vec<PeerState>),
-    Lookup(Settlement),
+    Lookup(LookupProgress),
 }
 
 #[derive(Debug)]
@@ -450,16 +450,16 @@ impl Watch {
         true
     }
     /// Checkpoints follow accepted writes and recovery.
-    pub(crate) fn lookup_settled(&self, settled: Settlement) {
+    pub(crate) fn lookup_progress(&self, progress: LookupProgress) {
         self.update(|changes| {
-            // Each startup revision produces at most one settlement. Drop
-            // obsolete ones without coalescing lookup and peer progress.
+            // Keep searching and settlement ordered for the current revision.
+            // Older lookup progress cannot certify the current generation.
             changes.retain_checkpoints(|entry| match entry {
                 WatchCheckpoint::PeerStates(_) => true,
-                WatchCheckpoint::Lookup(settled) => settled.valid(),
+                WatchCheckpoint::Lookup(progress) => progress.valid(),
             });
-            if settled.valid() {
-                changes.push_checkpoint(WatchCheckpoint::Lookup(settled));
+            if progress.valid() {
+                changes.push_checkpoint(WatchCheckpoint::Lookup(progress));
             }
         });
     }
