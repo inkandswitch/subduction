@@ -3,9 +3,8 @@
 
 use super::*;
 use crate::{
-    minimized_tree_store::memory::MemoryMinimizedTreeStore,
-    storage::state::StorageState,
-    watch::{WatchEvent, WatchNotification},
+    minimized_tree_store::memory::MemoryMinimizedTreeStore, storage::state::StorageState,
+    watch::WatchEvent,
 };
 use alloc::{boxed::Box, sync::Arc};
 use core::{
@@ -169,10 +168,7 @@ async fn completion_waits_for_the_store_and_notifies_only_after_its_locks_are_re
         assert!(notified.now_or_never().is_some());
         assert_eq!(cache.get_cloned(ID).await.is_none(), fail);
         if fail {
-            assert!(matches!(
-                watch.take(),
-                Some(WatchNotification::Event(WatchEvent::RescanRequired))
-            ));
+            assert!(matches!(watch.take(), Some(WatchEvent::RescanRequired)));
         } else {
             assert!(watch.take().is_none());
         }
@@ -202,6 +198,6 @@ async fn losing_completion_before_poll_or_while_waiting_for_the_store_closes_obs
         assert!(state.closed());
         assert_eq!(tree.state.inner.lock().active_mutations, 0);
         assert!(cache.get_cloned(ID).await.is_none());
-        assert!(matches!(watch.take(), Some(WatchNotification::Event(WatchEvent::RescanRequired))));
+        assert!(matches!(watch.take(), Some(WatchEvent::RescanRequired)));
     }
 }

@@ -66,6 +66,7 @@ pub(crate) mod ingest;
 #[cfg(test)]
 mod mutation;
 pub(crate) mod peers;
+mod snapshot;
 mod watch_driver;
 pub use peers::{SendPushes, upstream_peers};
 use watch_driver::RoundOutcome;
@@ -1139,6 +1140,9 @@ where
     /// synchronization. Cached contents may be partial or stale, so they do not
     /// skip peer work. Empty successful rounds also mark their peer as `Synced`.
     ///
+    /// Opening schedules the local scan. Once it succeeds, peer rounds run even
+    /// if the caller never polls the stream. Slow readers can miss intermediate
+    /// peer states but not the ordering of accepted data before sync progress.
     /// The stream keeps the node alive. There is no concurrency cap or loading/
     /// peer deadline. Closing or dropping it cancels observation and scoped sync
     /// attempts, not admitted writes or established node-owned subscriptions.
@@ -1149,7 +1153,7 @@ where
         Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
         'a: 'static,
     {
-        Async::start_stored(self.clone(), id, CallTimeout::Uncapped, true)
+        Async::start_watch(self.clone(), id)
     }
 
     /// Get all blobs associated with a given sedimentree ID from local storage.
@@ -1193,15 +1197,14 @@ where
     /// # Returns
     ///
     /// * `Ok(Some(blobs))` if blobs were found locally or fetched from peers.
-    /// * `Ok(None)` if the Sedimentree with the given ID does not exist.
+    /// * `Ok(None)` if no current candidate supplied usable data after a local miss.
     ///
     /// # Errors
     ///
-    /// * Returns `IoError` if a storage or network error occurs.
+    /// Returns a load error on deadline, node closure, or local processing failure.
     ///
-    /// Collect the same local-first loader used by `load_and_watch`, without
-    /// establishing subscriptions. Requires an Arc receiver to own its scoped
-    /// coordinator. Candidate misses return None; loading errors use `IoError::Load`.
+    /// Query current peers concurrently only after a stable local miss. A peer
+    /// must supply accepted data to trigger a reread. No subscriptions are made.
     pub async fn fetch_blobs(
         self: &Arc<Self>,
         id: SedimentreeId,
@@ -1211,36 +1214,24 @@ where
         Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
         'a: 'static,
     {
-        use crate::watch::{LoadError, StoredItem, WatchEvent, WatchNotification};
-        use WatchNotification::{Event, LoadReady};
-        let mut updates = Async::start_stored(self.clone(), id, timeout, false);
-        let mut blobs = Map::new();
-        while let Some(event) = futures::future::poll_fn(|cx| updates.poll_next_message(cx)).await {
-            match event {
-                Ok(Event(WatchEvent::Item(StoredItem::Commit(item)))) => {
-                    blobs.insert(
-                        (0_u8, Digest::hash(item.payload()).into_bytes()),
-                        item.blob().clone(),
-                    );
-                }
-                Ok(Event(WatchEvent::Item(StoredItem::Fragment(item)))) => {
-                    blobs.insert(
-                        (1_u8, Digest::hash(item.payload()).into_bytes()),
-                        item.blob().clone(),
-                    );
-                }
-                Ok(Event(WatchEvent::RescanRequired)) => blobs.clear(),
-                Ok(Event(WatchEvent::StorageChecked) | LoadReady) => {
-                    if updates.initial_load_complete() {
-                        return Ok(NonEmpty::from_vec(blobs.into_values().collect()));
-                    }
-                }
-                Ok(Event(WatchEvent::PeerStates { .. })) => {}
-                Err(LoadError::Unavailable) => return Ok(None),
-                Err(error) => return Err(IoError::Load(error)),
+        use crate::watch::LoadError;
+        let work = Async::finite_fetch(self, id);
+        let fetch = async {
+            if let Some(duration) = timeout.resolve(self.default_roundtrip_timeout) {
+                self.timer
+                    .timeout(duration, work)
+                    .await
+                    .map_err(|_| LoadError::TimedOut)?
+            } else {
+                work.await
             }
+        };
+        let closed = self.storage.state.wait_closed();
+        futures::pin_mut!(closed, fetch);
+        match select(closed, fetch).await {
+            Either::Left(_) => Err(IoError::Load(LoadError::Closed)),
+            Either::Right((result, _)) => result.map_err(IoError::Load),
         }
-        Err(IoError::Load(LoadError::Closed))
     }
 
     /// Remove a sedimentree locally and delete all associated data from storage.
@@ -3854,15 +3845,23 @@ pub trait NodeTasks<
     + Sized where
     Hdl::HandlerError: Into<ListenError<Self, E::Storage, Conn, WireMsg>>,
 {
-    /// Start document loading, either following connections or collecting once.
-    /// Register before scheduling; streams retain the node until cancellation.
+    /// Register the watch before scheduling its coordinator.
     #[allow(clippy::type_complexity)]
-    fn start_stored(
+    fn start_watch(
         node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
         id: SedimentreeId,
-        timeout: CallTimeout,
-        subscribe: bool,
     ) -> WatchStream
+    where
+        'a: 'static,
+        ManagedConnection<Conn, Self, E::Timer>:
+            ManagedCall<Self, WireMsg, SendError = <Conn as Connection<Self, WireMsg>>::SendError>;
+
+    /// Construct the caller-owned finite fetch; dropping it cancels pending rounds.
+    #[allow(clippy::type_complexity)]
+    fn finite_fetch<'n>(
+        node: &'n Subduction<'a, Self, E, Conn, Hdl, Metric>,
+        id: SedimentreeId,
+    ) -> Self::Future<'n, Result<Option<NonEmpty<Blob>>, crate::watch::LoadError>>
     where
         'a: 'static,
         ManagedConnection<Conn, Self, E::Timer>:
@@ -3953,12 +3952,10 @@ where
     Hdl::HandlerError: Into<ListenError<Async, E::Storage, Conn, WireMsg>>,
     WireMsg: Encode + Decode + Clone + Send + Debug + From<SyncMessage> + 'static,
 {
-    #[allow(clippy::too_many_lines)]
-    fn start_stored(
+    #[allow(clippy::type_complexity)]
+    fn start_watch(
         node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
         id: SedimentreeId,
-        timeout: CallTimeout,
-        subscribe: bool,
     ) -> WatchStream
     where
         'a: 'static,
@@ -3967,112 +3964,85 @@ where
     {
         let watch = node.storage.state.watch(id);
         let fetcher = node.storage.local_fetcher(id);
-        // Acknowledged delivery prevents taking a second notification while
-        // this one-slot channel is occupied (also supported without std).
         let (sender, receiver) = async_channel::bounded(1);
-        let terminal = Arc::new(spin::Mutex::new(None));
-        let mut output = watch_driver::Output {
-            sender,
-            terminal: terminal.clone(),
-        };
         let spawner = node.spawner.clone();
+        let terminal = Arc::new(spin::Mutex::new(None));
+        let driver_terminal = terminal.clone();
         let abort = spawner.spawn(Async::from_future(async move {
-            let work = async {
-                let initial = async {
-                    let load_ready =
-                        watch_driver::snapshot(&fetcher, &watch, &mut output, true).await?;
-                    // Collecting fetches may finish from storage, but watchers
-                    // must establish sync/subscriptions even for cached trees.
-                    if subscribe || !load_ready {
-                        let node = &node;
-                        let rounds = if subscribe {
-                            watch_driver::connection_rounds(
-                                node.connections_changed.clone(),
-                                || async {
-                                    node.multiplexers
-                                        .lock()
-                                        .await
-                                        .snapshot()
-                                        .into_iter()
-                                        .map(|(conn, mux)| (conn.peer_id(), conn, mux))
-                                        .collect()
-                                },
-                                |conn, mux| async move {
-                                    node.sync_stored_connection(conn, mux, id).await
-                                },
-                            )
-                            .left_stream()
-                        } else {
-                            let peers = node.connected_peer_ids().await;
-                            // Uncapped rounds must not keep later candidates from starting.
-                            let rounds = peers.into_iter().map(|peer| async move {
-                                match node
-                                    .sync_peer(&peer, id, subscribe, CallTimeout::Uncapped)
-                                    .await
-                                {
-                                    Ok(((success, _, _), supplied)) => Ok(watch_driver::LoadProgress {
-                                        supplied: success && supplied,
-                                        peers: None,
-                                    }),
-                                    Err(
-                                        IoError::ConnCall(_)
-                                        | IoError::ConnSend(_)
-                                        | IoError::ConnRecv(_),
-                                    ) => Ok(watch_driver::LoadProgress::default()),
-                                    Err(IoError::StorageInterrupted) => {
-                                        Err(crate::watch::LoadError::Closed)
-                                    }
-                                    Err(
-                                        error @ (IoError::Storage(_)
-                                        | IoError::BlobMismatch(_)
-                                        | IoError::Load(_)),
-                                    ) => {
-                                        Err(crate::watch::LoadError::Operation(error.to_string()))
-                                    }
-                                }
-                            });
-                            rounds.collect::<FuturesUnordered<_>>().right_stream()
-                        };
-                        watch_driver::load(
-                            &fetcher,
-                            &watch,
-                            &mut output,
-                            rounds,
-                            load_ready,
-                            !subscribe,
-                        )
-                        .await?;
-                    }
-                    Ok::<(), crate::watch::LoadError>(())
-                };
-                if let Some(duration) = timeout.resolve(node.default_roundtrip_timeout) {
-                    // Only collecting fetches have an overall deadline.
-                    node.timer
-                        .timeout(duration, Async::from_future(initial))
-                        .await
-                        .map_err(|_| crate::watch::LoadError::TimedOut)??;
-                } else {
-                    initial.await?;
+            let result = {
+                let node = &node;
+                let rounds = watch_driver::connection_rounds(
+                    node.connections_changed.clone(),
+                    || async {
+                        node.multiplexers
+                            .lock()
+                            .await
+                            .snapshot()
+                            .into_iter()
+                            .map(|(conn, mux)| (conn.peer_id(), conn, mux))
+                            .collect()
+                    },
+                    |conn, mux| async move { node.sync_stored_connection(conn, mux, id).await },
+                );
+
+                let work = watch_driver::follow(&fetcher, &watch, &sender, rounds);
+                let closed = fetcher.coordination().wait_closed();
+                futures::pin_mut!(closed, work);
+                match select(closed, work).await {
+                    Either::Left(_) => Err(crate::watch::LoadError::Closed),
+                    Either::Right((result, _)) => result,
                 }
-                // Collecting fetches release their scoped rounds here.
-                // Subscribing loaders keep coordinating connections and stored
-                // updates above until cancellation, shutdown, or a local error.
-                watch_driver::live(&fetcher, &watch, &mut output).await
             };
-            let result = match futures::future::select(
-                alloc::boxed::Box::pin(fetcher.coordination().wait_closed()),
-                alloc::boxed::Box::pin(work),
-            )
-            .await
-            {
-                futures::future::Either::Left(_) => Err(crate::watch::LoadError::Closed),
-                futures::future::Either::Right((result, _)) => result,
-            };
+            drop(watch);
+            // Close delivery without waiting for a stalled reader to make room.
             if let Err(error) = result {
-                *output.terminal.lock() = Some(error);
+                *driver_terminal.lock() = Some(error);
             }
         }));
-        WatchStream::new(receiver, terminal, abort)
+        WatchStream::new(receiver, abort, terminal)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn finite_fetch<'n>(
+        node: &'n Subduction<'a, Self, E, Conn, Hdl, Metric>,
+        id: SedimentreeId,
+    ) -> Self::Future<'n, Result<Option<NonEmpty<Blob>>, crate::watch::LoadError>>
+    where
+        'a: 'static,
+        ManagedConnection<Conn, Self, E::Timer>:
+            ManagedCall<Self, WireMsg, SendError = <Conn as Connection<Self, WireMsg>>::SendError>,
+    {
+        Async::from_future(async move {
+            let fetcher = node.storage.local_fetcher(id);
+            if let Some(local) = snapshot::blobs(&fetcher).await? {
+                return Ok(Some(local));
+            }
+            let peers = node.connected_peer_ids().await;
+            // Uncapped rounds must not keep later candidates from starting.
+            let rounds = peers.into_iter().map(|peer| async move {
+                match node
+                    .sync_peer(&peer, id, false, CallTimeout::Uncapped)
+                    .await
+                {
+                    Ok(((success, _, _), supplied)) => Ok(success && supplied),
+                    Err(IoError::ConnCall(_) | IoError::ConnSend(_) | IoError::ConnRecv(_)) => {
+                        Ok(false)
+                    }
+                    Err(IoError::StorageInterrupted) => Err(crate::watch::LoadError::Closed),
+                    Err(
+                        error @ (IoError::Storage(_) | IoError::BlobMismatch(_) | IoError::Load(_)),
+                    ) => Err(crate::watch::LoadError::Operation(error.to_string())),
+                }
+            });
+            let mut rounds = rounds.collect::<FuturesUnordered<_>>();
+
+            while let Some(result) = rounds.next().await {
+                if result? && let Some(blobs) = snapshot::blobs(&fetcher).await? {
+                    return Ok(Some(blobs));
+                }
+            }
+            Ok(None)
+        })
     }
 
     fn start_listener(
