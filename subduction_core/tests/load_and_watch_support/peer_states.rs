@@ -119,7 +119,7 @@ async fn snapshot_deduplicates_connections_and_does_not_wait_for_redundant_stall
 }
 
 #[tokio::test]
-async fn peer_arriving_during_backpressured_local_replay_is_in_first_snapshot() {
+async fn peer_arriving_during_backpressured_local_replay_is_observed_after_initial_snapshot() {
     let a = node(155, MemoryStorage::new());
     let b = node(156, MemoryStorage::new());
     seed(&a, 1).await;
@@ -133,8 +133,19 @@ async fn peer_arriving_during_backpressured_local_replay_is_in_first_snapshot() 
         next(&mut stream).await,
         WatchEvent::StorageChecked
     ));
-    states(&mut stream, &[(b.peer_id(), PeerSyncState::Syncing)]).await;
-    assert!(matches!(next(&mut stream).await, WatchEvent::Item(_)));
+    states(&mut stream, &[]).await;
+    let mut event = next(&mut stream).await;
+    if let WatchEvent::PeerStates { peers } = event {
+        assert_eq!(
+            peers,
+            vec![PeerState {
+                peer_id: b.peer_id(),
+                status: PeerSyncState::Syncing
+            }]
+        );
+        event = next(&mut stream).await;
+    }
+    assert!(matches!(event, WatchEvent::Item(_)));
     states(&mut stream, &[(b.peer_id(), PeerSyncState::Synced)]).await;
     a.shutdown();
     b.shutdown();
@@ -149,13 +160,7 @@ async fn synced_snapshot_follows_overflow_replay_even_with_backpressure() {
     }
     connect(&a, &b).await;
     let mut stream = a.load_and_watch(ID);
-    assert!(matches!(
-        next(&mut stream).await,
-        WatchEvent::StorageChecked
-    ));
-    states(&mut stream, &[(b.peer_id(), PeerSyncState::Syncing)]).await;
-    // Leave delivery backpressured while the response is persisted. Writes are
-    // node-owned and must not depend on consuming the completion snapshot.
+    // Do not poll the handle at all until the peer's response is persisted.
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if a.get_blobs(ID)
@@ -170,6 +175,10 @@ async fn synced_snapshot_follows_overflow_replay_even_with_backpressure() {
     })
     .await
     .expect("response persisted");
+    assert!(matches!(
+        next(&mut stream).await,
+        WatchEvent::StorageChecked
+    ));
     let mut count = 0;
     let mut rescan = false;
     let mut storage_checked = false;
@@ -182,6 +191,12 @@ async fn synced_snapshot_follows_overflow_replay_even_with_backpressure() {
             }
             WatchEvent::Item(_) => count += 1,
             WatchEvent::StorageChecked => storage_checked = true,
+            WatchEvent::PeerStates { peers }
+                if peers
+                    == vec![PeerState {
+                        peer_id: b.peer_id(),
+                        status: PeerSyncState::Syncing,
+                    }] => {}
             WatchEvent::PeerStates { peers } => {
                 assert_eq!(
                     peers,

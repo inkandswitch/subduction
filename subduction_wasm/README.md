@@ -44,7 +44,9 @@ transports, callbacks, and cancellation signals) remain live interfaces.
 
 `loadAndWatch(id, { signal })` replays local data, emits `storageChecked`, and
 continues delivering stored items and peer-sync progress. Its `peerStates` event
-is a **complete replacement snapshot**, initially emitted even with no peers:
+is a **complete replacement snapshot**, initially emitted even with no peers.
+Opening the watch starts the local scan. Peer rounds proceed even when the iterator
+is not polled; a slow reader may skip intermediate peer-state transitions:
 
 ```typescript
 for await (const event of node.loadAndWatch(treeId, { signal })) {

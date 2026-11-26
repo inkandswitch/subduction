@@ -41,15 +41,9 @@ async fn overlapping_mutations_cannot_clear_a_rescan_request() {
     guard.complete(None);
     drop(guard);
     assert!(!watch.finish_read(&old));
-    assert!(matches!(
-        watch.take(),
-        Some(WatchNotification::Event(WatchEvent::RescanRequired))
-    ));
+    assert!(matches!(watch.take(), Some(WatchEvent::RescanRequired)));
     assert!(
-        matches!(
-            watch.take(),
-            Some(WatchNotification::Event(WatchEvent::RescanRequired))
-        ),
+        matches!(watch.take(), Some(WatchEvent::RescanRequired)),
         "invalidation is sticky"
     );
     assert!(watch.finish_read(&watch.prepare_read().await));
@@ -66,10 +60,7 @@ async fn another_trees_read_attempt_cannot_clear_notifications() {
     publish(&other, None);
     let foreign = other.prepare_read().await;
     assert!(!watch.finish_read(&foreign));
-    assert!(matches!(
-        watch.take(),
-        Some(WatchNotification::Event(WatchEvent::RescanRequired))
-    ));
+    assert!(matches!(watch.take(), Some(WatchEvent::RescanRequired)));
     assert!(watch.finish_read(&watch.prepare_read().await));
     assert!(watch.take().is_none());
 }
@@ -83,10 +74,7 @@ async fn count_overflow_is_sticky_and_releases_notification_data() {
     for _ in 0..=MAX_PENDING_ITEMS {
         publish(&tree, Some(core::slice::from_ref(&item)));
     }
-    assert!(matches!(
-        watch.take(),
-        Some(WatchNotification::Event(WatchEvent::RescanRequired))
-    ));
+    assert!(matches!(watch.take(), Some(WatchEvent::RescanRequired)));
     let StoredItem::Commit(value) = &item else {
         panic!("commit")
     };
@@ -97,18 +85,12 @@ async fn count_overflow_is_sticky_and_releases_notification_data() {
     );
     publish(&tree, Some(core::slice::from_ref(&item)));
     assert!(
-        matches!(
-            watch.take(),
-            Some(WatchNotification::Event(WatchEvent::RescanRequired))
-        ),
+        matches!(watch.take(), Some(WatchEvent::RescanRequired)),
         "later writes cannot clear invalidation"
     );
     assert!(watch.finish_read(&watch.prepare_read().await));
     publish(&tree, Some(core::slice::from_ref(&item)));
-    assert!(matches!(
-        watch.take(),
-        Some(WatchNotification::Event(WatchEvent::Item(_)))
-    ));
+    assert!(matches!(watch.take(), Some(WatchEvent::Item(_))));
 }
 #[tokio::test]
 async fn byte_budget_and_oversized_batches_invalidate_without_notification_clones() {
@@ -123,10 +105,7 @@ async fn byte_budget_and_oversized_batches_invalidate_without_notification_clone
     let operation = Operation::Commit((*verified).clone());
     assert!(operation.items().is_none());
     publish(&tree, operation.items().as_deref());
-    assert!(matches!(
-        watch.take(),
-        Some(WatchNotification::Event(WatchEvent::RescanRequired))
-    ));
+    assert!(matches!(watch.take(), Some(WatchEvent::RescanRequired)));
     let StoredItem::Commit(small) = item(1).await else {
         panic!("commit")
     };
@@ -138,32 +117,14 @@ async fn byte_budget_and_oversized_batches_invalidate_without_notification_clone
         .items()
         .is_none()
     );
-    assert!(matches!(
-        watch.take(),
-        Some(WatchNotification::Event(WatchEvent::RescanRequired))
-    ));
+    assert!(matches!(watch.take(), Some(WatchEvent::RescanRequired)));
     assert!(watch.finish_read(&watch.prepare_read().await));
     let medium = item(MAX_PENDING_BYTES / 2).await;
     publish(&tree, Some(core::slice::from_ref(&medium)));
-    {
-        let state = watch.tree.inner.lock();
-        let Pending::Updates(updates) = &state
-            .watchers
-            .get(&watch.id)
-            .expect("registered watch")
-            .pending
-        else {
-            panic!("updates")
-        };
-        assert_eq!(updates.items.len(), 1);
-        assert_eq!(updates.bytes, medium.byte_len());
-    }
+    // A single medium item fits; a second one must trigger recovery.
     publish(&tree, Some(core::slice::from_ref(&medium)));
     assert!(
-        matches!(
-            watch.take(),
-            Some(WatchNotification::Event(WatchEvent::RescanRequired))
-        ),
+        matches!(watch.take(), Some(WatchEvent::RescanRequired)),
         "byte overflow below the count limit"
     );
     let StoredItem::Commit(value) = &medium else {
@@ -232,24 +193,15 @@ async fn slow_watch_recovery_does_not_clear_another_watchs_updates() {
     let item = item(1).await;
     for _ in 0..=MAX_PENDING_ITEMS {
         publish(&tree, Some(core::slice::from_ref(&item)));
-        assert!(matches!(
-            fast.take(),
-            Some(WatchNotification::Event(WatchEvent::Item(_)))
-        ));
+        assert!(matches!(fast.take(), Some(WatchEvent::Item(_))));
         assert!(fast.take().is_none());
     }
-    assert!(matches!(
-        slow.take(),
-        Some(WatchNotification::Event(WatchEvent::RescanRequired))
-    ));
+    assert!(matches!(slow.take(), Some(WatchEvent::RescanRequired)));
     publish(&tree, Some(core::slice::from_ref(&item)));
     assert!(slow.finish_read(&slow.prepare_read().await));
     assert!(slow.take().is_none());
     assert!(
-        matches!(
-            fast.take(),
-            Some(WatchNotification::Event(WatchEvent::Item(_)))
-        ),
+        matches!(fast.take(), Some(WatchEvent::Item(_))),
         "only the accepting watch clears its queue"
     );
 }
@@ -257,15 +209,11 @@ async fn slow_watch_recovery_does_not_clear_another_watchs_updates() {
 #[tokio::test]
 async fn consumed_items_release_their_byte_budget() {
     let item = item(MAX_PENDING_BYTES / 2).await;
-    let mut pending = Pending::default();
+    let state = Arc::new(StorageState::default());
+    let watch = state.watch(ID);
     for _ in 0..3 {
-        pending.publish(0, Some(core::slice::from_ref(&item)));
-        assert!(matches!(pending.take(), Some(WatchEvent::Item(_))));
-        let Pending::Updates(updates) = &pending else {
-            panic!("updates")
-        };
-        assert!(updates.items.is_empty());
-        assert_eq!(updates.bytes, 0);
+        publish(&state.tree(ID), Some(core::slice::from_ref(&item)));
+        assert!(matches!(watch.take(), Some(WatchEvent::Item(_))));
     }
 }
 
@@ -282,10 +230,7 @@ async fn watch_id_wrap_does_not_replace_a_live_watch() {
     let item = item(1).await;
     publish(&tree, Some(core::slice::from_ref(&item)));
     for watch in [first, last, wrapped] {
-        assert!(matches!(
-            watch.take(),
-            Some(WatchNotification::Event(WatchEvent::Item(_)))
-        ));
+        assert!(matches!(watch.take(), Some(WatchEvent::Item(_))));
     }
     assert!(tree.state.inner.lock().watchers.is_empty());
 }
@@ -302,19 +247,13 @@ async fn peer_markers_separate_writes_before_and_after_a_round() {
     watch.peer_states(synced(first));
     publish(&tree, Some(core::slice::from_ref(&item)));
     watch.peer_states(synced(second));
-    assert!(matches!(
-        watch.take(),
-        Some(WatchNotification::Event(WatchEvent::Item(_)))
-    ));
+    assert!(matches!(watch.take(), Some(WatchEvent::Item(_))));
     assert!(
-        matches!(watch.take(), Some(WatchNotification::Event(WatchEvent::PeerStates { peers })) if peers == synced(first))
+        matches!(watch.take(), Some(WatchEvent::PeerStates { peers }) if peers == synced(first))
     );
-    assert!(matches!(
-        watch.take(),
-        Some(WatchNotification::Event(WatchEvent::Item(_)))
-    ));
+    assert!(matches!(watch.take(), Some(WatchEvent::Item(_))));
     assert!(
-        matches!(watch.take(), Some(WatchNotification::Event(WatchEvent::PeerStates { peers })) if peers == synced(second))
+        matches!(watch.take(), Some(WatchEvent::PeerStates { peers }) if peers == synced(second))
     );
     assert!(watch.take().is_none());
 }
@@ -332,21 +271,15 @@ async fn peer_markers_survive_overflow_and_precede_later_updates_after_recovery(
         publish(&tree, Some(core::slice::from_ref(&item)));
     }
     watch.peer_states(synced(second));
-    assert!(matches!(
-        watch.take(),
-        Some(WatchNotification::Event(WatchEvent::RescanRequired))
-    ));
+    assert!(matches!(watch.take(), Some(WatchEvent::RescanRequired)));
     assert!(watch.finish_read(&watch.prepare_read().await));
     publish(&tree, Some(core::slice::from_ref(&item)));
     for expected in [first, second] {
         assert!(
-            matches!(watch.take(), Some(WatchNotification::Event(WatchEvent::PeerStates { peers })) if peers == synced(expected))
+            matches!(watch.take(), Some(WatchEvent::PeerStates { peers }) if peers == synced(expected))
         );
     }
-    assert!(matches!(
-        watch.take(),
-        Some(WatchNotification::Event(WatchEvent::Item(_)))
-    ));
+    assert!(matches!(watch.take(), Some(WatchEvent::Item(_))));
     assert!(watch.take().is_none());
 }
 
@@ -360,22 +293,16 @@ async fn peer_markers_follow_covered_items_and_survive_invalidation() {
     let item = item(1).await;
     publish(&tree, Some(core::slice::from_ref(&item)));
     watch.peer_states(synced(first));
-    assert!(matches!(
-        watch.take(),
-        Some(WatchNotification::Event(WatchEvent::Item(_)))
-    ));
+    assert!(matches!(watch.take(), Some(WatchEvent::Item(_))));
     assert!(
-        matches!(watch.take(), Some(WatchNotification::Event(WatchEvent::PeerStates { peers })) if peers == synced(first))
+        matches!(watch.take(), Some(WatchEvent::PeerStates { peers }) if peers == synced(first))
     );
     watch.peer_states(synced(second));
     publish(&tree, None);
-    assert!(matches!(
-        watch.take(),
-        Some(WatchNotification::Event(WatchEvent::RescanRequired))
-    ));
+    assert!(matches!(watch.take(), Some(WatchEvent::RescanRequired)));
     assert!(watch.finish_read(&watch.prepare_read().await));
     assert!(
-        matches!(watch.take(), Some(WatchNotification::Event(WatchEvent::PeerStates { peers })) if peers == synced(second))
+        matches!(watch.take(), Some(WatchEvent::PeerStates { peers }) if peers == synced(second))
     );
 }
 
@@ -555,70 +482,17 @@ async fn peer_snapshots_share_revision_barriers_and_survive_recovery_in_order() 
     publish(&tree, Some(core::slice::from_ref(&item)));
     watch.peer_states(synced.clone());
     publish(&tree, Some(core::slice::from_ref(&item)));
-    assert!(
-        matches!(watch.take(), Some(WatchNotification::Event(WatchEvent::PeerStates { peers })) if peers == syncing)
-    );
-    assert!(matches!(
-        watch.take(),
-        Some(WatchNotification::Event(WatchEvent::Item(_)))
-    ));
-    assert!(
-        matches!(watch.take(), Some(WatchNotification::Event(WatchEvent::PeerStates { peers })) if peers == synced)
-    );
-    assert!(matches!(
-        watch.take(),
-        Some(WatchNotification::Event(WatchEvent::Item(_)))
-    ));
+    assert!(matches!(watch.take(), Some(WatchEvent::PeerStates { peers }) if peers == syncing));
+    assert!(matches!(watch.take(), Some(WatchEvent::Item(_))));
+    assert!(matches!(watch.take(), Some(WatchEvent::PeerStates { peers }) if peers == synced));
+    assert!(matches!(watch.take(), Some(WatchEvent::Item(_))));
 
     watch.peer_states(synced.clone());
     publish(&tree, None);
     watch.peer_states(alloc::vec![]);
-    assert!(matches!(
-        watch.take(),
-        Some(WatchNotification::Event(WatchEvent::RescanRequired))
-    ));
+    assert!(matches!(watch.take(), Some(WatchEvent::RescanRequired)));
     assert!(watch.finish_read(&watch.prepare_read().await));
-    assert!(
-        matches!(watch.take(), Some(WatchNotification::Event(WatchEvent::PeerStates { peers })) if peers == synced)
-    );
-    assert!(
-        matches!(watch.take(), Some(WatchNotification::Event(WatchEvent::PeerStates { peers })) if peers.is_empty())
-    );
-    assert!(watch.take().is_none());
-}
-
-#[tokio::test]
-async fn private_collecting_barrier_follows_items_and_survives_recovery() {
-    let state = Arc::new(StorageState::default());
-    let tree = state.tree(ID);
-    let watch = state.watch(ID);
-    let value = item(1).await;
-    publish(&tree, Some(core::slice::from_ref(&value)));
-    watch.load_ready();
-    publish(&tree, Some(core::slice::from_ref(&value)));
-    assert!(matches!(
-        watch.take(),
-        Some(WatchNotification::Event(WatchEvent::Item(_)))
-    ));
-    assert!(matches!(watch.take(), Some(WatchNotification::LoadReady)));
-    assert!(matches!(
-        watch.take(),
-        Some(WatchNotification::Event(WatchEvent::Item(_)))
-    ));
-    assert!(watch.take().is_none());
-
-    watch.load_ready();
-    publish(&tree, None);
-    // Recovery must complete before collecting readiness can be consumed.
-    assert!(matches!(
-        watch.take(),
-        Some(WatchNotification::Event(WatchEvent::RescanRequired))
-    ));
-    assert!(matches!(
-        watch.take(),
-        Some(WatchNotification::Event(WatchEvent::RescanRequired))
-    ));
-    assert!(watch.finish_read(&watch.prepare_read().await));
-    assert!(matches!(watch.take(), Some(WatchNotification::LoadReady)));
+    assert!(matches!(watch.take(), Some(WatchEvent::PeerStates { peers }) if peers == synced));
+    assert!(matches!(watch.take(), Some(WatchEvent::PeerStates { peers }) if peers.is_empty()));
     assert!(watch.take().is_none());
 }

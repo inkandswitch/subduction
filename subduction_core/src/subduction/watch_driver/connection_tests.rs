@@ -1,32 +1,30 @@
 #![allow(clippy::expect_used)]
-use super::{LoadProgress, RoundOutcome, connection_rounds};
+use super::{RoundOutcome, connection_rounds};
 use crate::{
     peer::id::PeerId,
     watch::{LoadError, PeerState, PeerSyncState},
 };
-use alloc::{boxed::Box, sync::Arc, vec};
+use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use futures::{FutureExt, Stream, StreamExt};
 use std::{sync::Mutex, time::Duration};
 
-async fn next<S: Stream<Item = Result<LoadProgress, LoadError>> + Unpin>(
+async fn next<S: Stream<Item = Result<Vec<PeerState>, LoadError>> + Unpin>(
     stream: &mut S,
-) -> LoadProgress {
+) -> Vec<PeerState> {
     tokio::time::timeout(Duration::from_secs(1), stream.next())
         .await
         .expect("progress deadline")
         .expect("ongoing stream")
         .expect("progress")
 }
-fn states(progress: &LoadProgress, expected: &[(PeerId, PeerSyncState)]) {
+fn states(progress: &[PeerState], expected: &[(PeerId, PeerSyncState)]) {
     assert_eq!(
-        progress.peers,
-        Some(
-            expected
-                .iter()
-                .map(|&(peer_id, status)| PeerState { peer_id, status })
-                .collect()
-        )
+        progress,
+        expected
+            .iter()
+            .map(|&(peer_id, status)| PeerState { peer_id, status })
+            .collect::<Vec<_>>()
     );
 }
 
@@ -60,10 +58,6 @@ async fn arrival_during_snapshot_cannot_lose_its_wakeup() {
     states(&next(&mut rounds).await, &[(peer, PeerSyncState::Syncing)]);
     let completed = next(&mut rounds).await;
     states(&completed, &[(peer, PeerSyncState::Synced)]);
-    assert!(
-        !completed.supplied,
-        "live snapshots do not drive collecting readiness"
-    );
 }
 
 #[tokio::test]
@@ -162,7 +156,7 @@ async fn distinct_peers_are_sorted_and_all_outcomes_are_reported() {
             .expect("add")
             .insert(0, (peer, outcome, Arc::new(())));
         changed.notify(usize::MAX);
-        let syncing = next(&mut rounds).await.peers.expect("snapshot");
+        let syncing = next(&mut rounds).await;
         assert!(
             syncing
                 .iter()
@@ -174,19 +168,7 @@ async fn distinct_peers_are_sorted_and_all_outcomes_are_reported() {
             PeerSyncState::Syncing
         );
         let complete = next(&mut rounds).await;
-        assert!(
-            !complete.supplied,
-            "live snapshots do not drive collecting readiness"
-        );
-        assert_eq!(
-            complete
-                .peers
-                .expect("snapshot")
-                .last()
-                .expect("new peer")
-                .status,
-            status
-        );
+        assert_eq!(complete.last().expect("new peer").status, status);
     }
 }
 

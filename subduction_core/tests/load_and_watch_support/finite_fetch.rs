@@ -1,7 +1,6 @@
 //! Finite loading must not queue responsive peers behind stalled requests.
 use super::{connect, node};
 use future_form::Sendable;
-use futures::StreamExt;
 use sedimentree_core::{
     blob::{Blob, verified::VerifiedBlobMeta},
     id::SedimentreeId,
@@ -17,9 +16,9 @@ use subduction_core::{
     policy::open::OpenPolicy,
     remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
-    subduction::{NodeTasks, builder::SubductionBuilder},
+    subduction::{builder::SubductionBuilder, error::IoError},
     timeout::call::CallTimeout,
-    watch::{LoadError, WatchEvent},
+    watch::LoadError,
 };
 use subduction_crypto::{signer::memory::MemorySigner, verified_meta::VerifiedMeta};
 
@@ -112,29 +111,77 @@ async fn finite_fetch_reaches_supplier_despite_four_stalled_candidates() {
 }
 
 #[tokio::test]
+async fn unrelated_write_after_local_miss_does_not_turn_an_empty_round_into_a_supplier() {
+    let (node, _, listener, manager) = SubductionBuilder::new()
+        .signer(MemorySigner::from_bytes(&[118; 32]))
+        .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
+        .spawner(TokioSpawn)
+        .timer(TokioTimeout)
+        .build::<Sendable, ChannelMockConnection<SyncMessage>>();
+    tokio::spawn(listener);
+    tokio::spawn(manager);
+    let (connection, remote) = ChannelMockConnection::new_with_handle(PeerId::new([119; 32]));
+    node.add_connection(connection.authenticated())
+        .await
+        .expect("register peer");
+    let id = SedimentreeId::new([118; 32]);
+    let fetching = {
+        let node = node.clone();
+        tokio::spawn(async move {
+            node.fetch_blobs(id, CallTimeout::TimeoutMillis(3_000))
+                .await
+        })
+    };
+    let SyncMessage::BatchSyncRequest(request) =
+        tokio::time::timeout(Duration::from_secs(3), remote.outbound_rx.recv())
+            .await
+            .expect("request deadline")
+            .expect("request")
+    else {
+        panic!("expected sync request")
+    };
+    // Seeing the request proves the initial validated read was empty.
+    node.store_commit(
+        id,
+        CommitId::new([1; 32]),
+        BTreeSet::new(),
+        Blob::new(vec![1]),
+    )
+    .await
+    .expect("concurrent write");
+    remote
+        .inbound_tx
+        .send(SyncMessage::BatchSyncResponse(BatchSyncResponse {
+            id,
+            req_id: request.req_id,
+            responder_heads: RemoteHeads::default(),
+            result: SyncResult::Ok(SyncDiff {
+                missing_commits: vec![],
+                missing_fragments: vec![],
+                requesting: RequestedData::default(),
+            }),
+        }))
+        .await
+        .expect("empty response");
+    assert!(fetching.await.expect("task").expect("fetch").is_none());
+    node.shutdown();
+}
+
+#[tokio::test]
 async fn finite_fetch_still_obeys_its_overall_deadline() {
     let a = node(116, MemoryStorage::new());
     let b = node(117, MemoryStorage::new());
     connect(&a, &b).await.pause();
-    let mut stream = Sendable::start_stored(
-        a.clone(),
-        SedimentreeId::new([116; 32]),
-        CallTimeout::TimeoutMillis(100),
-        false,
-    );
-    let error = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            match stream.next().await.expect("deadline terminates loading") {
-                Ok(WatchEvent::StorageChecked) => {}
-                Err(error) => break error,
-                event => panic!("unexpected event: {event:?}"),
-            }
-        }
-    })
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        a.fetch_blobs(
+            SedimentreeId::new([116; 32]),
+            CallTimeout::TimeoutMillis(100),
+        ),
+    )
     .await
     .expect("overall deadline must interrupt stalled rounds");
-    assert!(matches!(error, LoadError::TimedOut));
-    assert!(stream.next().await.is_none());
+    assert!(matches!(result, Err(IoError::Load(LoadError::TimedOut))));
     a.shutdown();
     b.shutdown();
 }

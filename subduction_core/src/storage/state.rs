@@ -94,9 +94,8 @@
 
 pub(crate) mod cache;
 
-use crate::watch::{PeerState, StoredItem, WatchEvent, WatchNotification};
+use crate::watch::{CheckpointedBuffer, Delivery, PeerState, StoredItem, WatchEvent};
 use alloc::{
-    collections::VecDeque,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -176,8 +175,7 @@ impl TreeInner {
         self.watchers.insert(
             id,
             WatchState {
-                pending: Pending::default(),
-                markers: VecDeque::new(),
+                changes: CheckpointedBuffer::new(MAX_PENDING_ITEMS, MAX_PENDING_BYTES),
                 notify,
             },
         );
@@ -267,7 +265,7 @@ impl ReadAttempt {
     /// Whether no mutation has started or finished since this read was prepared.
     /// When storing the result, call this while holding the store lock and keep
     /// that lock until populating finishes; an earlier check is not enough.
-    fn is_current(&self) -> bool {
+    pub(crate) fn is_current(&self) -> bool {
         let state = self.coordination.state.inner.lock();
         state.active_mutations == 0 && state.revision == self.revision
     }
@@ -298,9 +296,14 @@ impl TrackedMutation {
         let mut state = self.coordination.state.inner.lock();
         state.active_mutations -= 1;
         state.revision = state.revision.wrapping_add(1);
-        let revision = state.revision;
         for watch in state.watchers.values_mut() {
-            watch.pending.publish(revision, items);
+            if let Some(items) = items {
+                for item in items {
+                    watch.changes.push(item, item.byte_len());
+                }
+            } else {
+                watch.changes.invalidate();
+            }
             // Retain only the wake-up sender, not queued data or registration.
             self.wake.push(watch.notify.clone());
         }
@@ -321,91 +324,8 @@ impl Drop for TrackedMutation {
 }
 #[derive(Debug)]
 struct WatchState {
-    pending: Pending,
-    // Unlike incremental items, progress/readiness markers survive recovery.
-    // The accepted snapshot precedes taking these markers from the queue.
-    markers: VecDeque<(u64, WatchNotification)>,
+    changes: CheckpointedBuffer<StoredItem, Vec<PeerState>>,
     notify: async_channel::Sender<()>,
-}
-impl WatchState {
-    fn take(&mut self) -> Option<WatchNotification> {
-        if let Pending::Updates(updates) = &self.pending
-            && let Some((revision, _)) = self.markers.front()
-            && updates
-                .items
-                .front()
-                .is_none_or(|(item_revision, _)| item_revision > revision)
-        {
-            return self.markers.pop_front().map(|(_, event)| event);
-        }
-        self.pending.take().map(WatchNotification::Event)
-    }
-}
-
-/// A rescan request cannot retain a backlog, and later writes cannot clear it.
-#[derive(Debug)]
-enum Pending {
-    Updates(BoundedUpdates),
-    RescanRequired,
-}
-impl Default for Pending {
-    fn default() -> Self {
-        Self::Updates(BoundedUpdates::default())
-    }
-}
-impl Pending {
-    fn publish(&mut self, revision: u64, items: Option<&[StoredItem]>) {
-        let Some(items) = items else {
-            *self = Self::RescanRequired;
-            return;
-        };
-        let Self::Updates(updates) = self else {
-            return;
-        };
-        for item in items {
-            if !updates.push(revision, item) {
-                *self = Self::RescanRequired;
-                return;
-            }
-        }
-    }
-
-    fn take(&mut self) -> Option<WatchEvent> {
-        match self {
-            Self::Updates(updates) => updates.pop().map(WatchEvent::Item),
-            Self::RescanRequired => Some(WatchEvent::RescanRequired),
-        }
-    }
-
-    fn reset_after_read(&mut self) {
-        *self = Self::default();
-    }
-}
-
-#[derive(Debug, Default)]
-struct BoundedUpdates {
-    items: VecDeque<(u64, StoredItem)>,
-    bytes: usize,
-}
-impl BoundedUpdates {
-    /// Return false without cloning the item if it would exceed either budget.
-    fn push(&mut self, revision: u64, item: &StoredItem) -> bool {
-        let bytes = item.byte_len();
-        if self.items.len() >= MAX_PENDING_ITEMS
-            || self.bytes.saturating_add(bytes) > MAX_PENDING_BYTES
-        {
-            return false;
-        }
-        self.bytes += bytes;
-        self.items.push_back((revision, item.clone()));
-        true
-    }
-
-    fn pop(&mut self) -> Option<StoredItem> {
-        let (_, item) = self.items.pop_front()?;
-        self.bytes -= item.byte_len();
-        Some(item)
-    }
 }
 /// One watcher, registered before scanning and unregistered when its driver drops.
 pub(crate) struct Watch {
@@ -417,6 +337,7 @@ impl Watch {
     pub(crate) async fn notified(&self) {
         let _ = self.receiver.recv().await;
     }
+    #[cfg(test)]
     /// Prepare a storage read after any pending mutations finish.
     pub(crate) async fn prepare_read(&self) -> ReadAttempt {
         TreeCoordination {
@@ -438,26 +359,37 @@ impl Watch {
         let Some(watch) = state.watchers.get_mut(&self.id) else {
             return false;
         };
-        watch.pending.reset_after_read();
+        watch.changes.snapshot_accepted();
         true
-    }
-    /// Private collecting readiness follows accepted writes and recovery.
-    pub(crate) fn load_ready(&self) {
-        self.marker(WatchNotification::LoadReady);
     }
     /// Snapshot markers follow accepted writes and recovery.
     pub(crate) fn peer_states(&self, peers: Vec<PeerState>) {
-        self.marker(WatchNotification::Event(WatchEvent::PeerStates { peers }));
-    }
-    fn marker(&self, event: WatchNotification) {
         let mut state = self.tree.inner.lock();
-        let revision = state.revision;
-        if let Some(watch) = state.watchers.get_mut(&self.id) {
-            watch.markers.push_back((revision, event));
+        let notify = state.watchers.get_mut(&self.id).map(|watch| {
+            watch.changes.checkpoint(peers);
+            watch.notify.clone()
+        });
+        drop(state);
+        if let Some(notify) = notify {
+            let _ = notify.try_send(());
         }
     }
-    pub(crate) fn take(&self) -> Option<WatchNotification> {
-        self.tree.inner.lock().watchers.get_mut(&self.id)?.take()
+    pub(crate) fn take(&self) -> Option<WatchEvent> {
+        Some(
+            match self
+                .tree
+                .inner
+                .lock()
+                .watchers
+                .get_mut(&self.id)?
+                .changes
+                .take()?
+            {
+                Delivery::Checkpoint(peers) => WatchEvent::PeerStates { peers },
+                Delivery::Change(item) => WatchEvent::Item(item),
+                Delivery::NeedSnapshot => WatchEvent::RescanRequired,
+            },
+        )
     }
 }
 impl Drop for Watch {
