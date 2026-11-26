@@ -43,7 +43,7 @@ With no `retry` policy the node makes one attempt. With a policy, open errors, t
 - **Flapping:** A replacement that drops before `BackoffPolicy::healthy_after` reuses the original recovery deadline. A link that lasts at least that long resets backoff and gives the next loss a fresh budget.
 - **Expiry:** The supervisor polls the deadline independently of attempts and cleanup. On expiry it releases the guard without changing the retry schedule. Cancellation and terminal failure also release the guard.
 
-`pending_dial_windows()` counts held guards, not connected peers or documents. `handle.status()` reports the dial's state, current or last peer, last failure, and `blocks_lookup_settlement`; `changed(revision)` waits for an update. A dial can be in `Backoff` with that flag **false**. Core exposes this information but does not decide when a document lookup is settled. Ordinary watches follow registered links; neither an inbound listener nor waiting to discover an endpoint creates a dial window.
+`pending_dial_windows()` counts held guards, not connected peers or documents. `handle.status()` reports the dial's state, current or last peer, last failure, and `blocks_lookup_settlement`; `changed(revision)` waits for an update. A dial can be in `Backoff` with that flag **false**. An opted-in document lookup reports `Searching` while work remains. It can report `Settled` only after the local scan, the current link rounds, and all pending windows finish. Changes to either link membership or pending windows invalidate queued lookup markers before delivery; settlement is not proof of absence. Ordinary watches follow registered links; neither an inbound listener nor waiting to discover an endpoint creates a dial window.
 
 ## Cancellation and shutdown
 
