@@ -92,7 +92,9 @@ consumer responsibilities.
 
 Every watch also reports document lookup progress. `lookupLocal` follows the
 initial scan; `lookupReady` supplies heads for history the stream has delivered.
-`lookupSettled` adds the outcomes from current peer generations.
+`lookupSearching` means current work can still supply history; it can recur after
+a `lookupSettled` result if new work starts. `lookupSettled` adds the outcomes
+from current peer generations.
 Hosts with startup connectors should call
 `beginFirstConnectionAttempt()` for each expected attempt before opening
 watches. Call each returned function after authenticated registration, failure,

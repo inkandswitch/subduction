@@ -101,19 +101,22 @@ impl<'a, Metric: DepthMetric> Output<'a, Metric> {
         Ok(())
     }
 
-    async fn settled(&mut self, settled: Settlement) -> Result<(), LoadError> {
-        if settled.valid() {
-            let heads = self.heads();
-            self.send_marker(
-                WatchEvent::Lookup(Lookup::Settled {
-                    heads,
-                    peers: settled.peers,
-                }),
-                Some(settled.stamp),
-            )
-            .await?;
+    async fn progress(&mut self, progress: LookupProgress) -> Result<(), LoadError> {
+        if !progress.valid() {
+            return Ok(());
         }
-        Ok(())
+        let (stamp, event) = match progress {
+            LookupProgress::Searching(stamp) => (stamp, Lookup::Searching),
+            LookupProgress::Settled { stamp, peers } => (
+                stamp,
+                Lookup::Settled {
+                    heads: self.heads(),
+                    peers,
+                },
+            ),
+        };
+        self.send_marker(WatchEvent::Lookup(event), Some(stamp))
+            .await
     }
     async fn send_marker(&self, event: WatchEvent, stamp: Option<Stamp>) -> Result<(), LoadError> {
         self.sender
@@ -171,9 +174,11 @@ where
                         output.ready(true).await?;
                     }
                 }
-                Some(Delivery::Checkpoint(WatchCheckpoint::Lookup(settled))) => {
-                    output.ready(false).await?;
-                    output.settled(settled).await?;
+                Some(Delivery::Checkpoint(WatchCheckpoint::Lookup(progress))) => {
+                    if matches!(progress, LookupProgress::Settled { .. }) && progress.valid() {
+                        output.ready(false).await?;
+                    }
+                    output.progress(progress).await?;
                 }
                 None => {
                     output.ready(false).await?;
@@ -189,8 +194,8 @@ where
             if let Some(peers) = progress.peers {
                 watch.peer_states(peers);
             }
-            if let Some(settled) = progress.settled {
-                watch.lookup_settled(settled);
+            if let Some(lookup) = progress.lookup {
+                watch.lookup_progress(lookup);
             }
             yield_once().await;
         }
@@ -222,18 +227,23 @@ impl RoundOutcome {
 #[derive(Debug, Default)]
 pub(super) struct LoadProgress {
     pub(super) peers: Option<Vec<PeerState>>,
-    pub(super) settled: Option<Settlement>,
+    pub(super) lookup: Option<LookupProgress>,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Settlement {
-    stamp: Stamp,
-    peers: Vec<LookupPeer>,
+pub(crate) enum LookupProgress {
+    Searching(Stamp),
+    Settled {
+        stamp: Stamp,
+        peers: Vec<LookupPeer>,
+    },
 }
 
-impl Settlement {
+impl LookupProgress {
     pub(crate) fn valid(&self) -> bool {
-        self.stamp.valid()
+        match self {
+            Self::Searching(stamp) | Self::Settled { stamp, .. } => stamp.valid(),
+        }
     }
 }
 
@@ -324,7 +334,7 @@ where
     let rounds = FuturesUnordered::new();
     futures::stream::unfold(
         (snapshot, sync, known, rounds, None, None),
-        move |(snapshot, sync, mut known, mut rounds, mut last, mut last_settled)| {
+        move |(snapshot, sync, mut known, mut rounds, mut last, mut last_lookup)| {
             let startup = startup.clone();
             async move {
                 let mut completed: Option<(Arc<Key>, Result<RoundOutcome, LoadError>)> = None;
@@ -380,7 +390,7 @@ where
                                 Err(error) => {
                                     return Some((
                                         Err(error),
-                                        (snapshot, sync, known, rounds, last, last_settled),
+                                        (snapshot, sync, known, rounds, last, last_lookup),
                                     ));
                                 }
                             }
@@ -391,21 +401,28 @@ where
                         last = Some(peers.clone());
                         progress.peers = Some(peers);
                     }
-                    if stamp.idle
-                        && stamp.valid()
-                        && last_settled != Some(stamp.revision)
-                        && known.iter().all(|generation| generation.outcome.is_some())
-                    {
-                        last_settled = Some(stamp.revision);
-                        progress.settled = Some(Settlement {
-                            stamp,
-                            peers: settled_peers(&known),
-                        });
+                    if stamp.valid() {
+                        let idle = stamp.idle
+                            && known.iter().all(|generation| generation.outcome.is_some());
+                        // A previous notification may have been discarded after
+                        // a generation change, even if the state is the same.
+                        let key = (stamp.revision, idle);
+                        if last_lookup != Some(key) {
+                            last_lookup = Some(key);
+                            progress.lookup = Some(if idle {
+                                LookupProgress::Settled {
+                                    stamp,
+                                    peers: settled_peers(&known),
+                                }
+                            } else {
+                                LookupProgress::Searching(stamp)
+                            });
+                        }
                     }
-                    if progress.peers.is_some() || progress.settled.is_some() {
+                    if progress.peers.is_some() || progress.lookup.is_some() {
                         return Some((
                             Ok(progress),
-                            (snapshot, sync, known, rounds, last, last_settled),
+                            (snapshot, sync, known, rounds, last, last_lookup),
                         ));
                     }
                     if rounds.is_empty() {

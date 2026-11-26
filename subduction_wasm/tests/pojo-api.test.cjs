@@ -154,7 +154,7 @@ test('flush, delete and close capture a valid call even while its signer is stal
     } finally { release(); watch.close(); }
 });
 
-test('watches report ordered local, settled, and ready lookup markers with plain values', async t => {
+test('watches report lookup searching, settlement, and readiness', async t => {
     const n = node(t);
     const finish = n.beginFirstConnectionAttempt();
     const watch = n.loadAndWatch(id(1));
@@ -162,10 +162,16 @@ test('watches report ordered local, settled, and ready lookup markers with plain
         assert.deepEqual((await watch.next()).value, { type: 'storageChecked' });
         assert.deepEqual((await watch.next()).value, { type: 'lookupLocal', heads: [] });
         assert.deepEqual((await watch.next()).value, { type: 'peerStates', peers: [] });
+        assert.deepEqual((await deadline(watch.next())).value, { type: 'lookupSearching' });
         finish(); finish();
         const settled = (await deadline(watch.next())).value;
         plain(settled);
         assert.deepEqual(settled, { type: 'lookupSettled', heads: [], peers: [] });
+        const finishLater = n.beginFirstConnectionAttempt();
+        try {
+            assert.deepEqual((await deadline(watch.next())).value, { type: 'lookupSearching' });
+        } finally { finishLater(); }
+        assert.deepEqual((await deadline(watch.next())).value, settled);
         await n.add(id(1), { commits: [input()] });
         assert.equal((await deadline(watch.next())).value.type, 'commit');
         assert.deepEqual((await deadline(watch.next())).value, { type: 'lookupReady', heads: [id(2)] });

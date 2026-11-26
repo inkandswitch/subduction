@@ -50,6 +50,8 @@ export type WatchEvent =
     | { type: "rescanRequired" }
     | { type: "lookupLocal"; heads: CommitId[] }
     | { type: "lookupReady"; heads: CommitId[] }
+    /** Known work is still pursuing history, possibly after an earlier settlement. */
+    | { type: "lookupSearching" }
     /** Empty is not proof of absence. The watch remains live. */
     | { type: "lookupSettled"; heads: CommitId[]; peers: LookupPeer[] }
     | { type: "remoteHeads"; peerId: PeerId; heads: CommitId[] }
@@ -344,8 +346,9 @@ fn iterator_result(event: Option<WatchEvent>) -> Result<JsValue, JsValue> {
             }
             WatchEvent::Lookup(lookup) => {
                 let (kind, heads) = match lookup {
-                    Lookup::Local { heads } => ("lookupLocal", heads),
-                    Lookup::Ready { heads } => ("lookupReady", heads),
+                    Lookup::Local { heads } => ("lookupLocal", Some(heads)),
+                    Lookup::Ready { heads } => ("lookupReady", Some(heads)),
+                    Lookup::Searching => ("lookupSearching", None),
                     Lookup::Settled { heads, peers } => {
                         let entries = js_sys::Array::new();
                         for peer in peers {
@@ -361,14 +364,16 @@ fn iterator_result(event: Option<WatchEvent>) -> Result<JsValue, JsValue> {
                             ]));
                         }
                         set(&value, "peers", &entries)?;
-                        ("lookupSettled", heads)
+                        ("lookupSettled", Some(heads))
                     }
                 };
-                let heads: js_sys::Array = heads
-                    .into_iter()
-                    .map(|head| JsValue::from(pojo::hex(head.as_bytes())))
-                    .collect();
-                set(&value, "heads", &heads)?;
+                if let Some(heads) = heads {
+                    let heads: js_sys::Array = heads
+                        .into_iter()
+                        .map(|head| JsValue::from(pojo::hex(head.as_bytes())))
+                        .collect();
+                    set(&value, "heads", &heads)?;
+                }
                 kind
             }
             WatchEvent::RescanRequired => "rescanRequired",
