@@ -129,9 +129,11 @@ consumer responsibilities.
 
 For document lookup, opt in with `loadAndWatch(id, { lookup: true })`.
 `lookupLocal` follows the initial scan; `lookupReady` supplies heads for
-history the stream has delivered. `lookupSettled` adds the outcomes from
-current peer generations. Submit configured dials before opening lookups. A pending startup or recovery
-window delays settlement, not delivery of available history. An empty result is not proof of absence, and the watch
+history the stream has delivered. `lookupSearching` means current work can still
+supply history; it can recur after a `lookupSettled` result if new work starts.
+`lookupSettled` adds the outcomes from current peer generations. Submit configured
+dials before opening lookups. A pending startup or recovery window delays settlement,
+not delivery of available history. An empty result is not proof of absence, and the watch
 continues delivering records. Once the application is ready, `stopLookup()`
 stops lookup markers without closing the watch.
 

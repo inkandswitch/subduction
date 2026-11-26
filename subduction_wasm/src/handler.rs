@@ -267,7 +267,9 @@ impl Handler<Local, WasmConn> for WasmComposedHandler {
     fn on_connection_ready(&self, peer: PeerId) -> Option<LocalBoxFuture<'_, ()>> {
         Some(Box::pin(async move {
             let ephemeral = self.ephemeral.clone();
-            self.spawner.spawn(Box::pin(async move { ephemeral.subscribe_peer(peer).await }));
+            self.spawner.spawn(Box::pin(
+                async move { ephemeral.subscribe_peer(peer).await },
+            ));
             if let Some(keyhive) = &self.keyhive.builtin
                 && let Err(error) = keyhive.add_peer(peer).await
             {

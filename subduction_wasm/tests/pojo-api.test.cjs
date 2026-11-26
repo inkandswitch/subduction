@@ -154,21 +154,27 @@ test('flush, delete and close capture a valid call even while its signer is stal
     } finally { release(); watch.close(); }
 });
 
-test('lookup opt-in reports ordered local and settled markers with plain values', async t => {
+test('lookup opt-in reports searching and settlement, and can search again', async t => {
     const n = node(t);
-    const dial = n.dial({ connect: () => new Promise(() => {}) }, {
+    const start = () => n.dial({ connect: () => new Promise(() => {}) }, {
         audience: { serviceName: 'test' }, settleAfterMilliseconds: 60_000,
     });
+    const dial = start();
     const watch = n.loadAndWatch(id(1), { lookup: true });
     try {
         assert.deepEqual((await watch.next()).value, { type: 'storageChecked' });
         assert.deepEqual((await watch.next()).value, { type: 'lookupLocal', heads: [] });
         assert.deepEqual((await watch.next()).value, { type: 'peerStates', peers: [] });
+        assert.deepEqual((await deadline(watch.next())).value, { type: 'lookupSearching' });
         await dial.close();
         const settled = (await deadline(watch.next())).value;
         plain(settled);
         assert.deepEqual(settled, { type: 'lookupSettled', heads: [], peers: [] });
-        watch.stopLookup();
+        const later = start();
+        try {
+            assert.deepEqual((await deadline(watch.next())).value, { type: 'lookupSearching' });
+            watch.stopLookup();
+        } finally { await later.close(); }
         await n.add(id(1), { commits: [input()] });
         assert.equal((await deadline(watch.next())).value.type, 'commit');
     } finally { await dial.close(); watch.close(); }
