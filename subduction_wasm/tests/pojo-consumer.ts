@@ -34,6 +34,7 @@ async function read() {
             case 'commit': case 'fragment': case 'storageChecked':
             case 'peerStates': case 'rescanRequired': break;
             case 'lookupLocal': case 'lookupReady': event.heads.map(h => h.toLowerCase()); break;
+            case 'lookupSearching': break;
             case 'lookupSettled': event.peers.map(p => p.outcome); break;
             case 'remoteHeads': event.peerId.toLowerCase(); break;
             case 'ephemeral': event.payload.slice(); break;

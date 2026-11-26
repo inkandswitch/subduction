@@ -92,8 +92,10 @@ consumer responsibilities.
 
 For document lookup, opt in with `loadAndWatch(id, { lookup: true })`.
 `lookupLocal` follows the initial scan; `lookupReady` supplies heads for
-history the stream has delivered. `lookupSettled` adds the outcomes from
-current peer generations. Hosts with startup connectors should call
+history the stream has delivered. `lookupSearching` means current work can
+still supply history; it can recur after a `lookupSettled` result if new work
+starts. `lookupSettled` adds the outcomes from current peer generations.
+Hosts with startup connectors should call
 `beginFirstConnectionAttempt()` for each expected attempt before opening
 lookups. Call each returned function after authenticated registration, failure,
 or cancellation. An empty result is not proof of absence, and the watch

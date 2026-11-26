@@ -116,6 +116,9 @@ pub enum Lookup {
         /// Heads of the delivered storage view.
         heads: Vec<CommitId>,
     },
+    /// Current lookup work is still pursuing history. It can resume after a
+    /// settled result when new attempts or connections arrive.
+    Searching,
     /// First attempts and all current connection generations have settled.
     /// An empty result is not proof of global absence. The watch stays live.
     Settled {
@@ -267,7 +270,11 @@ impl Stream for WatchStream {
                         || (!self.lookup_active.load(Ordering::Relaxed)
                             && matches!(
                                 &message.event,
-                                WatchEvent::Lookup(Lookup::Ready { .. } | Lookup::Settled { .. })
+                                WatchEvent::Lookup(
+                                    Lookup::Ready { .. }
+                                        | Lookup::Searching
+                                        | Lookup::Settled { .. }
+                                )
                             ))
                     {
                         continue;
