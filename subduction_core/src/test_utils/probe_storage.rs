@@ -1,8 +1,9 @@
 //! A [`MemoryStorage`] wrapper that can fail reads for chosen trees and
-//! counts blob-carrying loads.
+//! counts loads that return blobs, and the records they return.
 //!
-//! Lets tests reach the storage-error paths and check that a read that only
-//! needs metadata does not pull blob bytes.
+//! Lets tests reach the storage-error paths, check that a read that only
+//! needs metadata does not pull blob bytes, and check that a blob read loads
+//! only the records it needs.
 
 use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -23,12 +24,13 @@ use crate::storage::{
     traits::Storage,
 };
 
-/// Clones share the inner storage, the failing set, and the counter.
+/// Clones share the inner storage, the failing set, and the counters.
 #[derive(Debug, Clone, Default)]
 pub struct ProbeStorage {
     inner: MemoryStorage,
     failing: Arc<Mutex<BTreeSet<SedimentreeId>>>,
     blob_loads: Arc<AtomicUsize>,
+    blob_records: Arc<AtomicUsize>,
 }
 
 impl ProbeStorage {
@@ -39,6 +41,7 @@ impl ProbeStorage {
             inner,
             failing: Arc::default(),
             blob_loads: Arc::default(),
+            blob_records: Arc::default(),
         }
     }
 
@@ -52,10 +55,17 @@ impl ProbeStorage {
         self.failing().remove(&id);
     }
 
-    /// Number of loads so far that returned blob bytes.
+    /// Number of loads so far that can return blob bytes, including loads
+    /// that found nothing.
     #[must_use]
     pub fn blob_loads(&self) -> usize {
         self.blob_loads.load(Ordering::Relaxed)
+    }
+
+    /// Total number of records returned so far by loads that return blobs.
+    #[must_use]
+    pub fn blob_records(&self) -> usize {
+        self.blob_records.load(Ordering::Relaxed)
     }
 
     /// The set is only ever inserted into or removed from, so a panic while
@@ -72,8 +82,9 @@ impl ProbeStorage {
         }
     }
 
-    fn count_blob_load(&self) {
+    fn count_loaded(&self, records: usize) {
         self.blob_loads.fetch_add(1, Ordering::Relaxed);
+        self.blob_records.fetch_add(records, Ordering::Relaxed);
     }
 }
 
@@ -143,8 +154,9 @@ impl<Async: FutureForm> Storage<Async> for ProbeStorage {
     ) -> Async::Future<'_, Result<Vec<VerifiedMeta<LooseCommit>>, Self::Error>> {
         Async::from_future(async move {
             self.check(sedimentree_id)?;
-            self.count_blob_load();
-            Ok(Storage::<Async>::load_loose_commits(&self.inner, sedimentree_id).await?)
+            let loaded = Storage::<Async>::load_loose_commits(&self.inner, sedimentree_id).await?;
+            self.count_loaded(loaded.len());
+            Ok(loaded)
         })
     }
 
@@ -165,8 +177,10 @@ impl<Async: FutureForm> Storage<Async> for ProbeStorage {
     ) -> Async::Future<'_, Result<Option<VerifiedMeta<LooseCommit>>, Self::Error>> {
         Async::from_future(async move {
             self.check(sedimentree_id)?;
-            self.count_blob_load();
-            Ok(Storage::<Async>::load_loose_commit(&self.inner, sedimentree_id, commit_id).await?)
+            let loaded =
+                Storage::<Async>::load_loose_commit(&self.inner, sedimentree_id, commit_id).await?;
+            self.count_loaded(usize::from(loaded.is_some()));
+            Ok(loaded)
         })
     }
 
@@ -209,8 +223,10 @@ impl<Async: FutureForm> Storage<Async> for ProbeStorage {
     ) -> Async::Future<'_, Result<Option<VerifiedMeta<Fragment>>, Self::Error>> {
         Async::from_future(async move {
             self.check(sedimentree_id)?;
-            self.count_blob_load();
-            Ok(Storage::<Async>::load_fragment(&self.inner, sedimentree_id, fragment_head).await?)
+            let loaded =
+                Storage::<Async>::load_fragment(&self.inner, sedimentree_id, fragment_head).await?;
+            self.count_loaded(usize::from(loaded.is_some()));
+            Ok(loaded)
         })
     }
 
@@ -230,8 +246,9 @@ impl<Async: FutureForm> Storage<Async> for ProbeStorage {
     ) -> Async::Future<'_, Result<Vec<VerifiedMeta<Fragment>>, Self::Error>> {
         Async::from_future(async move {
             self.check(sedimentree_id)?;
-            self.count_blob_load();
-            Ok(Storage::<Async>::load_fragments(&self.inner, sedimentree_id).await?)
+            let loaded = Storage::<Async>::load_fragments(&self.inner, sedimentree_id).await?;
+            self.count_loaded(loaded.len());
+            Ok(loaded)
         })
     }
 
