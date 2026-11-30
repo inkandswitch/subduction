@@ -29,7 +29,10 @@ use crate::{
     minimized_tree_store::{Lookup, MinimizedTreeStore},
     peer::id::PeerId,
     policy::storage::StoragePolicy,
-    storage::{powerbox::StoragePowerbox, putter::Putter, state::cache::Resident, traits::Storage},
+    storage::{
+        fetcher::Fetcher, powerbox::StoragePowerbox, putter::Putter, state::cache::Resident,
+        traits::Storage,
+    },
 };
 use sedimentree_core::codec::{decode::Decode, encode::Encode};
 
@@ -448,6 +451,65 @@ pub(crate) async fn heads_or_hydrate<
     .await
 }
 
+/// Identifies a stored record of a tree by its kind and head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordHead {
+    Commit(CommitId),
+    Fragment(CommitId),
+}
+
+/// The record whose blob has `digest`, if the tree is resident and
+/// contains that record.
+///
+/// A tree that is not resident is not loaded, and a store error is
+/// treated as a miss. The tree is searched as it is, without minimizing it.
+pub(crate) async fn lookup_resident_record<Async, Store, Trees>(
+    sedimentrees: &Trees,
+    fetcher: &Fetcher<Async, Store>,
+    digest: Digest<Blob>,
+) -> Option<RecordHead>
+where
+    Async: FutureForm,
+    Store: Storage<Async>,
+    Trees: MinimizedTreeStore<Async>,
+{
+    let Resident::Hit(tree) = fetcher.coordination().lookup(sedimentrees).await else {
+        return None;
+    };
+    tree.loose_commits()
+        .find(|commit| commit.blob_meta().digest() == digest)
+        .map(|commit| RecordHead::Commit(commit.head()))
+        .or_else(|| {
+            tree.fragments()
+                .find(|fragment| fragment.summary().blob_meta().digest() == digest)
+                .map(|fragment| RecordHead::Fragment(fragment.head()))
+        })
+}
+
+/// The blob of `record` if the payload stored at its head has a blob with
+/// `digest`.
+///
+/// Under equivocation, storage can return a different payload with the same
+/// head, so the loaded payload's digest is checked.
+pub(crate) async fn load_record_blob<Async: FutureForm, Store: Storage<Async>>(
+    fetcher: &Fetcher<Async, Store>,
+    record: RecordHead,
+    digest: Digest<Blob>,
+) -> Result<Option<Blob>, Store::Error> {
+    Ok(match record {
+        RecordHead::Commit(head) => fetcher
+            .load_loose_commit(head)
+            .await?
+            .filter(|verified| verified.payload().blob_meta().digest() == digest)
+            .map(|verified| verified.into_parts().1),
+        RecordHead::Fragment(head) => fetcher
+            .load_fragment(head)
+            .await?
+            .filter(|verified| verified.payload().summary().blob_meta().digest() == digest)
+            .map(|verified| verified.into_parts().1),
+    })
+}
+
 /// Reconstruct a sedimentree's full history directly from storage.
 ///
 /// Returns `Ok(None)` if storage holds no commits and no fragments for `id`
@@ -570,31 +632,24 @@ impl Count {
 
 /// Look up a blob from local storage by its digest.
 ///
-/// Searches through both loose commits and fragments for the given
-/// sedimentree, returning the first blob whose digest matches. Matching is
-/// by blob *content digest*, so it returns the correct blob even under
-/// Byzantine equivocation (two payloads sharing a head but carrying
-/// different blobs).
-pub(crate) async fn get_blob<
-    Async: FutureForm,
-    Store: Storage<Async>,
-    Auth: StoragePolicy<Async>,
->(
-    storage: &StoragePowerbox<Store, Auth, Async>,
-    id: SedimentreeId,
+/// Loads every stored loose commit with its blob and returns the first blob
+/// with `digest`. Only if no commit matches does it load every fragment with
+/// its blob. Matching is by blob content digest, so the right blob is found
+/// even under equivocation (two payloads with the same head but different
+/// blobs).
+pub(crate) async fn get_blob<Async: FutureForm, Store: Storage<Async>>(
+    fetcher: &Fetcher<Async, Store>,
     digest: Digest<Blob>,
 ) -> Result<Option<Blob>, Store::Error> {
-    let local_access = storage.local_fetcher(id);
-
-    for verified in local_access.load_loose_commits().await? {
+    for verified in fetcher.load_loose_commits().await? {
         if verified.payload().blob_meta().digest() == digest {
-            return Ok(Some(verified.blob().clone()));
+            return Ok(Some(verified.into_parts().1));
         }
     }
 
-    for verified in local_access.load_fragments().await? {
+    for verified in fetcher.load_fragments().await? {
         if verified.payload().summary().blob_meta().digest() == digest {
-            return Ok(Some(verified.blob().clone()));
+            return Ok(Some(verified.into_parts().1));
         }
     }
 

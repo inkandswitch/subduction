@@ -1062,6 +1062,17 @@ where
 
     /// Get a blob from local storage by its digest.
     ///
+    /// If the tree is in the cache and has a record with this blob digest,
+    /// only that record is loaded. Otherwise, or if storage returns a
+    /// different payload for that record's head, the stored loose commits
+    /// are loaded with their blobs and searched, and then the fragments if no
+    /// commit matches. That search also finds records that minimization
+    /// removed. It does not load the tree into the cache.
+    ///
+    /// To look up many blobs of one tree, first load the tree into the
+    /// cache, e.g., with [`get_commits`](Self::get_commits), so that each
+    /// lookup loads one record.
+    ///
     /// # Returns
     ///
     /// * `Ok(Some(blob))` if the blob was found locally.
@@ -1076,7 +1087,15 @@ where
         digest: Digest<Blob>,
     ) -> Result<Option<Blob>, E::StorageError> {
         tracing::debug!(?id, ?digest, "Looking for blob");
-        ingest::get_blob(&self.storage, id, digest).await
+        let fetcher = self.storage.local_fetcher(id);
+        if let Some(record) =
+            ingest::lookup_resident_record(&self.minimized_tree_store, &fetcher, digest).await
+            && let Some(blob) = ingest::load_record_blob(&fetcher, record, digest).await?
+        {
+            return Ok(Some(blob));
+        }
+        // Otherwise search every stored record.
+        ingest::get_blob(&fetcher, digest).await
     }
 
     /// Read locally first, then sync and subscribe on every current and future
