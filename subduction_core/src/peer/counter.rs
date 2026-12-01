@@ -71,8 +71,8 @@ impl PeerCounter {
     /// Create a counter whose fresh per-peer entries start from `seed()`,
     /// evaluated once per peer at its first stamp.
     ///
-    /// Receivers reset their marks per connection, so no particular seed is
-    /// required; see the module docs.
+    /// Seed from a clock where one is available, so a restarted process
+    /// starts above anything its previous run sent; see the module docs.
     #[must_use]
     pub fn with_seed(seed: fn() -> u64) -> Self {
         Self(Arc::new(Inner {
@@ -151,7 +151,8 @@ pub fn wall_clock_seed() -> u64 {
             tracing::warn!(
                 error = %e,
                 "system clock is before the Unix epoch; send counters are \
-                 unseeded and may be dropped as stale by peers after restart"
+                 unseeded, so a report still in flight from this process's \
+                 previous run can override newer ones at peers"
             );
             0
         }
