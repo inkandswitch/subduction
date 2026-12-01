@@ -216,6 +216,13 @@ where
         })
     }
 
+    fn on_peer_connect(&self, peer: PeerId) -> Async::Future<'_, ()> {
+        Async::from_future(async move {
+            self.sync.on_peer_connect(peer).await;
+            self.ephemeral.on_peer_connect(peer).await;
+        })
+    }
+
     fn on_peer_disconnect(&self, peer: PeerId) -> Async::Future<'_, ()> {
         Async::from_future(async move {
             self.sync.on_peer_disconnect(peer).await;

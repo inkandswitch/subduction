@@ -508,11 +508,8 @@ impl<Sign, Sp, Store, Timer, Met, HeadsObserver, Trees>
     }
 
     /// Override the shared per-peer send counter. Defaults to an unseeded
-    /// counter (in-process monotonicity only).
-    ///
-    /// Embedders with a wall clock should pass
-    /// `PeerCounter::with_seed(wall_clock_seed)`; see the
-    /// `peer::counter` module docs for why.
+    /// counter, which is sufficient: receivers reset their per-peer state
+    /// on each new connection (see the `peer::counter` module docs).
     #[must_use]
     pub fn send_counter(mut self, counter: PeerCounter) -> Self {
         self.send_counter = Some(counter);

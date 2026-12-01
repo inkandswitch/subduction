@@ -56,6 +56,10 @@ impl Handler<Sendable, Conn> for CountingDisconnects {
         Box::pin(async move { self.inner.handle(conn, message).await })
     }
 
+    fn on_peer_connect(&self, peer: PeerId) -> BoxFuture<'_, ()> {
+        Box::pin(async move { self.inner.on_peer_connect(peer).await })
+    }
+
     fn on_peer_disconnect(&self, peer: PeerId) -> BoxFuture<'_, ()> {
         self.disconnects.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move { self.inner.on_peer_disconnect(peer).await })

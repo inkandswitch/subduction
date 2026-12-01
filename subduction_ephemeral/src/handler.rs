@@ -465,6 +465,10 @@ impl<Async: FutureForm, Conn, E, Clk, Sp> Handler<Async, Conn>
         })
     }
 
+    fn on_peer_connect(&self, _peer: PeerId) -> Async::Future<'_, ()> {
+        Async::from_future(async {})
+    }
+
     fn on_peer_disconnect(&self, peer: PeerId) -> Async::Future<'_, ()> {
         Async::from_future(async move {
             let mut subs = self.ephemeral_subscriptions.lock().await;

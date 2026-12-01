@@ -140,6 +140,9 @@ impl Handler<Sendable, Conn> for RejectMessages {
     ) -> BoxFuture<'a, Result<(), Self::HandlerError>> {
         Box::pin(async { Err(ListenError::TrySendError) })
     }
+    fn on_peer_connect(&self, _peer: PeerId) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
     fn on_peer_disconnect(&self, _peer: PeerId) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }

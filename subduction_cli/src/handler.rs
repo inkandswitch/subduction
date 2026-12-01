@@ -219,6 +219,13 @@ impl Handler<Sendable, CliConn> for CliHandler {
         })
     }
 
+    fn on_peer_connect(&self, peer: PeerId) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            Handler::<Sendable, CliConn>::on_peer_connect(&self.core, peer).await;
+            Handler::<Sendable, CliConn>::on_peer_connect(&self.keyhive, peer).await;
+        })
+    }
+
     fn on_peer_disconnect(&self, peer: PeerId) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             self.core.disconnect_core(peer).await;
@@ -246,6 +253,13 @@ impl Handler<Sendable, CliConn> for CliHandlerOpenPolicy {
                 // Keyhive disabled: drop inbound SUK messages.
                 CliWireMessage::Keyhive(_keyhive_msg) => Ok(()),
             }
+        })
+    }
+
+    fn on_peer_connect(&self, peer: PeerId) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            Handler::<Sendable, CliConn>::on_peer_connect(self.sync.as_ref(), peer).await;
+            Handler::<Sendable, CliConn>::on_peer_connect(&self.ephemeral, peer).await;
         })
     }
 

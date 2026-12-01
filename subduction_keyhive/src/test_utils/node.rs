@@ -507,6 +507,14 @@ impl<T: NodeTransport> Handler<Sendable, NodeConn<T>> for NodeHandler<T> {
         .boxed()
     }
 
+    fn on_peer_connect(&self, peer: PeerId) -> BoxFuture<'_, ()> {
+        async move {
+            Handler::<Sendable, NodeConn<T>>::on_peer_connect(self.sync.as_ref(), peer).await;
+            Handler::<Sendable, NodeConn<T>>::on_peer_connect(&self.keyhive, peer).await;
+        }
+        .boxed()
+    }
+
     fn on_peer_disconnect(&self, peer: PeerId) -> BoxFuture<'_, ()> {
         async move {
             Handler::<Sendable, NodeConn<T>>::on_peer_disconnect(self.sync.as_ref(), peer).await;
