@@ -3,8 +3,6 @@
 //! out; and a panicking observer stops only its own task.
 //!
 //! [`Subduction::remote_heads`]: subduction_core::subduction::Subduction::remote_heads
-//!
-//! Regression guard for the builder silently discarding the observer.
 
 #![allow(clippy::expect_used, clippy::panic)]
 
@@ -65,7 +63,7 @@ async fn wait_until(mut predicate: impl FnMut() -> bool, failure: &str) {
 }
 
 #[tokio::test]
-async fn builder_observer_receives_heads_updates() -> TestResult {
+async fn observer_receives_heads_updates() -> TestResult {
     let observer = RecordingObserver::default();
 
     let (subduction, _handler, listener_fut, actor_fut) = SubductionBuilder::new()

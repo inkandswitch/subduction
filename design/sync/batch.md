@@ -24,8 +24,8 @@ sequenceDiagram
     Note right of B: Gather missing data
 
     B->>A: BatchSyncResponse { diff, requesting, responder_heads }
-    Note left of A: Store received data
     Note left of A: Notify heads observer (only on change)
+    Note left of A: Store received data
 
     A-->>B: LooseCommit / Fragment { sender_heads }
     Note right of B: Verify, authorize, store
