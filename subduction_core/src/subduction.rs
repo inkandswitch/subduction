@@ -718,7 +718,7 @@ where
         let peers_torn_down: Set<PeerId> = all_conns.iter().map(Authenticated::peer_id).collect();
 
         Self::cancel_detached_muxes(removed_muxes).await;
-        // Send counters survive on purpose; see `teardown_peer`.
+        // Send counters survive on purpose; see `PeerCounter`.
 
         // Proactive teardown is still a disconnect; see `teardown_peer`. Skip
         // a peer that reconnected while we were draining.
@@ -1035,9 +1035,7 @@ where
             gone
         };
 
-        // The send counter is deliberately not cleared: receivers keep a
-        // never-reset high-water mark, so a restarted sequence would be
-        // dropped as stale.
+        // The send counter is deliberately not cleared; see `PeerCounter`.
 
         // Every disconnect path ends here, so this is where handlers hear of
         // it. Skip a peer that reconnected meanwhile, and call after the lock,
