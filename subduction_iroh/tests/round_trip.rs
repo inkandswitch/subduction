@@ -33,7 +33,10 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+    },
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -100,8 +103,12 @@ fn spawn_subduction(sig: &MemorySigner, discovery_id: Option<DiscoveryId>) -> Te
         builder = builder.discovery_id(id);
     }
 
-    let (subduction, _handler, listener_fut, manager_fut) =
-        builder.build::<Sendable, MessageTransport<IrohTransport>>();
+    let Built {
+        subduction,
+        listener: listener_fut,
+        manager: manager_fut,
+        ..
+    } = builder.build::<Sendable, MessageTransport<IrohTransport>>();
 
     tokio::spawn(listener_fut);
     tokio::spawn(manager_fut);

@@ -19,7 +19,7 @@ use subduction_core::{
     peer::{counter::PeerCounter, id::PeerId},
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::builder::SubductionBuilder,
+    subduction::builder::{Built, Composed, SubductionBuilder},
 };
 use testresult::TestResult;
 
@@ -32,7 +32,12 @@ const fn seed() -> u64 {
 /// seed.
 #[tokio::test]
 async fn injected_send_counter_is_used_and_shared() -> TestResult {
-    let (subduction, handler, _listener_fut, _actor_fut) = SubductionBuilder::new()
+    let Built {
+        subduction,
+        listener: _listener_fut,
+        manager: _actor_fut,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TestSpawn)
@@ -52,7 +57,7 @@ async fn injected_send_counter_is_used_and_shared() -> TestResult {
     // …and the handler continues the *same* sequence (shared instance,
     // not merely an identically-seeded copy).
     assert_eq!(
-        handler.send_counter().next(peer).await,
+        subduction.handler().send_counter().next(peer).await,
         5_002,
         "the handler must share the injected counter with Subduction"
     );
@@ -64,7 +69,17 @@ async fn injected_send_counter_is_used_and_shared() -> TestResult {
 /// counter wiring; guard it independently of `build()`.
 #[tokio::test]
 async fn injected_send_counter_flows_through_build_composed() -> TestResult {
-    let (subduction, _listener_fut, _actor_fut, sync_handler) = SubductionBuilder::new()
+    let Composed {
+        built:
+            Built {
+                subduction,
+                listener: _listener_fut,
+                manager: _actor_fut,
+                ..
+            },
+        custom: sync_handler,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TestSpawn)
@@ -95,20 +110,32 @@ async fn injected_send_counter_flows_through_build_composed() -> TestResult {
 #[tokio::test]
 async fn injected_send_counter_flows_through_build_with_handler() -> TestResult {
     // Any pre-built handler will do; borrow one from a throwaway build().
-    let (_sd, handler, _l, _m) = SubductionBuilder::new()
+    let Built {
+        subduction: throwaway,
+        listener: _l,
+        manager: _m,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TestSpawn)
         .timer(InstantTimeout)
         .build::<Sendable, ChannelMockConnection<SyncMessage>>();
 
-    let (subduction, _listener_fut, _actor_fut) = SubductionBuilder::new()
+    let Built {
+        subduction,
+        listener: _listener_fut,
+        manager: _actor_fut,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TestSpawn)
         .timer(InstantTimeout)
         .send_counter(PeerCounter::with_seed(seed))
-        .build_with_handler::<Sendable, ChannelMockConnection<SyncMessage>, _>(handler);
+        .build_with_handler::<Sendable, ChannelMockConnection<SyncMessage>, _>(Arc::clone(
+            throwaway.handler(),
+        ));
 
     let peer = PeerId::new([1u8; 32]);
     assert_eq!(

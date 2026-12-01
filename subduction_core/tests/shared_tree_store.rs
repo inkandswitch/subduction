@@ -22,7 +22,10 @@ use subduction_core::{
     },
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+    },
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use testresult::TestResult;
@@ -50,7 +53,12 @@ fn shared_node(
     trees: &SharedMemoryMinimizedTreeStore,
     seed: u8,
 ) -> Node<SharedMemoryMinimizedTreeStore> {
-    let (node, _handler, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: node,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(MemorySigner::from_bytes(&[seed; 32]))
         .storage(storage.clone(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
@@ -63,7 +71,12 @@ fn shared_node(
 }
 
 fn local_node(storage: &MemoryStorage, seed: u8) -> Node<MemoryMinimizedTreeStore> {
-    let (node, _handler, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: node,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(MemorySigner::from_bytes(&[seed; 32]))
         .storage(storage.clone(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)

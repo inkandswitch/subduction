@@ -43,7 +43,10 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+    },
     timeout::call::CallTimeout,
     timestamp::TimestampSeconds,
     transport::message::MessageTransport,
@@ -433,7 +436,12 @@ impl Server {
     /// Connect a keyhive-free client with signing key `[seed; 32]`.
     async fn connect_open(&self, seed: u8) -> TestResult<(OpenClient, PeerId)> {
         let signer = MemorySigner::from_bytes(&[seed; 32]);
-        let (client, _handler, listener, manager) = SubductionBuilder::new()
+        let Built {
+            subduction: client,
+            listener,
+            manager,
+            ..
+        } = SubductionBuilder::new()
             .signer(signer.clone())
             .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
             .spawner(TokioSpawn)

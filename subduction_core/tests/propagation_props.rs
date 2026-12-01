@@ -20,7 +20,6 @@ use std::{
 use future_form::Sendable;
 use sedimentree_core::{
     blob::{Blob, BlobMeta},
-    depth::CountLeadingZeroBytes,
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
 };
@@ -30,12 +29,13 @@ use subduction_core::{
         message::{RequestedData, SyncDiff, SyncMessage},
         test_utils::{ChannelMockConnection, InstantTimeout, TokioSpawn},
     },
-    effects::config::Config,
-    handler::sync::SyncHandler,
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder, upstream_peers},
+    subduction::{
+        builder::{Built, SubductionBuilder},
+        upstream_peers,
+    },
     test_utils::subscribe_request,
 };
 use subduction_crypto::{signed::Signed, signer::memory::MemorySigner};
@@ -75,18 +75,6 @@ fn prop_upstream_peers_is_dialed_minus_originator() {
 }
 
 type Conn = ChannelMockConnection<SyncMessage>;
-
-type Cfg = Config<MemoryStorage, OpenPolicy, MemorySigner, InstantTimeout, TokioSpawn>;
-
-type Node = Arc<
-    Subduction<
-        'static,
-        Sendable,
-        Cfg,
-        Conn,
-        SyncHandler<Sendable, Cfg, Conn, CountLeadingZeroBytes>,
-    >,
->;
 
 fn signed_commit(id: SedimentreeId, head: u8) -> (Signed<LooseCommit>, Blob) {
     let blob = Blob::new(vec![head; 8]);
@@ -133,7 +121,12 @@ fn prop_ingest_pushes_each_new_head_once() {
                 .count();
 
             rt.block_on(async {
-                let (node, _h, listener, manager): (Node, _, _, _) = SubductionBuilder::new()
+                let Built {
+                    subduction: node,
+                    listener,
+                    manager,
+                    ..
+                } = SubductionBuilder::new()
                     .signer(MemorySigner::from_bytes(&[3u8; 32]))
                     .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
                     .spawner(TokioSpawn)

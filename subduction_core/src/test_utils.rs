@@ -48,7 +48,10 @@ use crate::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+    },
     timeout::Timeout,
     transport::message::MessageTransport,
 };
@@ -155,7 +158,12 @@ where
     let signer = make_signer(seed);
     let peer = PeerId::from(signer.verifying_key());
 
-    let (node, _handler, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: node,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(signer)
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)

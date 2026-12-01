@@ -30,7 +30,10 @@ use crate::{
     policy::open::OpenPolicy,
     spawn::Spawn,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+    },
     transport::Transport,
 };
 
@@ -804,7 +807,12 @@ pub fn new_test_subduction() -> (
     impl core::future::Future<Output = Result<(), futures::future::Aborted>>,
     impl core::future::Future<Output = Result<(), futures::future::Aborted>>,
 ) {
-    let (sd, _handler, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: sd,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)

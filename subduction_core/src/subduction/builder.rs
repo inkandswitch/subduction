@@ -28,9 +28,9 @@
 //! # Example
 //!
 //! ```ignore
-//! use subduction_core::subduction::builder::SubductionBuilder;
+//! use subduction_core::subduction::builder::{Built, SubductionBuilder};
 //!
-//! let (subduction, handler, listener, manager) = SubductionBuilder::new()
+//! let Built { subduction, listener, manager, .. } = SubductionBuilder::new()
 //!     .signer(signer)
 //!     .storage(my_storage, Arc::new(policy))
 //!     .spawner(TokioSpawn)
@@ -68,6 +68,7 @@
 use alloc::sync::Arc;
 use async_lock::Mutex;
 use core::time::Duration;
+use future_form::FutureForm;
 use sedimentree_core::{
     collections::{Map, Set},
     depth::{CountLeadingZeroBytes, DepthMetric},
@@ -79,6 +80,7 @@ use crate::{
     connection::{
         Connection,
         managed::{ManagedCall, ManagedConnection},
+        manager::ManagerFuture,
         message::SyncMessage,
     },
     effects::config::Config,
@@ -479,11 +481,9 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees>
 {
     /// Build a [`Subduction`] instance with the default [`SyncHandler`].
     ///
-    /// The handler is auto-constructed from the shared state and
-    /// returned alongside the `Subduction` instance for use with
-    /// [`Subduction::listen`].
-    ///
-    /// Returns `(subduction, handler, listener_future, manager_future)`.
+    /// The handler is auto-constructed from the shared state; reach it with
+    /// [`Subduction::handler`]. Returns the node and the futures that run it;
+    /// see [`Built`].
     ///
     /// To follow remote peers' heads, read [`Subduction::remote_heads`], or
     /// drive an async observer from it on its own task:
@@ -501,7 +501,7 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees>
     /// # Example
     ///
     /// ```ignore
-    /// let (sd, handler, listener, manager) = SubductionBuilder::new()
+    /// let Built { subduction, listener, manager, .. } = SubductionBuilder::new()
     ///     .signer(signer)
     ///     .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
     ///     .spawner(TokioSpawn)
@@ -511,33 +511,18 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees>
     #[allow(clippy::type_complexity)]
     pub fn build<'a, Async, Conn>(
         self,
-    ) -> (
-        Arc<
-            Subduction<
-                'a,
-                Async,
-                Config<Store, Policy, Sign, Timer, Sp, Trees>,
-                Conn,
-                SyncHandler<
-                    Async,
-                    Config<Store, Policy, Sign, Timer, Sp, Trees>,
-                    Conn,
-                    Metric,
-                >,
-                Metric,
-            >,
+    ) -> Built<
+        'a,
+        Async,
+        Subduction<
+            'a,
+            Async,
+            Config<Store, Policy, Sign, Timer, Sp, Trees>,
+            Conn,
+            SyncHandler<Async, Config<Store, Policy, Sign, Timer, Sp, Trees>, Conn, Metric>,
+            Metric,
         >,
-        Arc<
-            SyncHandler<
-                Async,
-                Config<Store, Policy, Sign, Timer, Sp, Trees>,
-                Conn,
-                Metric,
-            >,
-        >,
-        ListenerFuture<'a, Async>,
-        crate::connection::manager::ManagerFuture<Async>,
-    )
+    >
     where
         Async: SubductionFutureForm<'a, Conn, SyncMessage> + 'static,
         Async: NodeTasks<
@@ -610,8 +595,8 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees>
 
         let send_counter = handler.send_counter().clone();
 
-        let (sd, listener, manager) = Subduction::new(
-            handler.clone(),
+        let (subduction, listener, manager) = Subduction::new(
+            handler,
             self.discovery_id,
             self.signer,
             minimized_tree_store,
@@ -627,7 +612,11 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees>
             self.spawner,
         );
 
-        (sd, handler, listener, manager)
+        Built {
+            subduction,
+            listener,
+            manager,
+        }
     }
 }
 
@@ -638,8 +627,6 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees>
     ///
     /// Use this when replacing the default [`SyncHandler`] with a
     /// custom handler implementation.
-    ///
-    /// Returns `(subduction, listener_future, manager_future)`.
     ///
     /// The [`PeerCounter`] passed via [`send_counter`](Self::send_counter)
     /// (or a fresh default) is used for `Subduction`. If your custom
@@ -656,7 +643,7 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees>
     /// ```ignore
     /// let handler = Arc::new(MyCustomHandler::new(/* ... */));
     ///
-    /// let (sd, listener, manager) = SubductionBuilder::new()
+    /// let Built { subduction, listener, manager, .. } = SubductionBuilder::new()
     ///     .signer(signer)
     ///     .storage(my_storage, Arc::new(policy))
     ///     .spawner(TokioSpawn)
@@ -667,13 +654,11 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees>
     pub fn build_with_handler<'a, Async, Conn, Hdl>(
         self,
         handler: Arc<Hdl>,
-    ) -> (
-        Arc<
-            Subduction<'a, Async, Config<Store, Policy, Sign, Timer, Sp, Trees>, Conn, Hdl, Metric>,
-        >,
-        ListenerFuture<'a, Async>,
-        crate::connection::manager::ManagerFuture<Async>,
-    )
+    ) -> Built<
+        'a,
+        Async,
+        Subduction<'a, Async, Config<Store, Policy, Sign, Timer, Sp, Trees>, Conn, Hdl, Metric>,
+    >
     where
         Async: SubductionFutureForm<'a, Conn, Hdl::Message> + 'static,
         Async: NodeTasks<
@@ -715,7 +700,7 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees>
             minimized_tree_store.clone(),
             self.spawner.clone(),
         );
-        Subduction::new(
+        let (subduction, listener, manager) = Subduction::new(
             handler,
             self.discovery_id,
             self.signer,
@@ -730,7 +715,13 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees>
                 .unwrap_or(DEFAULT_ROUNDTRIP_TIMEOUT),
             self.depth_metric,
             self.spawner,
-        )
+        );
+
+        Built {
+            subduction,
+            listener,
+            manager,
+        }
     }
 }
 
@@ -744,14 +735,15 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees>
     /// the `compose` closure. This lets you wrap the `SyncHandler` in a
     /// composed handler that also handles other message types.
     ///
-    /// The closure returns `(Arc<Hdl>, X)` where `X` is any extra data
+    /// The closure returns `(Arc<Hdl>, X)` where `X` is any other value
     /// the caller wants to extract from the composition step (e.g.,
-    /// an [`EphemeralHandler`] that shares the same `connections` map).
+    /// an [`EphemeralHandler`] that shares the same `connections` map);
+    /// it comes back as [`Composed::custom`].
     ///
     /// # Example
     ///
     /// ```ignore
-    /// let (sd, listener, manager, ephemeral) = SubductionBuilder::new()
+    /// let Composed { built, custom: ephemeral, .. } = SubductionBuilder::new()
     ///     .signer(signer)
     ///     .storage(my_storage, Arc::new(policy))
     ///     .spawner(TokioSpawn)
@@ -759,6 +751,7 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees>
     ///         let eph = EphemeralHandler::new(sync_handler.connections(), ...);
     ///         (Arc::new(MyComposedHandler { sync: sync_handler, ... }), eph)
     ///     });
+    /// let Built { subduction, listener, manager, .. } = built;
     /// ```
     #[allow(clippy::type_complexity)]
     pub fn build_composed<'a, Async, Conn, Hdl, X>(
@@ -773,14 +766,12 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees>
                 >,
             >,
         ) -> (Arc<Hdl>, X),
-    ) -> (
-        Arc<
-            Subduction<'a, Async, Config<Store, Policy, Sign, Timer, Sp, Trees>, Conn, Hdl, Metric>,
-        >,
-        ListenerFuture<'a, Async>,
-        crate::connection::manager::ManagerFuture<Async>,
+    ) -> Composed<
+        'a,
+        Async,
+        Subduction<'a, Async, Config<Store, Policy, Sign, Timer, Sp, Trees>, Conn, Hdl, Metric>,
         X,
-    )
+    >
     where
         Async: SubductionFutureForm<'a, Conn, Hdl::Message> + 'static,
         Async: NodeTasks<
@@ -854,7 +845,7 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees>
         let sync_handler = Arc::new(sync_handler);
 
         let send_counter = sync_handler.send_counter().clone();
-        let (handler, extra) = compose(sync_handler);
+        let (handler, custom) = compose(sync_handler);
 
         let (subduction, listener, manager) = Subduction::new(
             handler,
@@ -873,6 +864,75 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees>
             self.spawner,
         );
 
-        (subduction, listener, manager, extra)
+        Composed {
+            built: Built {
+                subduction,
+                listener,
+                manager,
+            },
+            custom,
+        }
+    }
+}
+
+/// What [`SubductionBuilder`] builds: the node, plus the two futures that run
+/// it.
+///
+/// Nothing happens until `listener` and `manager` are both spawned (or
+/// otherwise polled); the node's methods can be called before that. The
+/// node's handler is available from [`Subduction::handler`].
+///
+/// Destructure with `..`, so fields added later do not break callers:
+///
+/// ```ignore
+/// let Built { subduction, listener, manager, .. } = builder.build::<Sendable, Conn>();
+/// tokio::spawn(listener);
+/// tokio::spawn(manager);
+/// ```
+#[must_use = "spawn `listener` and `manager`; the node does nothing until both run"]
+#[non_exhaustive]
+pub struct Built<'a, Async: FutureForm, Node> {
+    /// The node.
+    pub subduction: Arc<Node>,
+
+    /// Dispatches inbound messages. Spawn it; abort it (or call
+    /// `Subduction::shutdown`) to stop.
+    pub listener: ListenerFuture<'a, Async>,
+
+    /// Runs the connection manager. Spawn it alongside `listener`.
+    pub manager: ManagerFuture<Async>,
+}
+
+impl<Async: FutureForm, Node> core::fmt::Debug for Built<'_, Async, Node> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Built")
+            .field("listener", &self.listener)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What [`build_composed`](SubductionBuilder::build_composed) builds: a
+/// [`Built`], plus whatever the composing closure returned alongside its
+/// handler.
+///
+/// ```ignore
+/// let Composed { built, custom: ephemeral, .. } = builder.build_composed::<Sendable, Conn, _, _>(compose);
+/// let Built { subduction, listener, manager, .. } = built;
+/// ```
+#[must_use = "spawn `built.listener` and `built.manager`; the node does nothing until both run"]
+#[non_exhaustive]
+pub struct Composed<'a, Async: FutureForm, Node, X> {
+    /// The node and the futures that run it.
+    pub built: Built<'a, Async, Node>,
+
+    /// The second value returned by the composing closure.
+    pub custom: X,
+}
+
+impl<Async: FutureForm, Node, X> core::fmt::Debug for Composed<'_, Async, Node, X> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Composed")
+            .field("built", &self.built)
+            .finish_non_exhaustive()
     }
 }

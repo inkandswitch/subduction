@@ -43,7 +43,10 @@ use subduction_core::{
         RunRemoteHeadsObserver,
     },
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+    },
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -180,7 +183,12 @@ where
     <P as StoragePolicy<Sendable>>::FetchDisallowed: Send + Sync + 'static,
     <P as ConnectionPolicy<Sendable>>::ConnectionDisallowed: Send + Sync + 'static,
 {
-    let (sd, handler, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: sd,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(signer(seed))
         .storage(MemoryStorage::new(), Arc::new(policy))
         .spawner(TokioSpawn)
@@ -190,6 +198,7 @@ where
 
     tokio::spawn(listener);
     tokio::spawn(manager);
+    let handler = Arc::clone(sd.handler());
     (sd, handler)
 }
 
@@ -284,7 +293,12 @@ async fn settled(calls: &AtomicUsize) -> usize {
 async fn syncing_observer_reenters_and_quiesces() -> TestResult {
     let calls = Arc::new(AtomicUsize::new(0));
     let slot = Arc::new(OnceLock::new());
-    let (a, _handler, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: a,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(signer(41))
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)

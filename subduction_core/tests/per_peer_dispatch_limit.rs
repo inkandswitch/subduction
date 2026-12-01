@@ -32,7 +32,7 @@ use subduction_core::{
     policy::open::OpenPolicy,
     remote_heads::{RemoteHeads, RemoteHeadsNotifier, RemoteHeadsStream},
     storage::memory::MemoryStorage,
-    subduction::builder::SubductionBuilder,
+    subduction::builder::{Built, Composed, SubductionBuilder},
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use testresult::TestResult;
@@ -159,7 +159,16 @@ async fn saturated_peer_does_not_starve_another_peer() -> TestResult {
     let entered_for_handler = Arc::clone(&entered_slow);
     let fast_for_handler = Arc::clone(&fast_handled);
 
-    let (sd, listener, manager, ()) = SubductionBuilder::new()
+    let Composed {
+        built:
+            Built {
+                subduction: sd,
+                listener,
+                manager,
+                ..
+            },
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)

@@ -505,6 +505,18 @@ where
         self.handler.subscribe_remote_heads()
     }
 
+    /// The handler that dispatches this node's inbound messages.
+    ///
+    /// For [`SubductionBuilder::build`] this is the default [`SyncHandler`];
+    /// otherwise, the one passed in or composed.
+    ///
+    /// [`SubductionBuilder::build`]: builder::SubductionBuilder::build
+    /// [`SyncHandler`]: crate::handler::sync::SyncHandler
+    #[must_use]
+    pub const fn handler(&self) -> &Arc<Hdl> {
+        &self.handler
+    }
+
     /// Returns a reference to the nonce cache for replay protection.
     #[must_use]
     pub fn nonce_cache(&self) -> &NonceCache {
@@ -4246,7 +4258,12 @@ mod tests {
     async fn failure_cleanup_handoff_survives_cancellation() -> TestResult {
         use crate::connection::test_utils::MockConnection;
         let spawner = RecordingSpawn::default();
-        let (node, _handler, _listener, _manager) = builder::SubductionBuilder::new()
+        let builder::Built {
+            subduction: node,
+            listener: _listener,
+            manager: _manager,
+            ..
+        } = builder::SubductionBuilder::new()
             .signer(test_signer())
             .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
             .spawner(spawner.clone())

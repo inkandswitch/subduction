@@ -34,7 +34,11 @@ use subduction_core::{
     },
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
     storage::traits::Storage,
-    subduction::{Subduction, builder::SubductionBuilder, error::AddConnectionError},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+        error::AddConnectionError,
+    },
     timestamp::TimestampSeconds,
     transport::message::MessageTransport,
 };
@@ -485,8 +489,12 @@ where
             builder = builder.discovery_id(id);
         }
 
-        let (subduction, _handler, listener_fut, manager_fut) =
-            builder.build::<Sendable, MessageTransport<UnifiedWebSocket>>();
+        let Built {
+            subduction,
+            listener: listener_fut,
+            manager: manager_fut,
+            ..
+        } = builder.build::<Sendable, MessageTransport<UnifiedWebSocket>>();
 
         let server = Self::new_with_tracker_and_keepalive(
             address,

@@ -39,7 +39,10 @@ use subduction_core::{
         id::PeerId,
     },
     storage::metrics::{MetricsStorage, RefreshMetrics},
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, Composed, SubductionBuilder},
+    },
     timeout::call::CallTimeout,
     timestamp::TimestampSeconds,
     transport::message::MessageTransport,
@@ -87,8 +90,50 @@ use request_detection::{CONTACT_CARD_PATH, RequestKind};
 /// Generic over the handler `H` so the same connection plumbing serves both
 /// the keyhive-enabled ([`CliHandler`]) and keyhive-disabled
 /// ([`CliHandlerOpenPolicy`]) servers.
-type CliSubduction<H> =
-    Arc<Subduction<'static, Sendable, CliEffects, CliConn, H, CountLeadingZeroBytes>>;
+type CliSubduction<H> = Arc<CliNodeSubduction<H>>;
+
+type CliNodeSubduction<H> =
+    Subduction<'static, Sendable, CliEffects, CliConn, H, CountLeadingZeroBytes>;
+
+/// What [`serve`] builds: the node, plus the handlers its transports share
+/// with it.
+struct CliNode<H: CliWireHandler> {
+    built: Built<'static, Sendable, CliNodeSubduction<H>>,
+    ephemeral: CliEphemeralHandler,
+
+    /// `None` when keyhive is disabled (`--auth open`).
+    keyhive: Option<CliKeyhiveHandler>,
+}
+
+impl<H: CliWireHandler>
+    From<
+        Composed<
+            'static,
+            Sendable,
+            CliNodeSubduction<H>,
+            (CliEphemeralHandler, Option<CliKeyhiveHandler>),
+        >,
+    > for CliNode<H>
+{
+    fn from(
+        Composed {
+            built,
+            custom: (ephemeral, keyhive),
+            ..
+        }: Composed<
+            'static,
+            Sendable,
+            CliNodeSubduction<H>,
+            (CliEphemeralHandler, Option<CliKeyhiveHandler>),
+        >,
+    ) -> Self {
+        Self {
+            built,
+            ephemeral,
+            keyhive,
+        }
+    }
+}
 
 /// Arguments for the server command.
 #[derive(Debug, clap::Parser)]
@@ -580,8 +625,18 @@ where
     };
 
     let mut requestor_tally = None;
-    let (subduction, listener_fut, manager_fut, (ephemeral, keyhive)): (CliSubduction<H>, _, _, _) =
-        builder.build_composed(|sync_handler| {
+    let CliNode {
+        built:
+            Built {
+                subduction,
+                listener: listener_fut,
+                manager: manager_fut,
+                ..
+            },
+        ephemeral,
+        keyhive,
+    } = CliNode::from(
+        builder.build_composed::<Sendable, CliConn, _, _>(|sync_handler| {
             requestor_tally = Some(sync_handler.requestor_tally());
             let connections = sync_handler.connections();
 
@@ -598,7 +653,8 @@ where
             let (handler, keyhive) = create_handler(sync_handler, ephemeral_handler.clone());
 
             (handler, (ephemeral_handler, keyhive))
-        });
+        }),
+    );
 
     let server_peer_id = subduction.peer_id();
 

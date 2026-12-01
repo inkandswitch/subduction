@@ -67,7 +67,10 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+    },
     timeout::call::CallTimeout,
     timestamp::TimestampSeconds,
 };
@@ -454,7 +457,12 @@ async fn connected_client(
     let tasks = TaskTracker::new();
     let spawner = TrackedTokioSpawn::new(tasks.clone());
 
-    let (client, _handler, listener_fut, manager_fut) = SubductionBuilder::new()
+    let Built {
+        subduction: client,
+        listener: listener_fut,
+        manager: manager_fut,
+        ..
+    } = SubductionBuilder::new()
         .signer(client_signer.clone())
         .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
         .spawner(spawner)

@@ -16,7 +16,7 @@ use subduction_core::{
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
     storage::memory::MemoryStorage,
-    subduction::builder::SubductionBuilder,
+    subduction::builder::{Built, SubductionBuilder},
 };
 use subduction_crypto::verified_author::VerifiedAuthor;
 use testresult::TestResult;
@@ -89,7 +89,12 @@ impl StoragePolicy<Sendable> for RejectConnectionPolicy {
 
 #[tokio::test]
 async fn rejected_connection_is_not_registered() -> TestResult {
-    let (subduction, _handler, _listener_fut, _actor_fut) = SubductionBuilder::new()
+    let Built {
+        subduction,
+        listener: _listener_fut,
+        manager: _actor_fut,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(RejectConnectionPolicy))
         .spawner(TestSpawn)
@@ -136,7 +141,12 @@ async fn rejected_connection_does_not_affect_existing_connections() -> TestResul
     assert!(connected.contains(&allowed_peer));
 
     // Now create a subduction with reject policy and try to add a connection
-    let (reject_subduction, _handler, _listener_fut2, _actor_fut2) = SubductionBuilder::new()
+    let Built {
+        subduction: reject_subduction,
+        listener: _listener_fut2,
+        manager: _actor_fut2,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(RejectConnectionPolicy))
         .spawner(TestSpawn)

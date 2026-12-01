@@ -50,7 +50,7 @@ use subduction_core::{
     storage::memory::MemoryStorage,
     subduction::{
         Subduction,
-        builder::SubductionBuilder,
+        builder::{Built, Composed, SubductionBuilder},
         error::{AddConnectionError, IoError, ListenError},
     },
     timeout::{TimedOut, Timeout},
@@ -180,7 +180,17 @@ impl<T: NodeTransport> Node<T> {
 
         let policy = Arc::new(SubductionKeyhive::new(keyhive.dupe()));
         let signer = MemorySigner::from_bytes(&key);
-        let (subduction, listener, manager, keyhive_handler) = SubductionBuilder::new()
+        let Composed {
+            built:
+                Built {
+                    subduction,
+                    listener,
+                    manager,
+                    ..
+                },
+            custom: keyhive_handler,
+            ..
+        } = SubductionBuilder::new()
             .signer(signer.clone())
             .storage(MemoryStorage::new(), policy)
             .spawner(TokioSpawn)

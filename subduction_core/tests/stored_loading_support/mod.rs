@@ -15,7 +15,10 @@ use subduction_core::{
     policy::open::OpenPolicy,
     storage::{memory::MemoryStorage, traits::Storage},
     stored::{LoadError, StoredEvent, StoredItem},
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+    },
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -30,7 +33,12 @@ fn node(seed: u8, storage: MemoryStorage) -> Node {
     node_with_timeout(seed, storage, Duration::from_secs(5))
 }
 fn node_with_timeout(seed: u8, storage: MemoryStorage, timeout: Duration) -> Node {
-    let (node, _, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: node,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .roundtrip_timeout(timeout)
         .signer(MemorySigner::from_bytes(&[seed; 32]))
         .storage(storage, Arc::new(OpenPolicy))
@@ -516,7 +524,12 @@ async fn nonsupplier_marker_keeps_other_round_alive(rejected_offer: bool) {
         remote_heads::RemoteHeads,
     };
     use subduction_crypto::verified_meta::VerifiedMeta;
-    let (a, _, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: a,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(MemorySigner::from_bytes(&[70; 32]))
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
@@ -639,7 +652,12 @@ async fn all_peers_start_without_a_concurrency_cap_or_peer_deadline() {
         peer::id::PeerId,
         remote_heads::RemoteHeads,
     };
-    let (a, _, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: a,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(MemorySigner::from_bytes(&[43; 32]))
         .roundtrip_timeout(Duration::from_millis(100))
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))

@@ -24,7 +24,7 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::builder::SubductionBuilder,
+    subduction::builder::{Built, SubductionBuilder},
 };
 
 fn gauge(snapshotter: &Snapshotter) -> Option<f64> {
@@ -55,7 +55,12 @@ fn connections_gauge_healed_by_every_mutation() {
 
     metrics::with_local_recorder(&recorder, || {
         futures::executor::block_on(async {
-            let (subduction, _handler, _listener_fut, _actor_fut) = SubductionBuilder::new()
+            let Built {
+                subduction,
+                listener: _listener_fut,
+                manager: _actor_fut,
+                ..
+            } = SubductionBuilder::new()
                 .signer(test_signer())
                 .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
                 .spawner(TestSpawn)

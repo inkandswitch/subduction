@@ -21,7 +21,11 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder, listener_future::ListenerFuture},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+        listener_future::ListenerFuture,
+    },
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -102,12 +106,20 @@ fn setup_client_subduction(
     ListenerFuture<'static, Sendable>,
     subduction_core::connection::manager::ManagerFuture<Sendable>,
 ) {
-    SubductionBuilder::new()
+    let Built {
+        subduction,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(signer)
         .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
         .timer(TimeoutTokio)
-        .build::<Sendable, TokioWebSocketClient<MemorySigner>>()
+        .build::<Sendable, TokioWebSocketClient<MemorySigner>>();
+
+    let handler = Arc::clone(subduction.handler());
+    (subduction, handler, listener, manager)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -139,7 +151,7 @@ async fn batch_sync() -> TestResult {
 
     let sed_id = SedimentreeId::new([0u8; 32]);
 
-    let (server_subduction, _server_handler, listener_fut, manager_fut) = SubductionBuilder::new()
+    let Built { subduction: server_subduction, listener: listener_fut, manager: manager_fut, .. } = SubductionBuilder::new()
         .signer(server_signer)
         .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
         .spawner(TrackedTokioSpawn::new(TaskTracker::new()))
@@ -301,7 +313,7 @@ async fn second_sync_round_is_empty() -> TestResult {
 
     // --- Server setup ---
 
-    let (server, _server_handler, listener_fut, manager_fut) = SubductionBuilder::new()
+    let Built { subduction: server, listener: listener_fut, manager: manager_fut, .. } = SubductionBuilder::new()
         .signer(server_signer)
         .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
         .spawner(TrackedTokioSpawn::new(TaskTracker::new()))
@@ -454,7 +466,7 @@ async fn keepalive_does_not_disconnect_idle_healthy_peer() -> TestResult {
         missed_pong_threshold: core::num::NonZeroU32::new(2).expect("2 is non-zero"),
     };
 
-    let (server_subduction, _server_handler, listener_fut, manager_fut) = SubductionBuilder::new()
+    let Built { subduction: server_subduction, listener: listener_fut, manager: manager_fut, .. } = SubductionBuilder::new()
         .signer(server_signer)
         .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
         .spawner(TrackedTokioSpawn::new(TaskTracker::new()))
@@ -560,7 +572,7 @@ async fn server_drops_peer_when_client_stops_responding_to_pings() -> TestResult
     };
     let detection_budget = Duration::from_secs(1);
 
-    let (server_subduction, _server_handler, listener_fut, manager_fut) = SubductionBuilder::new()
+    let Built { subduction: server_subduction, listener: listener_fut, manager: manager_fut, .. } = SubductionBuilder::new()
         .signer(server_signer)
         .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
         .spawner(TrackedTokioSpawn::new(TaskTracker::new()))

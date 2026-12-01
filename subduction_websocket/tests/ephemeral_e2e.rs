@@ -15,9 +15,13 @@ use future_form::Sendable;
 use nonempty::nonempty;
 use sedimentree_core::codec::{decode::Decode, encode::Encode};
 use subduction_core::{
-    connection::Connection, handshake::audience::Audience, peer::id::PeerId,
-    policy::open::OpenPolicy, storage::memory::MemoryStorage,
-    subduction::builder::SubductionBuilder, timestamp::TimestampSeconds,
+    connection::Connection,
+    handshake::audience::Audience,
+    peer::id::PeerId,
+    policy::open::OpenPolicy,
+    storage::memory::MemoryStorage,
+    subduction::builder::{Built, SubductionBuilder},
+    timestamp::TimestampSeconds,
     transport::message::MessageTransport,
 };
 use subduction_crypto::{signed::Signed, signer::memory::MemorySigner};
@@ -61,7 +65,12 @@ async fn ephemeral_message_survives_websocket_transport() -> TestResult {
 
     let addr: SocketAddr = "127.0.0.1:0".parse()?;
 
-    let (sd, _, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: sd,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(server_signer)
         .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
         .spawner(TrackedTokioSpawn::new(TaskTracker::new()))
@@ -144,7 +153,12 @@ async fn ephemeral_and_sync_coexist_on_same_websocket() -> TestResult {
 
     let addr: SocketAddr = "127.0.0.1:0".parse()?;
 
-    let (sd, _, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: sd,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(server_signer)
         .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
         .spawner(TrackedTokioSpawn::new(TaskTracker::new()))

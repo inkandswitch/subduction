@@ -10,11 +10,11 @@
 //! `spawner` have all been set.
 //!
 //! ```ignore
-//! use subduction_core::subduction::builder::SubductionBuilder;
+//! use subduction_core::subduction::builder::{Built, SubductionBuilder};
 //!
 //! // Required: signer (identity), storage + policy, and spawner.
 //! // Everything else has sensible defaults.
-//! let (subduction, handler, listener, manager) = SubductionBuilder::new()
+//! let Built { subduction, listener, manager, .. } = SubductionBuilder::new()
 //!     .signer(my_signer)
 //!     .storage(my_storage, Arc::new(my_policy))
 //!     .spawner(TokioSpawn)
@@ -33,7 +33,7 @@
 //! ### Optional configuration
 //!
 //! ```ignore
-//! let (subduction, handler, listener, manager) = SubductionBuilder::new()
+//! let Built { subduction, listener, manager, .. } = SubductionBuilder::new()
 //!     .signer(my_signer)
 //!     .storage(my_storage, Arc::new(my_policy))
 //!     .spawner(TokioSpawn)
@@ -48,7 +48,7 @@
 //! unbounded in-memory one by default. Bound it, or supply your own store:
 //!
 //! ```ignore
-//! let (subduction, handler, listener, manager) = SubductionBuilder::new()
+//! let Built { subduction, listener, manager, .. } = SubductionBuilder::new()
 //!     .signer(my_signer)
 //!     .storage(my_storage, Arc::new(my_policy))
 //!     .spawner(WasmSpawn)

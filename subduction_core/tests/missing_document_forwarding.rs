@@ -17,7 +17,7 @@ use subduction_core::{
     policy::open::OpenPolicy,
     remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
-    subduction::builder::SubductionBuilder,
+    subduction::builder::{Built, SubductionBuilder},
     test_utils::{
         ChannelConn, MockConn, TestNode, attach_mock, dial, make_blob, make_head, make_signer,
         spawn_channel_node, spawn_mock_node, subscribe_request, wait_until,
@@ -145,7 +145,12 @@ async fn concurrent_subscribers_wait_for_all_upstreams() -> TestResult {
 #[tokio::test]
 async fn subscriber_joins_fetch_started_during_existence_probe() -> TestResult {
     let (storage, probe_entered, release_probe) = probe_storage::ProbeStorage::new();
-    let (hub, _, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: hub,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(make_signer(105))
         .storage(storage, Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
@@ -254,7 +259,12 @@ async fn local_document_and_non_subscribing_requests_do_not_wait() -> TestResult
 }
 
 fn timed_mock_node(seed: u8) -> TestNode<MockConn, TokioTimeout> {
-    let (node, _, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: node,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(make_signer(seed))
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
@@ -307,7 +317,12 @@ async fn failed_upstream_claim_is_retried() -> TestResult {
 fn timed_channel_node(seed: u8) -> (TestNode<ChannelConn, TokioTimeout>, PeerId) {
     let signer = make_signer(seed);
     let peer = PeerId::from(signer.verifying_key());
-    let (node, _, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: node,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(signer)
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)

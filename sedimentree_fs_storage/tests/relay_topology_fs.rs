@@ -22,7 +22,10 @@ use subduction_core::{
     handler::sync::SyncHandler,
     peer::id::PeerId,
     policy::open::OpenPolicy,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+    },
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -68,7 +71,12 @@ fn make_commit_pair(sed_id: SedimentreeId, seed: u8) -> (LooseCommit, Blob) {
 fn make_node(signer: MemorySigner, tempdir: &TempDir) -> TestResult<TestSubduction> {
     let storage = FsStorage::new(tempdir.path().to_path_buf())?;
 
-    let (sd, _handler, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: sd,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(signer)
         .storage(storage, Arc::new(OpenPolicy))
         .spawner(TokioSpawn)

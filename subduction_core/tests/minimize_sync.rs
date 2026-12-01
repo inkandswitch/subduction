@@ -26,7 +26,10 @@ use subduction_core::{
     handler::sync::SyncHandler,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+    },
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use testresult::TestResult;
@@ -75,7 +78,12 @@ type TestSubduction = Arc<
 >;
 
 fn make_subduction() -> TestSubduction {
-    let (subduction, _handler, listener_fut, actor_fut) = SubductionBuilder::new()
+    let Built {
+        subduction,
+        listener: listener_fut,
+        manager: actor_fut,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)

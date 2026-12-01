@@ -31,7 +31,11 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder, error::AddConnectionError},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+        error::AddConnectionError,
+    },
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -477,7 +481,12 @@ impl TestNodeExt for TestNode {
 
 /// Connect an [`Outsider`] with signing key `[seed; 32]` to `server`.
 async fn outsider(seed: u8, server: &TestNode) -> TestResult<Outsider> {
-    let (client, _handler, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: client,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(MemorySigner::from_bytes(&[seed; 32]))
         .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)

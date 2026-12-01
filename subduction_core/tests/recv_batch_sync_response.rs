@@ -35,7 +35,10 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+    },
 };
 use subduction_crypto::{signed::Signed, signer::memory::MemorySigner};
 use testresult::TestResult;
@@ -57,7 +60,12 @@ fn make_subduction() -> (
     impl Future<Output = Result<(), Aborted>>,
     impl Future<Output = Result<(), Aborted>>,
 ) {
-    let (sd, _handler, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: sd,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)

@@ -22,7 +22,10 @@ use subduction_core::{
     minimized_tree_store::memory::MemoryMinimizedTreeStore,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+    },
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use testresult::TestResult;
@@ -36,7 +39,12 @@ type TestSubduction = Arc<Subduction<'static, Sendable, Cfg, Conn, TestSyncHandl
 /// Build a node whose in-memory sedimentree cache is capped at `cap`
 /// resident trees.
 fn capped_node(cap: usize) -> TestSubduction {
-    let (sd, _h, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: sd,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(MemorySigner::from_bytes(&[7u8; 32]))
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)

@@ -26,7 +26,10 @@ use subduction_core::{
     remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
     stored::StoredEvent,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+    },
     timeout::call::CallTimeout,
 };
 use subduction_crypto::{signer::memory::MemorySigner, verified_author::VerifiedAuthor};
@@ -103,7 +106,12 @@ type Node = Subduction<'static, Sendable, Cfg, Conn, Handler>;
 
 fn node() -> (Arc<Node>, async_channel::Receiver<(PeerId, SedimentreeId)>) {
     let (checked, checks) = async_channel::unbounded();
-    let (node, _, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: node,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(Policy { checked }))
         .spawner(TokioSpawn)

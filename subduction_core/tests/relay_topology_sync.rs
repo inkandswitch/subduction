@@ -37,7 +37,10 @@ use subduction_core::{
     policy::{connection::ConnectionPolicy, open::OpenPolicy, storage::StoragePolicy},
     remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+    },
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -82,7 +85,12 @@ fn make_signer(seed: u8) -> MemorySigner {
 }
 
 fn make_node(signer: MemorySigner) -> TestSubduction {
-    let (sd, _handler, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: sd,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(signer)
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
@@ -678,7 +686,12 @@ type RestrictiveMockSubduction = Arc<
 >;
 
 fn make_open_mock_node(signer: MemorySigner) -> OpenMockSubduction {
-    let (sd, _handler, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: sd,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(signer)
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
@@ -694,7 +707,12 @@ fn make_restrictive_mock_node(
     signer: MemorySigner,
     allowed_fetcher: PeerId,
 ) -> RestrictiveMockSubduction {
-    let (sd, _handler, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: sd,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(signer)
         .storage(
             MemoryStorage::new(),

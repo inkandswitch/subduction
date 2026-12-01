@@ -22,7 +22,10 @@ use subduction_core::{
     handler::sync::SyncHandler,
     minimized_tree_store::memory::MemoryMinimizedTreeStore,
     policy::open::OpenPolicy,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+    },
     test_utils::probe_storage::ProbeStorage,
 };
 use subduction_crypto::signer::memory::MemorySigner;
@@ -72,7 +75,12 @@ fn node_for_storage(storage: ProbeStorage) -> Node {
 /// Like [`node_for_storage`], keeping its trees in `trees` so a test can see
 /// which trees are resident.
 fn node_with_trees(storage: ProbeStorage, trees: MemoryMinimizedTreeStore) -> Node {
-    let (sd, _handler, _listener, _manager) = SubductionBuilder::new()
+    let Built {
+        subduction: sd,
+        listener: _listener,
+        manager: _manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(MemorySigner::from_bytes(&[7u8; 32]))
         .storage(storage, Arc::new(OpenPolicy))
         .minimized_tree_store(trees)

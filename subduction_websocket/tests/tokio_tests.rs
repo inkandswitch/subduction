@@ -21,7 +21,11 @@ use subduction_core::{
     policy::open::OpenPolicy,
     remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder, listener_future::ListenerFuture},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+        listener_future::ListenerFuture,
+    },
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -122,12 +126,20 @@ fn setup_client_subduction(
     ListenerFuture<'static, Sendable>,
     subduction_core::connection::manager::ManagerFuture<Sendable>,
 ) {
-    SubductionBuilder::new()
+    let Built {
+        subduction,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(signer)
         .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
         .timer(TimeoutTokio)
-        .build::<Sendable, TokioWebSocketClient<MemorySigner>>()
+        .build::<Sendable, TokioWebSocketClient<MemorySigner>>();
+
+    let handler = Arc::clone(subduction.handler());
+    (subduction, handler, listener, manager)
 }
 
 #[allow(clippy::type_complexity)]
@@ -139,12 +151,20 @@ fn setup_server_subduction(
     ListenerFuture<'static, Sendable>,
     subduction_core::connection::manager::ManagerFuture<Sendable>,
 ) {
-    SubductionBuilder::new()
+    let Built {
+        subduction,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(signer)
         .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
         .spawner(TrackedTokioSpawn::new(TaskTracker::new()))
         .timer(TimeoutTokio)
-        .build::<Sendable, MessageTransport<subduction_websocket::tokio::unified::UnifiedWebSocket>>()
+        .build::<Sendable, MessageTransport<subduction_websocket::tokio::unified::UnifiedWebSocket>>();
+
+    let handler = Arc::clone(subduction.handler());
+    (subduction, handler, listener, manager)
 }
 
 #[tokio::test]

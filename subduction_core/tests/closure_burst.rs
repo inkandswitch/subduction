@@ -22,7 +22,7 @@ use subduction_core::{
     policy::open::OpenPolicy,
     remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
-    subduction::builder::SubductionBuilder,
+    subduction::builder::{Built, SubductionBuilder},
 };
 use testresult::TestResult;
 
@@ -42,7 +42,12 @@ async fn manager_survives_closure_burst_without_listener_drain() -> TestResult {
     // exercising the deadlock.
     const BURST: usize = subduction_core::subduction::CONNECTION_CLOSED_CHANNEL_CAPACITY + 8;
 
-    let (subduction, _handler, _listener_fut, actor_fut) = SubductionBuilder::new()
+    let Built {
+        subduction,
+        listener: _listener_fut,
+        manager: actor_fut,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)

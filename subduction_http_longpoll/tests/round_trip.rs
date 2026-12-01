@@ -33,7 +33,10 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+    },
     timeout::call::CallTimeout,
     timestamp::TimestampSeconds,
     transport::message::MessageTransport,
@@ -104,14 +107,18 @@ impl TestServer {
         let discovery_id = DiscoveryId::new(SERVICE_NAME.as_bytes());
         let discovery_audience: Option<Audience> = Some(Audience::discover_id(discovery_id));
 
-        let (subduction, _handler, listener_fut, manager_fut): (TestSubduction, _, _, _) =
-            SubductionBuilder::new()
-                .signer(sig.clone())
-                .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
-                .spawner(TokioSpawn)
-                .discovery_id(discovery_id)
-                .timer(FuturesTimerTimeout)
-                .build::<Sendable, MessageTransport<HttpLongPollTransport>>();
+        let Built {
+            subduction,
+            listener: listener_fut,
+            manager: manager_fut,
+            ..
+        } = SubductionBuilder::new()
+            .signer(sig.clone())
+            .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
+            .spawner(TokioSpawn)
+            .discovery_id(discovery_id)
+            .timer(FuturesTimerTimeout)
+            .build::<Sendable, MessageTransport<HttpLongPollTransport>>();
 
         tokio::spawn(listener_fut);
         tokio::spawn(manager_fut);
@@ -235,13 +242,17 @@ async fn serve_http_connection(
 async fn connected_client(seed: u8, server_addr: SocketAddr) -> TestSubduction {
     let client_signer = signer(seed);
 
-    let (client, _handler, listener_fut, manager_fut): (TestSubduction, _, _, _) =
-        SubductionBuilder::new()
-            .signer(client_signer.clone())
-            .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
-            .spawner(TokioSpawn)
-            .timer(FuturesTimerTimeout)
-            .build::<Sendable, MessageTransport<HttpLongPollTransport>>();
+    let Built {
+        subduction: client,
+        listener: listener_fut,
+        manager: manager_fut,
+        ..
+    } = SubductionBuilder::new()
+        .signer(client_signer.clone())
+        .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
+        .spawner(TokioSpawn)
+        .timer(FuturesTimerTimeout)
+        .build::<Sendable, MessageTransport<HttpLongPollTransport>>();
 
     tokio::spawn(listener_fut);
     tokio::spawn(manager_fut);
@@ -305,13 +316,17 @@ async fn connected_client_known_peer(
 ) -> TestSubduction {
     let client_signer = signer(seed);
 
-    let (client, _handler, listener_fut, manager_fut): (TestSubduction, _, _, _) =
-        SubductionBuilder::new()
-            .signer(client_signer.clone())
-            .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
-            .spawner(TokioSpawn)
-            .timer(FuturesTimerTimeout)
-            .build::<Sendable, MessageTransport<HttpLongPollTransport>>();
+    let Built {
+        subduction: client,
+        listener: listener_fut,
+        manager: manager_fut,
+        ..
+    } = SubductionBuilder::new()
+        .signer(client_signer.clone())
+        .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
+        .spawner(TokioSpawn)
+        .timer(FuturesTimerTimeout)
+        .build::<Sendable, MessageTransport<HttpLongPollTransport>>();
 
     tokio::spawn(listener_fut);
     tokio::spawn(manager_fut);

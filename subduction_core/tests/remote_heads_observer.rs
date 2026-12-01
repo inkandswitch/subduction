@@ -21,7 +21,7 @@ use subduction_core::{
     policy::open::OpenPolicy,
     remote_heads::{RemoteHeads, RemoteHeadsObserver, RunRemoteHeadsObserver},
     storage::memory::MemoryStorage,
-    subduction::builder::SubductionBuilder,
+    subduction::builder::{Built, SubductionBuilder},
 };
 use testresult::TestResult;
 
@@ -66,7 +66,12 @@ async fn wait_until(mut predicate: impl FnMut() -> bool, failure: &str) {
 async fn observer_receives_heads_updates() -> TestResult {
     let observer = RecordingObserver::default();
 
-    let (subduction, _handler, listener_fut, actor_fut) = SubductionBuilder::new()
+    let Built {
+        subduction,
+        listener: listener_fut,
+        manager: actor_fut,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
@@ -116,7 +121,12 @@ async fn observer_receives_heads_updates() -> TestResult {
 async fn stale_heads_updates_are_filtered() -> TestResult {
     let observer = RecordingObserver::default();
 
-    let (subduction, _handler, listener_fut, actor_fut) = SubductionBuilder::new()
+    let Built {
+        subduction,
+        listener: listener_fut,
+        manager: actor_fut,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
@@ -205,7 +215,12 @@ impl RemoteHeadsObserver<Sendable> for PanickingObserver {
 /// dispatched and reported to other subscribers.
 #[tokio::test]
 async fn panicking_observer_does_not_stop_the_node() -> TestResult {
-    let (subduction, _handler, listener_fut, actor_fut) = SubductionBuilder::new()
+    let Built {
+        subduction,
+        listener: listener_fut,
+        manager: actor_fut,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)

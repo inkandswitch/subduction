@@ -74,9 +74,14 @@ type WatchedNode = crate::subduction::Subduction<
 fn watched_node(backend: MemoryStorage) -> Arc<WatchedNode> {
     use crate::{
         connection::test_utils::{InstantTimeout, MockConnection, TokioSpawn},
-        subduction::builder::SubductionBuilder,
+        subduction::builder::{Built, SubductionBuilder},
     };
-    let (node, _handler, _listener, _manager) = SubductionBuilder::new()
+    let Built {
+        subduction: node,
+        listener: _listener,
+        manager: _manager,
+        ..
+    } = SubductionBuilder::new()
         .minimized_tree_store(Cache::new())
         .signer(test_signer())
         .storage(backend, Arc::new(OpenPolicy))

@@ -28,7 +28,10 @@ use subduction_core::{
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, open::OpenPolicy, storage::StoragePolicy},
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+    },
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -158,7 +161,12 @@ impl<P> TestPolicy for P where
 }
 
 fn make_node<P: TestPolicy>(signer: MemorySigner, policy: P) -> Node<P> {
-    let (sd, _h, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: sd,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(signer)
         .storage(MemoryStorage::new(), Arc::new(policy))
         .spawner(TokioSpawn)
@@ -329,7 +337,12 @@ async fn add_commit_pushes_only_to_authorized_subscribers() -> TestResult {
 /// cannot distinguish one delivery from several.
 #[tokio::test]
 async fn add_commit_sends_one_frame_per_commit_to_a_subscriber() -> TestResult {
-    let (a, _handler, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: a,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(make_signer(8))
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)

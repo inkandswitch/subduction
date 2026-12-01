@@ -21,7 +21,7 @@ use subduction_core::{
     },
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::builder::SubductionBuilder,
+    subduction::builder::{Built, SubductionBuilder},
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use testresult::TestResult;
@@ -81,7 +81,12 @@ async fn a_local_node_writes_and_reads_through_a_store_that_is_not_send() -> Tes
     tokio::task::LocalSet::new()
         .run_until(async {
             let store = NotSendStore::default();
-            let (node, _handler, _listener, _manager) = SubductionBuilder::new()
+            let Built {
+                subduction: node,
+                listener: _listener,
+                manager: _manager,
+                ..
+            } = SubductionBuilder::new()
                 .signer(MemorySigner::from_bytes(&[3; 32]))
                 .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
                 .spawner(TokioSpawn)

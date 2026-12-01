@@ -31,7 +31,10 @@ use subduction_core::{
     handler::sync::SyncHandler,
     policy::open::OpenPolicy,
     storage::traits::Storage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+    },
     test_utils::probe_storage::{ProbeError, ProbeStorage},
 };
 use subduction_crypto::signer::memory::MemorySigner;
@@ -58,7 +61,12 @@ const TREE: SedimentreeId = SedimentreeId::new([1u8; 32]);
 /// local reads and writes, and loops that never stop would pile up across
 /// property iterations.
 fn node_over(storage: ProbeStorage) -> Node {
-    let (sd, _handler, _listener, _manager) = SubductionBuilder::new()
+    let Built {
+        subduction: sd,
+        listener: _listener,
+        manager: _manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(MemorySigner::from_bytes(&[7u8; 32]))
         .storage(storage, Arc::new(OpenPolicy))
         .spawner(TokioSpawn)

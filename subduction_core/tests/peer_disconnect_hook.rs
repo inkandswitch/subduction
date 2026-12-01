@@ -24,7 +24,10 @@ use subduction_core::{
     policy::open::OpenPolicy,
     remote_heads::{RemoteHeads, RemoteHeadsNotifier, RemoteHeadsStream},
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, Composed, SubductionBuilder},
+    },
     transport::message::MessageTransport,
 };
 use subduction_crypto::signer::memory::MemorySigner;
@@ -87,7 +90,16 @@ impl RemoteHeadsNotifier<Sendable> for CountingDisconnects {
 
 fn node(seed: u8) -> (Node, Arc<AtomicUsize>) {
     let disconnects = Arc::new(AtomicUsize::new(0));
-    let (sd, listener, manager, ()) = SubductionBuilder::new()
+    let Composed {
+        built:
+            Built {
+                subduction: sd,
+                listener,
+                manager,
+                ..
+            },
+        ..
+    } = SubductionBuilder::new()
         .signer(MemorySigner::from_bytes(&[seed; 32]))
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)

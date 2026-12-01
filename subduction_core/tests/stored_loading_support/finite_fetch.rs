@@ -18,7 +18,10 @@ use subduction_core::{
     remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
     stored::{LoadError, StoredEvent, StoredItem},
-    subduction::{NodeTasks, builder::SubductionBuilder},
+    subduction::{
+        NodeTasks,
+        builder::{Built, SubductionBuilder},
+    },
     timeout::call::CallTimeout,
 };
 use subduction_crypto::{signer::memory::MemorySigner, verified_meta::VerifiedMeta};
@@ -27,7 +30,12 @@ use subduction_crypto::{signer::memory::MemorySigner, verified_meta::VerifiedMet
 #[allow(clippy::too_many_lines)]
 async fn finite_fetch_reaches_supplier_despite_four_stalled_candidates() {
     for timeout in [CallTimeout::Uncapped, CallTimeout::TimeoutMillis(1_000)] {
-        let (a, _, listener, manager) = SubductionBuilder::new()
+        let Built {
+            subduction: a,
+            listener,
+            manager,
+            ..
+        } = SubductionBuilder::new()
             .signer(MemorySigner::from_bytes(&[110; 32]))
             .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
             .spawner(TokioSpawn)

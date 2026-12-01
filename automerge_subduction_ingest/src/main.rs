@@ -28,8 +28,11 @@ use sedimentree_core::{
     sedimentree::Sedimentree,
 };
 use subduction_core::{
-    handshake::audience::Audience, policy::open::OpenPolicy, storage::memory::MemoryStorage,
-    subduction::builder::SubductionBuilder, timeout::call::CallTimeout,
+    handshake::audience::Audience,
+    policy::open::OpenPolicy,
+    storage::memory::MemoryStorage,
+    subduction::builder::{Built, SubductionBuilder},
+    timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
 use subduction_crypto::signer::memory::MemorySigner;
@@ -314,7 +317,12 @@ async fn main() -> Result<()> {
     // Set up signer and subduction instance.
     let signer = load_signer(&args)?;
 
-    let (subduction, _handler, listener_fut, manager_fut) = SubductionBuilder::new()
+    let Built {
+        subduction,
+        listener: listener_fut,
+        manager: manager_fut,
+        ..
+    } = SubductionBuilder::new()
         .signer(signer.clone())
         .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)

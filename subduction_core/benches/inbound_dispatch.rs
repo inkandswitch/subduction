@@ -74,7 +74,10 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+    },
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -112,7 +115,12 @@ fn make_signer(seed: u8) -> MemorySigner {
 /// Spawn a node's listener + manager onto the *current* runtime and return the
 /// handle. Both must be running for sync to make progress.
 fn make_node(signer: MemorySigner) -> Node {
-    let (sd, _handler, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: sd,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(signer)
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)

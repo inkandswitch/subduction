@@ -27,7 +27,7 @@ use subduction_core::{
     connection::test_utils::{InstantTimeout, MockConnection, TokioSpawn},
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::builder::SubductionBuilder,
+    subduction::builder::{Built, SubductionBuilder},
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
@@ -58,7 +58,12 @@ fn runtime() -> Runtime {
 /// manager are not needed for local reads and writes, so they are dropped.
 macro_rules! node {
     ($storage:expr) => {{
-        let (node, _handler, _listener, _manager) = SubductionBuilder::new()
+        let Built {
+            subduction: node,
+            listener: _listener,
+            manager: _manager,
+            ..
+        } = SubductionBuilder::new()
             .signer(MemorySigner::from_bytes(&[7; 32]))
             .storage($storage, Arc::new(OpenPolicy))
             .spawner(TokioSpawn)

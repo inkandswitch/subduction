@@ -35,7 +35,7 @@ use subduction_core::{
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
     storage::memory::MemoryStorage,
-    subduction::builder::SubductionBuilder,
+    subduction::builder::{Built, SubductionBuilder},
     timeout::call::CallTimeout,
 };
 use subduction_crypto::verified_author::VerifiedAuthor;
@@ -168,7 +168,12 @@ fn make_commit_parts(data: &[u8]) -> (CommitId, BTreeSet<CommitId>, Blob) {
 /// `unauthorized_fetch_returns_unauthorized_result` test below.
 #[tokio::test]
 async fn local_add_sedimentree_bypasses_put_policy() {
-    let (subduction, _handler, _listener_fut, _actor_fut) = SubductionBuilder::new()
+    let Built {
+        subduction,
+        listener: _listener_fut,
+        manager: _actor_fut,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(RejectPutsPolicy))
         .spawner(TokioSpawn)
@@ -191,7 +196,12 @@ async fn local_add_sedimentree_bypasses_put_policy() {
 
 #[tokio::test]
 async fn local_add_commit_bypasses_put_policy() {
-    let (subduction, _handler, _listener_fut, _actor_fut) = SubductionBuilder::new()
+    let Built {
+        subduction,
+        listener: _listener_fut,
+        manager: _actor_fut,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(RejectPutsPolicy))
         .spawner(TokioSpawn)
@@ -211,7 +221,12 @@ async fn local_adds_bypass_id_specific_policy() -> TestResult {
     let allowed_id = SedimentreeId::new([42u8; 32]);
     let other_id = SedimentreeId::new([99u8; 32]);
 
-    let (subduction, _handler, _listener_fut, _actor_fut) = SubductionBuilder::new()
+    let Built {
+        subduction,
+        listener: _listener_fut,
+        manager: _actor_fut,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(
             MemoryStorage::new(),
@@ -246,7 +261,12 @@ async fn local_adds_bypass_id_specific_policy() -> TestResult {
 
 #[tokio::test]
 async fn local_add_stores_data_despite_rejecting_policy() {
-    let (subduction, _handler, _listener_fut, _actor_fut) = SubductionBuilder::new()
+    let Built {
+        subduction,
+        listener: _listener_fut,
+        manager: _actor_fut,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(RejectPutsPolicy))
         .spawner(TokioSpawn)
@@ -343,7 +363,12 @@ impl StoragePolicy<Sendable> for RejectFetchPolicy {
 
 #[tokio::test]
 async fn multiple_local_adds_succeed_despite_rejecting_policy() {
-    let (subduction, _handler, _listener_fut, _actor_fut) = SubductionBuilder::new()
+    let Built {
+        subduction,
+        listener: _listener_fut,
+        manager: _actor_fut,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(RejectPutsPolicy))
         .spawner(TokioSpawn)
@@ -379,7 +404,12 @@ async fn requested_data_rejection(all_peers: bool) -> TestResult {
     let policy = Arc::new(RejectFetchPolicy {
         allow_fetch: AtomicBool::new(true),
     });
-    let (node, _, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: node,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), policy.clone())
         .spawner(TokioSpawn)
@@ -582,7 +612,12 @@ async fn remote_commit_from_unauthorized_author_is_rejected() -> TestResult {
     let sedimentree_id = SedimentreeId::new([42u8; 32]);
     let relay_peer_id = PeerId::new([1u8; 32]);
 
-    let (subduction, _handler, listener_fut, actor_fut) = SubductionBuilder::new()
+    let Built {
+        subduction,
+        listener: listener_fut,
+        manager: actor_fut,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(
             MemoryStorage::new(),
@@ -677,7 +712,12 @@ async fn remote_commit_from_unauthorized_author_is_rejected() -> TestResult {
 /// with `SyncResult::Unauthorized` so the peer knows they're not authorized.
 #[tokio::test]
 async fn unauthorized_fetch_returns_unauthorized_result() -> TestResult {
-    let (subduction, _handler, listener_fut, actor_fut) = SubductionBuilder::new()
+    let Built {
+        subduction,
+        listener: listener_fut,
+        manager: actor_fut,
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(RejectFetchPolicy::default()))
         .spawner(TokioSpawn)

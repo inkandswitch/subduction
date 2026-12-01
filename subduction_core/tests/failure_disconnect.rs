@@ -24,7 +24,11 @@ use subduction_core::{
     policy::open::OpenPolicy,
     remote_heads::{RemoteHeads, RemoteHeadsNotifier, RemoteHeadsStream},
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder, error::ListenError},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+        error::ListenError,
+    },
     transport::{Transport, message::MessageTransport},
 };
 use subduction_crypto::signer::memory::MemorySigner;
@@ -177,7 +181,12 @@ struct TestNode {
 }
 impl TestNode {
     fn new() -> Self {
-        let (core, listener, manager) = SubductionBuilder::new()
+        let Built {
+            subduction: core,
+            listener,
+            manager,
+            ..
+        } = SubductionBuilder::new()
             .signer(MemorySigner::from_bytes(&[1; 32]))
             .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
             .spawner(TokioSpawn)

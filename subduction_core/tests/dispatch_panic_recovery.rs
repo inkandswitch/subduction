@@ -36,7 +36,7 @@ use subduction_core::{
     policy::open::OpenPolicy,
     remote_heads::{RemoteHeads, RemoteHeadsNotifier, RemoteHeadsStream},
     storage::memory::MemoryStorage,
-    subduction::builder::SubductionBuilder,
+    subduction::builder::{Built, Composed, SubductionBuilder},
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use testresult::TestResult;
@@ -138,7 +138,16 @@ async fn panicking_dispatch_tasks_do_not_wedge_the_listener() -> TestResult {
     let handled = Arc::new(AtomicUsize::new(0));
     let handled_for_handler = Arc::clone(&handled);
 
-    let (sd, listener, manager, ()) = SubductionBuilder::new()
+    let Composed {
+        built:
+            Built {
+                subduction: sd,
+                listener,
+                manager,
+                ..
+            },
+        ..
+    } = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)

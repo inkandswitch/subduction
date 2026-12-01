@@ -42,7 +42,10 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::{memory::MemoryStorage, traits::Storage},
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        builder::{Built, SubductionBuilder},
+    },
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -223,7 +226,12 @@ type CountingSyncHandler = SyncHandler<Sendable, Cfg, Conn, CountLeadingZeroByte
 type CountingSubduction = Arc<Subduction<'static, Sendable, Cfg, Conn, CountingSyncHandler>>;
 
 fn make_node(signer: MemorySigner, storage: CallCountingStorage) -> CountingSubduction {
-    let (sd, _handler, listener, manager) = SubductionBuilder::new()
+    let Built {
+        subduction: sd,
+        listener,
+        manager,
+        ..
+    } = SubductionBuilder::new()
         .signer(signer)
         .storage(storage, Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
