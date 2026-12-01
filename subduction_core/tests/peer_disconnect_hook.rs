@@ -62,9 +62,14 @@ impl Handler<Sendable, Conn> for CountingDisconnects {
     }
 }
 
-impl RemoteHeadsNotifier for CountingDisconnects {
-    fn notify_remote_heads(&self, id: SedimentreeId, peer: PeerId, heads: RemoteHeads) {
-        self.inner.notify_remote_heads(id, peer, heads);
+impl RemoteHeadsNotifier<Sendable> for CountingDisconnects {
+    fn notify_remote_heads(
+        &self,
+        id: SedimentreeId,
+        peer: PeerId,
+        heads: RemoteHeads,
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(async move { self.inner.notify_remote_heads(id, peer, heads).await })
     }
 }
 

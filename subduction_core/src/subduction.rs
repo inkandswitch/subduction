@@ -265,7 +265,7 @@ impl<
     Sp: Spawn<Async> + Clone + Send + Sync + 'static,
     Trees: MinimizedTreeStore<Async>,
     Conn: Connection<Async, Hdl::Message> + PartialEq + 'a,
-    Hdl: Handler<Async, Conn> + RemoteHeadsNotifier,
+    Hdl: Handler<Async, Conn> + RemoteHeadsNotifier<Async>,
     Metric: DepthMetric,
 > Subduction<'a, Async, Config<Store, Policy, Sign, Timer, Sp, Trees>, Conn, Hdl, Metric>
 where
@@ -370,7 +370,7 @@ impl<
     Async: SubductionFutureForm<'a, Conn, Hdl::Message> + 'static,
     E: Effects<Async>,
     Conn: Connection<Async, Hdl::Message> + PartialEq + 'a,
-    Hdl: Handler<Async, Conn> + RemoteHeadsNotifier,
+    Hdl: Handler<Async, Conn> + RemoteHeadsNotifier<Async>,
     Metric: DepthMetric,
 > Subduction<'a, Async, E, Conn, Hdl, Metric>
 where
@@ -2439,7 +2439,8 @@ where
             Err(error) => return Ok(Err(error)),
         };
         self.handler
-            .notify_remote_heads(id, peer, response.responder_heads.clone());
+            .notify_remote_heads(id, peer, response.responder_heads.clone())
+            .await;
         stats.remote_heads = response.responder_heads;
         let SyncDiff {
             missing_commits,
@@ -3017,7 +3018,7 @@ impl<
         + 'static,
     E: Effects<Async>,
     Conn: Connection<Async, Hdl::Message> + PartialEq + 'static,
-    Hdl: Handler<Async, Conn> + RemoteHeadsNotifier,
+    Hdl: Handler<Async, Conn> + RemoteHeadsNotifier<Async>,
     Metric: DepthMetric,
 > Subduction<'static, Async, E, Conn, Hdl, Metric>
 where
@@ -3824,7 +3825,7 @@ pub trait NodeTasks<
     E: Effects<Self>,
     Conn: Connection<Self, WireMsg> + PartialEq + 'a,
     WireMsg: Encode + Decode + Clone + Send + Debug + 'static,
-    Hdl: Handler<Self, Conn, Message = WireMsg> + RemoteHeadsNotifier,
+    Hdl: Handler<Self, Conn, Message = WireMsg> + RemoteHeadsNotifier<Self>,
     Metric: DepthMetric,
 >:
     FutureForm
@@ -3914,7 +3915,7 @@ pub trait NodeTasks<
         WireMsg: Encode + Decode + Clone + Send + Sync + Debug + From<SyncMessage> + 'static,
         E: SendableEffects,
         Metric: DepthMetric + Send + Sync + 'static,
-        Hdl: Handler<Sendable, Conn, Message = WireMsg> + RemoteHeadsNotifier + Send + Sync + 'static,
+        Hdl: Handler<Sendable, Conn, Message = WireMsg> + RemoteHeadsNotifier<Sendable> + Send + Sync + 'static,
         Hdl::HandlerError: Into<ListenError<Sendable, E::Storage, Conn, WireMsg>> + Send + 'static,
         Conn::DisconnectionError: Send + 'static,
         Conn::RecvError: Send + 'static,
@@ -3924,13 +3925,13 @@ pub trait NodeTasks<
         WireMsg: Encode + Decode + Clone + Send + Debug + From<SyncMessage> + 'static,
         E: LocalEffects,
         Metric: DepthMetric + 'static,
-        Hdl: Handler<Local, Conn, Message = WireMsg> + RemoteHeadsNotifier + 'static,
+        Hdl: Handler<Local, Conn, Message = WireMsg> + RemoteHeadsNotifier<Local> + 'static,
         Hdl::HandlerError: Into<ListenError<Local, E::Storage, Conn, WireMsg>>
 )]
 impl<'a, Async: FutureForm, E: Effects<Async>, Conn, WireMsg, Hdl, Metric>
     NodeTasks<'a, E, Conn, WireMsg, Hdl, Metric> for Async
 where
-    Hdl: Handler<Async, Conn, Message = WireMsg> + RemoteHeadsNotifier,
+    Hdl: Handler<Async, Conn, Message = WireMsg> + RemoteHeadsNotifier<Async>,
     Hdl::HandlerError: Into<ListenError<Async, E::Storage, Conn, WireMsg>>,
     WireMsg: Encode + Decode + Clone + Send + Debug + From<SyncMessage> + 'static,
 {
