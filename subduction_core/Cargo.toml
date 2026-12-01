@@ -86,7 +86,7 @@ serde-std = ["serde/std"]
 std = [
   "async-channel/std",
   "async-lock/std",
-  "ed25519-dalek/std",
+  "ed25519-dalek/alloc",
   "futures/std",
   "nonempty/std",
   "sedimentree_core/std",

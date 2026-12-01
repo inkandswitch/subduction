@@ -116,7 +116,7 @@ pub type NodePolicy = SubductionKeyhive<
     Vec<u8>,
     keyhive_content::store::memory::MemoryCiphertextStore<crate::change_id::ChangeId, Vec<u8>>,
     keyhive_core::listener::no_listener::NoListener,
-    rand::rngs::OsRng,
+    rand::rand_core::UnwrapErr<rand::rngs::SysRng>,
     RuntimeKeyline,
 >;
 

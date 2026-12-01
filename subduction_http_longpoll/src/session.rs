@@ -9,7 +9,7 @@ use core::fmt;
 
 use async_lock::Mutex;
 use future_form::Sendable;
-use rand::{RngCore, rngs::OsRng};
+use rand::{Rng, rand_core::UnwrapErr, rngs::SysRng};
 use subduction_core::{authenticated::Authenticated, peer::id::PeerId};
 
 use crate::transport::HttpLongPollTransport;
@@ -34,7 +34,7 @@ impl SessionId {
     #[must_use]
     pub fn random() -> Self {
         let mut bytes = [0u8; 16];
-        OsRng.fill_bytes(&mut bytes);
+        UnwrapErr(SysRng).fill_bytes(&mut bytes);
         Self(bytes)
     }
 

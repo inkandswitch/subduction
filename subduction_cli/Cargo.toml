@@ -41,7 +41,7 @@ metrics-exporter-prometheus = { workspace = true }
 metrics-process = { workspace = true, optional = true }
 metrics-util = { workspace = true }
 nonempty = { workspace = true, features = ["std"] }
-rand = { workspace = true }
+rand = { workspace = true, features = ["sys_rng"] }
 reqwest = { workspace = true }
 sedimentree_core = { workspace = true, features = ["std"] }
 sedimentree_fs_storage = { workspace = true }

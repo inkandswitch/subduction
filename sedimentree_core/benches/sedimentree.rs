@@ -20,7 +20,7 @@ use criterion_pprof::criterion::{Output, PProfProfiler};
 mod generators {
     use std::collections::BTreeSet;
 
-    use rand::{Rng, SeedableRng, rngs::SmallRng};
+    use rand::{RngExt, SeedableRng, rngs::SmallRng};
     use sedimentree_core::{
         blob::{Blob, BlobMeta},
         crypto::digest::Digest,
