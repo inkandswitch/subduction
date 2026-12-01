@@ -31,7 +31,7 @@ keyhive_crypto = { workspace = true }
 keyline = { workspace = true }
 keyline_memory = { workspace = true, optional = true }
 nonempty = { workspace = true }
-rand = { workspace = true }
+rand = { workspace = true, features = ["sys_rng"] }
 sedimentree_core = { workspace = true }
 subduction_core = { workspace = true }
 subduction_crypto = { workspace = true, optional = true }

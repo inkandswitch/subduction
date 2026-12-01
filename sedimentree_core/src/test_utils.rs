@@ -15,7 +15,7 @@ use alloc::{
     vec::Vec,
 };
 
-use rand::{Rng, SeedableRng, rngs::SmallRng};
+use rand::{Rng, RngExt, SeedableRng, rngs::SmallRng};
 
 use core::convert::Infallible;
 
@@ -69,7 +69,7 @@ pub fn commit_id_with_depth(leading_zeros: u8, seed: u8) -> CommitId {
 /// providing more randomness for property-based testing.
 #[must_use]
 pub fn random_commit_id_with_depth<R: Rng>(rng: &mut R, leading_zeros: u32) -> CommitId {
-    let mut bytes: [u8; 32] = rng.r#gen();
+    let mut bytes: [u8; 32] = rng.random();
     for slot in bytes.iter_mut().take(leading_zeros as usize) {
         *slot = 0;
     }
@@ -218,7 +218,7 @@ impl TestGraph {
 
         // First pass: generate unique CommitIds for each node
         for (name, _depth) in node_info {
-            let id_bytes: [u8; 32] = rng.r#gen();
+            let id_bytes: [u8; 32] = rng.random();
             let commit_id = CommitId::new(id_bytes);
             ids.insert((*name).to_string(), commit_id);
         }
@@ -238,7 +238,7 @@ impl TestGraph {
                 })
                 .unwrap_or_default();
 
-            let blob = Blob::new(rng.r#gen::<[u8; 16]>().into());
+            let blob = Blob::new(rng.random::<[u8; 16]>().into());
             let blob_meta = BlobMeta::new(&blob);
             let commit_id = *ids.get(*name).expect("id should exist");
             let commit = LooseCommit::new(sedimentree_id, commit_id, parents, blob_meta)

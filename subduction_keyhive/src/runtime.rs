@@ -9,7 +9,7 @@ use keyhive_core::{
 };
 use keyhive_crypto::{identifier::Identifier, signer::memory::MemorySigner};
 use keyline_memory::MemoryKeyline;
-use rand::rngs::OsRng;
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
 
 use crate::{KeyhivePeerId, change_id::ChangeId};
 
@@ -25,7 +25,7 @@ pub type SendableRuntimeKeyhive = Keyhive<
     Vec<u8>,
     MemoryCiphertextStore<ChangeId, Vec<u8>>,
     NoListener,
-    OsRng,
+    UnwrapErr<SysRng>,
     RuntimeKeyline,
 >;
 
@@ -42,7 +42,7 @@ pub async fn init_sendable_keyhive(
         MemoryCiphertextStore::<ChangeId, Vec<u8>>::new(),
         NoListener,
         RuntimeKeyline::new(),
-        OsRng,
+        UnwrapErr(SysRng),
     )
     .await
     .map_err(|e| format!("failed to generate keyhive: {e}"))?;

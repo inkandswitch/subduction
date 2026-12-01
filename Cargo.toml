@@ -76,7 +76,7 @@ criterion_pprof = { package = "pprof", version = "0.15", default-features = fals
   "flamegraph",
 ] }
 dhat = "0.3"
-ed25519-dalek = { version = "2.1", default-features = false }
+ed25519-dalek = { version = "3.0", default-features = false }
 event-listener = { version = "5.4", default-features = false }
 eyre = "0.6"
 future_form = "0.3.0"
@@ -98,11 +98,11 @@ hyper = { version = "1.6", default-features = false }
 hyper-util = { version = "0.1", default-features = false }
 js-sys = { version = "=0.3.98", default-features = false }
 keyhive_codec = { version = "0.1.0", default-features = false }
-keyhive_content = { version = "0.4.0", default-features = false }
-keyhive_core = "0.12.3"
-keyhive_crypto = { version = "0.6.0", default-features = false }
-keyline = { version = "0.4.0", default-features = false }
-keyline_memory = { version = "0.4.0", default-features = false }
+keyhive_content = { version = "0.5.0", default-features = false }
+keyhive_core = "0.13.0"
+keyhive_crypto = { version = "0.7.0", default-features = false }
+keyline = { version = "0.5.0", default-features = false }
+keyline_memory = { version = "0.5.0", default-features = false }
 metrics = "0.24.6"
 metrics-exporter-prometheus = "0.18.3"
 metrics-process = "2.0"
@@ -111,7 +111,7 @@ nix = { version = "0.29", features = ["fs"] }
 nonempty = { version = "0.12.0", default-features = false }
 num-bigint = { version = "0.4.6", default-features = false }
 postcard = { version = "1.1", default-features = false }
-rand = { version = "0.8.5", default-features = false }
+rand = { version = "0.10.4", default-features = false }
 rayon = "1.11"
 redb = "4.1"
 reqwest = { version = "0.13.4", default-features = false }

@@ -36,7 +36,7 @@ arbitrary = ["dep:arbitrary", "std"]
 bolero = ["dep:bolero", "arbitrary", "std"]
 serde = ["dep:serde", "ed25519-dalek/serde"]
 std = [
-  "ed25519-dalek/std",
+  "ed25519-dalek/alloc",
   "sedimentree_core/std",
   "serde/std",
   "thiserror/std"

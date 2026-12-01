@@ -22,7 +22,7 @@ use sedimentree_core::{
     sedimentree::Sedimentree,
 };
 
-use rand::{Rng, SeedableRng, rngs::SmallRng};
+use rand::{RngExt, SeedableRng, rngs::SmallRng};
 
 mod generators {
     use super::*;

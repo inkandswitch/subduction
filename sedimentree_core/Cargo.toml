@@ -68,7 +68,7 @@ std = [
   "thiserror/std",
   "tracing/std",
 ]
-test_utils = ["std", "arbitrary", "dep:rand", "rand/small_rng"]
+test_utils = ["std", "arbitrary", "dep:rand"]
 
 [lints]
 workspace = true

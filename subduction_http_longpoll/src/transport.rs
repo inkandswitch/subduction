@@ -16,7 +16,7 @@ use alloc::{sync::Arc, vec::Vec};
 
 use async_lock::Mutex;
 use future_form::{FutureForm, Local, Sendable, future_form};
-use rand::{RngCore, rngs::OsRng};
+use rand::{Rng, rand_core::UnwrapErr, rngs::SysRng};
 use subduction_core::{peer::id::PeerId, transport::Transport};
 
 use crate::error::{DisconnectionError, RecvError, SendError};
@@ -88,7 +88,7 @@ impl HttpLongPollTransport {
     pub fn new(peer_id: PeerId) -> Self {
         let (inbound_writer, inbound_reader) = async_channel::bounded(INBOUND_CHANNEL_CAPACITY);
         let (outbound_tx, outbound_rx) = async_channel::bounded(OUTBOUND_CHANNEL_CAPACITY);
-        let chan_id = OsRng.next_u64();
+        let chan_id = UnwrapErr(SysRng).next_u64();
 
         Self {
             inner: Arc::new(Inner {

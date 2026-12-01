@@ -30,7 +30,7 @@ arbitrary = { workspace = true, features = ["derive"] }
 async-lock = { workspace = true }
 bolero = { workspace = true, features = ["arbitrary"] }
 criterion = { workspace = true }
-ed25519-dalek = { workspace = true, features = ["std"] }
+ed25519-dalek = { workspace = true, features = ["alloc"] }
 futures = { workspace = true, features = ["executor"] }
 getrandom = { workspace = true }
 subduction_core = { workspace = true, features = ["std", "test_utils"] }

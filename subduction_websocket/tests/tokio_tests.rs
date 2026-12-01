@@ -1,7 +1,7 @@
 //! Comprehensive tests for tokio WebSocket client and server
 
 use future_form::Sendable;
-use rand::RngCore;
+use rand::Rng;
 use sedimentree_core::{
     blob::Blob, depth::CountLeadingZeroBytes, id::SedimentreeId, loose_commit::id::CommitId,
 };
@@ -55,20 +55,20 @@ fn test_signer(seed: u8) -> MemorySigner {
 
 fn random_blob() -> Blob {
     let mut bytes = [0u8; 64];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     Blob::new(bytes.to_vec())
 }
 
 fn random_commit() -> (CommitId, BTreeSet<CommitId>, Blob) {
     let blob = random_blob();
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     (CommitId::new(bytes), BTreeSet::new(), blob)
 }
 
 fn random_commit_id() -> CommitId {
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     CommitId::new(bytes)
 }
 

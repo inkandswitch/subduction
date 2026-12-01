@@ -19,7 +19,7 @@ async-lock = { workspace = true }
 futures = { workspace = true }
 future_form = { workspace = true }
 iroh = { workspace = true }
-rand = { workspace = true, features = ["getrandom"] }
+rand = { workspace = true, features = ["sys_rng"] }
 sedimentree_core = { workspace = true }
 subduction_core = { workspace = true, features = ["system_time"] }
 subduction_crypto = { workspace = true }
