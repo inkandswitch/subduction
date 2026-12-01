@@ -38,6 +38,10 @@
 //!         })
 //!     }
 //!
+//!     fn on_peer_connect(&self, _peer: PeerId) -> Async::Future<'_, ()> {
+//!         Async::from_future(async {})
+//!     }
+//!
 //!     fn on_peer_disconnect(&self, _peer: PeerId) -> Async::Future<'_, ()> {
 //!         Async::from_future(async {})
 //!     }
@@ -120,6 +124,19 @@ pub trait Handler<Async: FutureForm, Conn: Clone> {
         conn: &'a Authenticated<Conn, Async>,
         message: Self::Message,
     ) -> Async::Future<'a, Result<(), Self::HandlerError>>;
+
+    /// Called each time a new authenticated connection from `peer` is
+    /// registered, before any message on it is dispatched.
+    ///
+    /// Fires for every connection, not just a peer's first: a sender that
+    /// restarted may reconnect while its old connection still looks live
+    /// here, so [`on_peer_disconnect`] never runs in between. Reset any
+    /// state tied to the sender's *process* (such as counter high-water
+    /// marks) here. Wrapping handlers must forward it to their inner
+    /// handlers.
+    ///
+    /// [`on_peer_disconnect`]: Handler::on_peer_disconnect
+    fn on_peer_connect(&self, peer: PeerId) -> Async::Future<'_, ()>;
 
     /// Called once when a peer's last connection is removed, on every
     /// disconnect path.

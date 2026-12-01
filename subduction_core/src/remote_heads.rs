@@ -223,9 +223,12 @@ impl<R: RemoteHeadsObserver> FilteredHeadsNotifier<R> {
 
     /// Forget everything recorded for `peer`.
     ///
-    /// Entries are per-session; call from [`Handler::on_peer_disconnect`] so
-    /// a reconnecting peer's first report is delivered.
+    /// Entries are per-session; call from both [`Handler::on_peer_connect`]
+    /// and [`Handler::on_peer_disconnect`] so a reconnecting peer's first
+    /// report is delivered, even if it restarted unobserved and its counter
+    /// started over.
     ///
+    /// [`Handler::on_peer_connect`]: crate::handler::Handler::on_peer_connect
     /// [`Handler::on_peer_disconnect`]: crate::handler::Handler::on_peer_disconnect
     pub async fn remove_peer(&self, peer: PeerId) {
         self.peers.lock().await.remove(&peer);

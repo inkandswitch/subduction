@@ -147,6 +147,10 @@ impl Handler<Local, WasmConn> for WasmKeyhiveHandler {
         })
     }
 
+    fn on_peer_connect(&self, _peer: PeerId) -> LocalBoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
     fn on_peer_disconnect(&self, peer: PeerId) -> LocalBoxFuture<'_, ()> {
         Box::pin(async move {
             if let Some(builtin) = &self.builtin {
@@ -245,6 +249,14 @@ impl Handler<Local, WasmConn> for WasmComposedHandler {
                     Ok(())
                 }
             }
+        })
+    }
+
+    fn on_peer_connect(&self, peer: PeerId) -> LocalBoxFuture<'_, ()> {
+        Box::pin(async move {
+            Handler::<Local, WasmConn>::on_peer_connect(&self.sync, peer).await;
+            Handler::<Local, WasmConn>::on_peer_connect(&self.ephemeral, peer).await;
+            Handler::<Local, WasmConn>::on_peer_connect(&self.keyhive, peer).await;
         })
     }
 

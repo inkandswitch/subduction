@@ -34,7 +34,7 @@ use subduction_core::{
     handler::{Handler, sync::SyncHandler},
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, open::OpenPolicy, storage::StoragePolicy},
-    remote_heads::{RemoteHeads, RemoteHeadsObserver},
+    remote_heads::{FilteredHeadsNotifier, RemoteHeads, RemoteHeadsObserver},
     storage::memory::MemoryStorage,
     subduction::{Subduction, builder::SubductionBuilder},
     timeout::call::CallTimeout,
@@ -170,12 +170,13 @@ where
     (sd, handler)
 }
 
+/// Connect `a` and `b` over a channel pair, returning `a`'s side.
 async fn connect_nodes<PA, RA, PB, RB>(
     a: &Node<PA, RA>,
     a_seed: u8,
     b: &Node<PB, RB>,
     b_seed: u8,
-) -> TestResult
+) -> TestResult<Authenticated<Conn, Sendable>>
 where
     PA: ConnectionPolicy<Sendable> + StoragePolicy<Sendable> + Send + Sync + 'static,
     <PA as StoragePolicy<Sendable>>::PutDisallowed: Send + Sync + 'static,
@@ -191,19 +192,19 @@ where
     let (ta, tb) = ChannelTransport::pair();
 
     // Direction only affects subscription propagation, which is not exercised here.
-    a.add_connection(Authenticated::new_for_test(
+    let a_side = Authenticated::new_for_test(
         MessageTransport::new(ta),
         peer_id(b_seed),
         Direction::Dialed,
-    ))
-    .await?;
+    );
+    a.add_connection(a_side.clone()).await?;
     b.add_connection(Authenticated::new_for_test(
         MessageTransport::new(tb),
         peer_id(a_seed),
         Direction::Accepted,
     ))
     .await?;
-    Ok(())
+    Ok(a_side)
 }
 
 /// `sync_with_peer` reports `responder_heads` before returning, so no settling
@@ -272,17 +273,22 @@ async fn changed_heads_still_notify() -> TestResult {
     Ok(())
 }
 
-/// A proactive disconnect must reach `FilteredHeadsNotifier::remove_peer`
+/// How a test ends `a`'s session with `b`.
+#[derive(Debug, Clone, Copy)]
+enum Disconnect {
+    FromPeer,
+    All,
+    Connection,
+}
+
+/// Every proactive disconnect clears the filter's entries for the peer
 /// through `Handler::on_peer_disconnect`, so a reconnecting peer's unchanged
 /// heads are reported again.
-#[tokio::test]
-async fn disconnect_through_the_api_clears_filter_state() -> TestResult {
+async fn reported_again_after(how: Disconnect, doc: SedimentreeId) -> TestResult {
     let observer = RecordingObserver::default();
     let a = node(5, observer.clone());
     let b = node(6, RecordingObserver::default());
-    connect_nodes(&a, 5, &b, 6).await?;
-
-    let doc = SedimentreeId::new([3u8; 32]);
+    let a_side = connect_nodes(&a, 5, &b, 6).await?;
 
     b.add_commit(
         doc,
@@ -296,7 +302,15 @@ async fn disconnect_through_the_api_clears_filter_state() -> TestResult {
     let before = observer.count();
     assert!(before >= 1);
 
-    a.disconnect_from_peer(&peer_id(6)).await?;
+    match how {
+        Disconnect::FromPeer => {
+            a.disconnect_from_peer(&peer_id(6)).await?;
+        }
+        Disconnect::All => a.disconnect_all().await?,
+        Disconnect::Connection => {
+            a.disconnect(&a_side).await?;
+        }
+    }
 
     connect_nodes(&a, 5, &b, 6).await?;
     a.sync_with_peer(&peer_id(6), doc, true, CallTimeout::TimeoutMillis(500))
@@ -304,7 +318,117 @@ async fn disconnect_through_the_api_clears_filter_state() -> TestResult {
 
     assert!(
         observer.count() > before,
-        "after a disconnect the peer's heads are reported again"
+        "after {how:?} the peer's heads are reported again"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn disconnect_from_peer_clears_filter_state() -> TestResult {
+    reported_again_after(Disconnect::FromPeer, SedimentreeId::new([3u8; 32])).await
+}
+
+#[tokio::test]
+async fn disconnect_all_clears_filter_state() -> TestResult {
+    reported_again_after(Disconnect::All, SedimentreeId::new([4u8; 32])).await
+}
+
+#[tokio::test]
+async fn disconnecting_one_connection_clears_filter_state() -> TestResult {
+    reported_again_after(Disconnect::Connection, SedimentreeId::new([5u8; 32])).await
+}
+
+/// One peer's reports never cost another peer's: with several peers
+/// reporting at once on a multi-threaded runtime, every change is delivered.
+/// A filter shared by all peers behind a `try_lock` (as on `main`) loses some.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_peers_are_all_delivered() -> TestResult {
+    const PEERS: u8 = 4;
+    const ROUNDS: u64 = 200;
+
+    let observer = RecordingObserver::default();
+    let notifier = Arc::new(FilteredHeadsNotifier::new(observer.clone()));
+    let doc = SedimentreeId::new([16u8; 32]);
+
+    for round in 1..=ROUNDS {
+        let mut head = [0u8; 32];
+        head[..8].copy_from_slice(&round.to_be_bytes());
+        let reports = (0..PEERS).map(|p| {
+            let notifier = Arc::clone(&notifier);
+            tokio::spawn(async move {
+                notifier
+                    .notify(
+                        doc,
+                        PeerId::new([p; 32]),
+                        RemoteHeads {
+                            counter: round,
+                            heads: vec![CommitId::new(head)],
+                        },
+                    )
+                    .await;
+            })
+        });
+        for report in futures::future::join_all(reports).await {
+            report?;
+        }
+    }
+
+    assert_eq!(
+        observer.count(),
+        usize::from(PEERS) * usize::try_from(ROUNDS)?,
+        "every change from every peer is delivered"
+    );
+    Ok(())
+}
+
+/// A sender that restarts while its old connection still looks live is
+/// reported from its first message. Its new counter starts below the old
+/// session's marks, and the peer never fully leaves, so only the reset in
+/// `Handler::on_peer_connect` keeps those reports from being dropped as
+/// stale.
+#[tokio::test]
+async fn restarted_sender_behind_a_half_open_connection_is_reported() -> TestResult {
+    const DOC: SedimentreeId = SedimentreeId::new([17u8; 32]);
+
+    let observer = RecordingObserver::default();
+    let (a, handler) = node_with_policy(31, observer.clone(), OpenPolicy);
+
+    let report = |counter, head: u8| SyncMessage::HeadsUpdate {
+        id: DOC,
+        heads: RemoteHeads {
+            counter,
+            heads: vec![CommitId::new([head; 32])],
+        },
+    };
+
+    // The far ends stay alive, so neither connection is seen to close.
+    let (old_transport, _old_far_end) = ChannelTransport::pair();
+    let old_conn = Authenticated::new_for_test(
+        MessageTransport::new(old_transport),
+        peer_id(32),
+        Direction::Accepted,
+    );
+    a.add_connection(old_conn.clone()).await?;
+    handler.handle(&old_conn, report(1_000, 1)).await?;
+    assert_eq!(observer.count(), 1);
+
+    // The same identity, restarted: a fresh connection, counter from 1.
+    let (new_transport, _new_far_end) = ChannelTransport::pair();
+    let new_conn = Authenticated::new_for_test(
+        MessageTransport::new(new_transport),
+        peer_id(32),
+        Direction::Accepted,
+    );
+    a.add_connection(new_conn.clone()).await?;
+    handler.handle(&new_conn, report(1, 2)).await?;
+
+    assert_eq!(
+        observer.heads(),
+        vec![
+            vec![CommitId::new([1u8; 32])],
+            vec![CommitId::new([2u8; 32])]
+        ],
+        "the restarted sender's first report was dropped as stale"
     );
     Ok(())
 }
@@ -379,5 +503,80 @@ mod policy_denied_pushes {
             sender_heads: sender_heads(),
         })
         .await
+    }
+}
+
+/// Heads on a push that fails validation never reach the observer. The
+/// policy is open, so the refusal comes from the signature or blob check.
+mod invalid_pushes {
+    use super::*;
+
+    const DOC: SedimentreeId = SedimentreeId::new([14u8; 32]);
+    const HEAD: CommitId = CommitId::new([2u8; 32]);
+
+    async fn sealed(blob: &Blob) -> Signed<LooseCommit> {
+        let commit = LooseCommit::new(DOC, HEAD, BTreeSet::new(), BlobMeta::new(blob))
+            .expect("valid metadata");
+        Signed::seal::<Sendable, _>(&signer(24), commit)
+            .await
+            .into_signed()
+    }
+
+    async fn assert_not_notified(commit: Signed<LooseCommit>, blob: Blob) -> TestResult {
+        let observer = RecordingObserver::default();
+        let (open, handler) = node_with_policy(23, observer.clone(), OpenPolicy);
+        let (transport, _far_end) = ChannelTransport::pair();
+        let conn = Authenticated::new_for_test(
+            MessageTransport::new(transport),
+            peer_id(24),
+            Direction::Accepted,
+        );
+
+        handler
+            .handle(
+                &conn,
+                SyncMessage::LooseCommit {
+                    id: DOC,
+                    commit,
+                    blob,
+                    sender_heads: RemoteHeads {
+                        counter: 1,
+                        heads: vec![HEAD],
+                    },
+                },
+            )
+            .await?;
+
+        assert_eq!(
+            open.get_commits(DOC).await.map_or(0, |c| c.len()),
+            0,
+            "the push should have been rejected"
+        );
+        assert!(
+            observer.deliveries().is_empty(),
+            "heads from a rejected push reached the observer: {:?}",
+            observer.deliveries()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bad_signature() -> TestResult {
+        let blob = Blob::new(b"tampered".to_vec());
+        let mut bytes = sealed(&blob).await.into_bytes();
+        // The signature is the last 64 bytes; corrupt its first byte so the
+        // message still decodes but no longer verifies.
+        let signature_start = bytes.len() - 64;
+        *bytes
+            .get_mut(signature_start)
+            .expect("a signed message ends in a 64-byte signature") ^= 1;
+        assert_not_notified(Signed::try_decode(&bytes)?, blob).await
+    }
+
+    #[tokio::test]
+    async fn blob_mismatch() -> TestResult {
+        let claimed = Blob::new(b"claimed".to_vec());
+        let commit = sealed(&claimed).await;
+        assert_not_notified(commit, Blob::new(b"actual, different".to_vec())).await
     }
 }

@@ -80,6 +80,13 @@ impl subduction_core::handler::Handler<Sendable, Conn> for PanicHandler {
         })
     }
 
+    fn on_peer_connect(
+        &self,
+        peer: PeerId,
+    ) -> <Sendable as future_form::FutureForm>::Future<'_, ()> {
+        self.inner.on_peer_connect(peer)
+    }
+
     fn on_peer_disconnect(
         &self,
         peer: PeerId,

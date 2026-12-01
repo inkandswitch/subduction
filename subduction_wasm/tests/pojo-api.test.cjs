@@ -338,3 +338,79 @@ test('custom metrics receive canonical commit IDs and return numeric depths', as
     const wrongSize = { ...metadata, blobMeta: { ...metadata.blobMeta, sizeBytes: 2 } };
     await assert.rejects(n.storeBuiltBatch(id(1), { commits: [{ metadata: wrongSize, blob: input().blob }] }), /bigint/);
 });
+
+// onRemoteHeads: reports are filtered per (peer, tree) and forwarded only when the heads change.
+
+/** Resolve once `count()` stops changing for `ms`; reject if it is still changing after 5 s. */
+async function quiet(count, ms = 300) {
+    const end = Date.now() + 5000;
+    let last = count();
+    for (;;) {
+        await new Promise(resolveSleep => setTimeout(resolveSleep, ms));
+        const now = count();
+        if (now === last) return now;
+        if (Date.now() > end) throw new Error(`onRemoteHeads still firing after 5 s (${now} callbacks)`);
+        last = now;
+    }
+}
+
+/** A node that records every `onRemoteHeads` call, and optionally syncs back from it. */
+function watched(t, { syncBack = false } = {}) {
+    const seen = [];
+    const signer = createMemorySigner();
+    const n = node(t, {
+        signer,
+        onRemoteHeads: (tree, peer, heads) => {
+            seen.push({ tree, peer, heads });
+            if (syncBack) queueMicrotask(() => { n.syncWithPeer(peer, tree).catch(() => {}); });
+        },
+    });
+    return { n, seen, peer: signer.peerId() };
+}
+
+const sorted = heads => [...(heads ?? [])].sort();
+
+test('onRemoteHeads goes quiet when the app syncs on every callback', async t => {
+    const a = watched(t, { syncBack: true }), b = watched(t, { syncBack: true });
+    await deadline(Subduction.link(a.n, b.n));
+    await deadline(b.n.syncWithPeer(a.peer, id(9)));
+    for (let k = 1; k <= 5; k++) await a.n.addCommit(id(9), input(k));
+    await quiet(() => a.seen.length + b.seen.length);
+    assert.deepEqual(sorted(await b.n.getHeads(id(9))), sorted(await a.n.getHeads(id(9))));
+});
+
+test('syncing a converged tree again reports nothing', async t => {
+    const a = watched(t), b = watched(t);
+    await deadline(Subduction.link(a.n, b.n));
+    await a.n.storeCommit(id(8), input(3));
+    await deadline(b.n.syncWithPeer(a.peer, id(8)));
+    const before = b.seen.length;
+    assert.ok(before >= 1, 'the first sync reports the heads');
+    for (let k = 0; k < 5; k++) await deadline(b.n.syncWithPeer(a.peer, id(8)));
+    assert.equal(b.seen.length, before);
+});
+
+test('reported heads are sorted and deduplicated', async t => {
+    const a = watched(t), b = watched(t);
+    await deadline(Subduction.link(a.n, b.n));
+    // Hash-derived heads, so set order is unrelated to sorted order.
+    const heads = Array.from({ length: 8 }, (_, k) => require('node:crypto').createHash('sha256').update(`head ${k}`).digest('hex'));
+    for (const [k, head] of heads.entries()) await a.n.storeCommit(id(6), { head, parents: [], blob: Uint8Array.of(k) });
+    await deadline(b.n.syncWithPeer(a.peer, id(6)));
+    const reported = b.seen.at(-1).heads;
+    assert.deepEqual(reported, [...heads].sort());
+});
+
+test('disconnectAll clears the filter, so a re-linked peer is reported again', async t => {
+    const a = watched(t), b = watched(t);
+    await deadline(Subduction.link(a.n, b.n));
+    await a.n.storeCommit(id(5), input(4));
+    await deadline(b.n.syncWithPeer(a.peer, id(5)));
+    await deadline(b.n.syncWithPeer(a.peer, id(5)));
+    const before = b.seen.length;
+    assert.equal(before, 1, 'an unchanged re-sync reports nothing');
+    await deadline(b.n.disconnectAll());
+    await deadline(Subduction.link(a.n, b.n));
+    await deadline(b.n.syncWithPeer(a.peer, id(5)));
+    assert.equal(b.seen.length, before + 1);
+});

@@ -605,6 +605,11 @@ where
         let peer_id = conn.peer_id();
         let inserted = self.register_connection(&conn).await;
 
+        // Even when `register_connection` deduplicated this against a stale
+        // equal entry: a successful redial is a new session, and the remote
+        // may have restarted (see `add_connection`).
+        self.handler.on_peer_connect(peer_id).await;
+
         #[cfg(feature = "metrics")]
         if inserted {
             crate::metrics::connection_opened();
@@ -819,6 +824,10 @@ where
         if !self.register_connection(&conn).await {
             return Ok(false);
         }
+
+        // Before the manager handoff, so no message on `conn` is dispatched
+        // against state from the peer's previous session.
+        self.handler.on_peer_connect(peer_id).await;
 
         #[cfg(feature = "metrics")]
         crate::metrics::connection_opened();
