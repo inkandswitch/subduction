@@ -4,15 +4,37 @@
 //! alongside a monotonic counter for ordering in the face of
 //! out-of-order delivery on non-TCP transports.
 //!
-//! Two traits define the notification pipeline:
+//! ```text
+//!                                                      ┌─► queue ─► RemoteHeadsStream (Rust Stream, JS async iterator)
+//! notify ─► [per-peer lock] filter + record ─► fan-out ┤
+//!                                                      └─► queue ─► pump ─► RemoteHeadsObserver::on_remote_heads(..).await
+//! ```
 //!
-//! - [`RemoteHeadsObserver`] — application-facing callback for heads updates
-//! - [`RemoteHeadsNotifier`] — handler-level entry point, filtered to changes
+//! - [`FilteredHeadsNotifier`] keeps only changes and fans them out to every
+//!   subscriber's queue.
+//! - Each [`RemoteHeadsStream`] owns a coalescing queue: at most one pending
+//!   report per `(peer, sedimentree)`, so a slow consumer sees the latest heads
+//!   rather than a backlog, and never slows the protocol.
+//! - A [`RemoteHeadsObserver`] is an async callback driven from a stream by
+//!   [`RunRemoteHeadsObserver`].
+//! - [`RemoteHeadsNotifier`] is the handler-level entry point.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::VecDeque,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::{
+    future::Future,
+    pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
+    task::{Context, Poll},
+};
 
 use async_lock::Mutex;
-use future_form::FutureForm;
+use future_form::{FutureForm, Local, Sendable, future_form};
+use futures::{Stream, StreamExt, task::AtomicWaker};
 use sedimentree_core::{
     collections::{Entry, Map},
     id::SedimentreeId,
@@ -50,42 +72,82 @@ impl RemoteHeads {
     }
 }
 
-/// Observer for remote heads notifications.
+/// A change to a remote peer's heads for a sedimentree, as yielded by
+/// [`RemoteHeadsStream`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteHeadsEvent {
+    /// The sedimentree whose heads changed.
+    pub id: SedimentreeId,
+
+    /// The peer reporting them.
+    pub peer: PeerId,
+
+    /// The new heads, sorted and deduplicated.
+    pub heads: RemoteHeads,
+}
+
+/// Async callback for changes to remote peers' heads.
 ///
 /// Called with `(sedimentree_id, peer_id, heads)` when a peer's heads for a
 /// sedimentree change. Heads arrive on `HeadsUpdate`, `sender_heads`, and
 /// `responder_heads`; repeats are suppressed so an observer that syncs in
 /// response terminates.
 ///
-/// # Contract
+/// The observer runs on its own consumer of the notifier, never in message
+/// dispatch or under a lock, so it may await and may call back into
+/// Subduction (for example `sync_with_peer`). Calls are sequential: the next
+/// one starts after the previous future completes. While it runs, newer
+/// reports for the same `(peer, sedimentree)` replace older pending ones, so
+/// a slow observer sees the latest heads, not every intermediate state.
 ///
-/// `on_remote_heads` runs under the notifier's per-peer lock so deliveries
-/// for one `(peer, sedimentree)` are ordered. The implementation must:
-///
-/// - return promptly: no blocking, sleeping, or I/O; hand off to a channel or
-///   task.
-/// - not call back into Subduction synchronously; schedule the call instead.
-///   `sync_with_peer` to the same peer, for example, reports heads through
-///   this notifier and would wait on the per-peer lock held for this call.
+/// Drive one from [`Subduction::remote_heads`] on its own task with
+/// [`RunRemoteHeadsObserver::run_remote_heads_observer`]; it returns once the
+/// stream ends (after [`Subduction::shutdown`]), and a panic ends only that
+/// task. Hold the node weakly from the observer: a strong reference keeps the
+/// node alive after your last handle is dropped.
 ///
 /// `heads.heads` arrives sorted and deduplicated.
-pub trait RemoteHeadsObserver {
-    /// Called when a remote peer's heads for a sedimentree change.
-    fn on_remote_heads(&self, id: SedimentreeId, peer: PeerId, heads: RemoteHeads);
-}
-
-/// A no-op [`RemoteHeadsObserver`] that discards all notifications.
 ///
-/// This is the default observer used when remote heads notifications
-/// are not needed.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoRemoteHeadsObserver;
-
-impl RemoteHeadsObserver for NoRemoteHeadsObserver {
-    fn on_remote_heads(&self, _id: SedimentreeId, _peer: PeerId, _heads: RemoteHeads) {}
+/// [`Subduction::shutdown`]: crate::subduction::Subduction::shutdown
+/// [`Subduction::remote_heads`]: crate::subduction::Subduction::remote_heads
+pub trait RemoteHeadsObserver<Async: FutureForm> {
+    /// Called when a remote peer's heads for a sedimentree change.
+    fn on_remote_heads(
+        &self,
+        id: SedimentreeId,
+        peer: PeerId,
+        heads: RemoteHeads,
+    ) -> Async::Future<'_, ()>;
 }
 
-/// Wraps a [`RemoteHeadsObserver`], forwarding only changed heads.
+/// Drives a [`RemoteHeadsObserver`] from a [`RemoteHeadsStream`] until the
+/// stream ends, without naming `Send` bounds in generic code.
+pub trait RunRemoteHeadsObserver<Obs>: FutureForm + Sized {
+    /// Call `observer` for each event on `stream`, one at a time.
+    fn run_remote_heads_observer(
+        stream: RemoteHeadsStream,
+        observer: Obs,
+    ) -> Self::Future<'static, ()>;
+}
+
+#[future_form(
+    Sendable where Obs: RemoteHeadsObserver<Sendable> + Send + Sync + 'static,
+    Local where Obs: RemoteHeadsObserver<Local> + 'static
+)]
+impl<Async: FutureForm, Obs> RunRemoteHeadsObserver<Obs> for Async {
+    fn run_remote_heads_observer(
+        mut stream: RemoteHeadsStream,
+        observer: Obs,
+    ) -> Self::Future<'static, ()> {
+        Async::from_future(async move {
+            while let Some(RemoteHeadsEvent { id, peer, heads }) = stream.next().await {
+                observer.on_remote_heads(id, peer, heads).await;
+            }
+        })
+    }
+}
+
+/// Filters remote heads reports to changes and fans them out to subscribers.
 ///
 /// State is keyed per `(peer, sedimentree)` because a peer's counter is
 /// shared across all its trees.
@@ -97,11 +159,15 @@ impl RemoteHeadsObserver for NoRemoteHeadsObserver {
 ///                              │
 ///                              ├─ heads equal to last reported?     → drop (no change)
 ///                              │
-///                              └─ otherwise                         → observer.on_remote_heads(...)
+///                              └─ otherwise                         → enqueue for every subscriber
 /// ```
-pub struct FilteredHeadsNotifier<R: RemoteHeadsObserver> {
-    observer: R,
+///
+/// Clones share state. Dropping the last clone ends every subscriber's
+/// stream.
+#[derive(Debug, Clone, Default)]
+pub struct FilteredHeadsNotifier {
     peers: Arc<Mutex<Map<PeerId, Arc<Mutex<PeerFilter>>>>>,
+    subscribers: Arc<Subscribers>,
 }
 
 /// Filter state for one peer.
@@ -113,7 +179,7 @@ struct PeerFilter {
     cap_warned: bool,
 }
 
-/// What was last reported to the observer for one `(peer, sedimentree)` pair.
+/// What was last reported for one `(peer, sedimentree)` pair.
 #[derive(Debug)]
 struct Reported {
     counter: u64,
@@ -137,29 +203,53 @@ impl HeadsDigest {
     }
 }
 
-/// How many `(peer, sedimentree)` entries one peer may occupy.
+/// How many `(peer, sedimentree)` entries one peer may occupy, in the filter
+/// and in each subscriber's queue.
 ///
 /// `HeadsUpdate` names an arbitrary sedimentree with no authorship to check,
 /// so an unbounded map lets a peer grow memory by streaming fresh ids. Past
-/// the cap, updates are still delivered but not recorded, so quiescence is
-/// lost for that peer's excess trees. A memory bound, not a tuning knob.
+/// the cap, filter updates are still delivered but not recorded, so
+/// quiescence is lost for that peer's excess trees. A stalled subscriber
+/// holding the cap drops reports for further trees from that peer; the filter
+/// has already recorded them, so that subscriber sees those trees again only
+/// when their heads next change. A memory bound, not a tuning knob.
 pub const MAX_TREES_PER_PEER: usize = 4096;
 
-impl<R: RemoteHeadsObserver> FilteredHeadsNotifier<R> {
-    /// Create a new filtered notifier wrapping the given observer.
-    pub fn new(observer: R) -> Self {
-        Self {
-            observer,
-            peers: Arc::new(Mutex::new(Map::new())),
+impl FilteredHeadsNotifier {
+    /// Create a notifier with no subscribers.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Subscribe to changes reported from now on.
+    ///
+    /// Dropping the stream unsubscribes. The stream ends after
+    /// [`close`](Self::close) or once the last clone of this notifier is
+    /// dropped; after either, it yields what is still pending, then `None`.
+    #[must_use]
+    pub fn subscribe(&self) -> RemoteHeadsStream {
+        let queue = Arc::new(Queue::new(Arc::clone(&self.subscribers.shutdown)));
+        self.subscribers.join(&queue);
+        RemoteHeadsStream {
+            queue: Some(queue),
+            shutdown: None,
         }
     }
 
-    /// Notify the observer if `heads` is newer and different from the last
-    /// report for `(peer, id)`.
+    /// End every subscriber's stream, and stop accepting reports.
     ///
-    /// Delivers under the peer's lock so recording order equals delivery
-    /// order; otherwise a stale delivery could land last and never be
-    /// corrected. See [`RemoteHeadsObserver`].
+    /// Streams yield what is already pending, then `None`; observers driven
+    /// from them return. Idempotent, and does not wait for anything.
+    pub fn close(&self) {
+        self.subscribers.shutdown.close();
+    }
+
+    /// Record `heads` and enqueue it for every subscriber if it is newer and
+    /// different from the last report for `(peer, id)`.
+    ///
+    /// Enqueues under the peer's lock, so each queue sees a pair's reports in
+    /// the order they were recorded. No subscriber code runs here.
     pub async fn notify(&self, id: SedimentreeId, peer: PeerId, mut heads: RemoteHeads) {
         // Zero is the placeholder on responses that carry no heads
         // (`NotFound`, `Unauthorized`).
@@ -218,7 +308,9 @@ impl<R: RemoteHeadsObserver> FilteredHeadsNotifier<R> {
             }
         }
 
-        self.observer.on_remote_heads(id, peer, heads);
+        self.subscribers
+            .publish(&RemoteHeadsEvent { id, peer, heads })
+            .await;
     }
 
     /// Forget everything recorded for `peer`.
@@ -226,7 +318,7 @@ impl<R: RemoteHeadsObserver> FilteredHeadsNotifier<R> {
     /// Entries are per-session; call from both [`Handler::on_peer_connect`]
     /// and [`Handler::on_peer_disconnect`] so a reconnecting peer's first
     /// report is delivered, even if it restarted unobserved and its counter
-    /// started over.
+    /// started over. Reports already queued for subscribers are kept.
     ///
     /// [`Handler::on_peer_connect`]: crate::handler::Handler::on_peer_connect
     /// [`Handler::on_peer_disconnect`]: crate::handler::Handler::on_peer_disconnect
@@ -235,20 +327,273 @@ impl<R: RemoteHeadsObserver> FilteredHeadsNotifier<R> {
     }
 }
 
-impl<R: RemoteHeadsObserver + core::fmt::Debug> core::fmt::Debug for FilteredHeadsNotifier<R> {
+/// Subscriber queues. Dropped with the last notifier clone, which ends every
+/// stream.
+///
+/// New subscribers arrive through an unbounded channel so that subscribing
+/// is synchronous and lock-free (a builder can subscribe while constructing);
+/// the next [`publish`](Self::publish) moves them into `live`.
+#[derive(Debug)]
+struct Subscribers {
+    joining_tx: async_channel::Sender<Weak<Queue>>,
+    joining_rx: async_channel::Receiver<Weak<Queue>>,
+    live: Mutex<Vec<Weak<Queue>>>,
+
+    /// Shared with every queue, so closing reaches them all without the lock.
+    shutdown: Arc<Shutdown>,
+}
+
+impl Default for Subscribers {
+    fn default() -> Self {
+        let (joining_tx, joining_rx) = async_channel::unbounded();
+        Self {
+            joining_tx,
+            joining_rx,
+            live: Mutex::default(),
+            shutdown: Arc::default(),
+        }
+    }
+}
+
+/// Ends every stream of one notifier at once.
+#[derive(Debug, Default)]
+struct Shutdown {
+    closed: AtomicBool,
+    event: event_listener::Event,
+}
+
+impl Shutdown {
+    fn close(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            self.event.notify(usize::MAX);
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+}
+
+impl Subscribers {
+    fn join(&self, queue: &Arc<Queue>) {
+        // Unbounded, and both ends live as long as `self`, so this cannot fail.
+        if self.joining_tx.try_send(Arc::downgrade(queue)).is_err() {
+            tracing::error!("remote heads subscriber channel closed; subscriber dropped");
+        }
+
+        // Admit and prune here too, so subscriptions made and dropped while
+        // no heads arrive do not pile up in the channel. If `publish` holds
+        // the lock, it admits them instead.
+        if let Some(mut live) = self.live.try_lock() {
+            self.admit(&mut live);
+        }
+    }
+
+    async fn publish(&self, event: &RemoteHeadsEvent) {
+        if self.shutdown.is_closed() {
+            return;
+        }
+
+        // Push outside the lock, so notifications for different peers do not
+        // queue behind one another. Per-pair order is kept by the caller's
+        // per-peer lock.
+        let queues: Vec<Arc<Queue>> = {
+            let mut live = self.live.lock().await;
+            self.admit(&mut live);
+            live.iter().filter_map(Weak::upgrade).collect()
+        };
+        for queue in queues {
+            queue.push(event).await;
+        }
+    }
+
+    /// Move joined subscribers into `live`, and forget dropped ones.
+    fn admit(&self, live: &mut Vec<Weak<Queue>>) {
+        live.extend(core::iter::from_fn(|| self.joining_rx.try_recv().ok()));
+        live.retain(|queue| queue.strong_count() > 0);
+    }
+}
+
+impl Drop for Subscribers {
+    fn drop(&mut self) {
+        self.shutdown.close();
+    }
+}
+
+/// One subscriber's pending reports, coalesced per `(peer, sedimentree)`.
+///
+/// The waker and the shutdown signal live outside the lock, so closing (from
+/// `Drop` or the synchronous `close`) never needs it.
+#[derive(Debug)]
+struct Queue {
+    state: Mutex<QueueState>,
+
+    /// The consumer waiting for the next report.
+    waker: AtomicWaker,
+
+    /// The notifier's shutdown; the stream ends after draining once set.
+    shutdown: Arc<Shutdown>,
+}
+
+#[derive(Debug, Default)]
+struct QueueState {
+    /// Latest undelivered heads per pair.
+    pending: Map<(PeerId, SedimentreeId), RemoteHeads>,
+
+    /// Pairs in `pending`, in the order they first became pending.
+    order: VecDeque<(PeerId, SedimentreeId)>,
+
+    /// Entries in `pending` per peer, bounded by [`MAX_TREES_PER_PEER`].
+    per_peer: Map<PeerId, usize>,
+
+    /// Set once an overflow has been logged for this queue.
+    overflow_warned: bool,
+}
+
+impl Queue {
+    fn new(shutdown: Arc<Shutdown>) -> Self {
+        Self {
+            state: Mutex::default(),
+            waker: AtomicWaker::new(),
+            shutdown,
+        }
+    }
+
+    async fn push(&self, event: &RemoteHeadsEvent) {
+        {
+            let mut state = self.state.lock().await;
+            let QueueState {
+                pending,
+                order,
+                per_peer,
+                overflow_warned,
+            } = &mut *state;
+
+            let key = (event.peer, event.id);
+            match pending.entry(key) {
+                Entry::Occupied(mut slot) => {
+                    slot.insert(event.heads.clone());
+                }
+                Entry::Vacant(slot) => {
+                    let count = per_peer.entry(event.peer).or_default();
+                    if *count < MAX_TREES_PER_PEER {
+                        *count += 1;
+                        slot.insert(event.heads.clone());
+                        order.push_back(key);
+                    } else if !*overflow_warned {
+                        *overflow_warned = true;
+                        tracing::warn!(
+                            peer = %event.peer,
+                            cap = MAX_TREES_PER_PEER,
+                            "remote heads subscriber is behind; dropping reports for new trees"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Always, even when the report was dropped: a reader that found the
+        // lock busy is waiting for this wake.
+        self.waker.wake();
+    }
+
+    fn pop(state: &mut QueueState) -> Option<RemoteHeadsEvent> {
+        let (peer, id) = state.order.pop_front()?;
+        let heads = state.pending.remove(&(peer, id))?;
+        if let Entry::Occupied(mut count) = state.per_peer.entry(peer) {
+            *count.get_mut() -= 1;
+            if *count.get() == 0 {
+                count.remove();
+            }
+        }
+
+        Some(RemoteHeadsEvent { id, peer, heads })
+    }
+}
+
+/// Changes to remote peers' heads, from a [`FilteredHeadsNotifier`] or a
+/// handler's [`RemoteHeadsNotifier::subscribe_remote_heads`].
+///
+/// Each stream has its own queue holding at most one pending report per
+/// `(peer, sedimentree)`: a newer report replaces an undelivered older one,
+/// so a slow consumer sees the latest heads and never holds up the protocol
+/// or other subscribers. Reports for different pairs are yielded in the
+/// order they first became pending.
+///
+/// Sees changes from the moment it is created; there is no snapshot of
+/// earlier heads. Ends once the notifier is closed (for example by
+/// [`Subduction::shutdown`]) or dropped, and the queue is drained.
+///
+/// [`Subduction::shutdown`]: crate::subduction::Subduction::shutdown
+///
+/// To check for a pending report without waiting, poll once with
+/// [`FutureExt::now_or_never`](futures::FutureExt::now_or_never) on
+/// [`StreamExt::next`]. This is a hint: while a report is being enqueued it
+/// can return `None` even if one is pending.
+pub struct RemoteHeadsStream {
+    queue: Option<Arc<Queue>>,
+
+    /// Wakes this stream when the notifier is closed.
+    shutdown: Option<Pin<Box<event_listener::EventListener>>>,
+}
+
+impl RemoteHeadsStream {
+    /// A stream that has already ended, for handlers that report no heads.
+    #[must_use]
+    pub const fn ended() -> Self {
+        Self {
+            queue: None,
+            shutdown: None,
+        }
+    }
+}
+
+impl core::fmt::Debug for RemoteHeadsStream {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("FilteredHeadsNotifier")
-            .field("observer", &self.observer)
+        f.debug_struct("RemoteHeadsStream")
+            .field("ended", &self.queue.is_none())
             .finish_non_exhaustive()
     }
 }
 
-impl<R: RemoteHeadsObserver + Clone> Clone for FilteredHeadsNotifier<R> {
-    fn clone(&self) -> Self {
-        Self {
-            observer: self.observer.clone(),
-            peers: self.peers.clone(),
+impl Stream for RemoteHeadsStream {
+    type Item = RemoteHeadsEvent;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        let Some(queue) = this.queue.as_ref() else {
+            return Poll::Ready(None);
+        };
+
+        // Register before looking, so a push or close after the check still
+        // wakes us.
+        queue.waker.register(cx.waker());
+        let shutdown = this
+            .shutdown
+            .get_or_insert_with(|| Box::pin(queue.shutdown.event.listen()));
+        if shutdown.as_mut().poll(cx).is_ready() {
+            // Fired: the flag is set. Re-listen on a later poll if needed.
+            this.shutdown = None;
         }
+
+        // Only pushers contend for the lock, and each wakes us after
+        // releasing it, so a busy lock means a wake is on its way. Waiting on
+        // the lock instead would leave a half-acquired lock in the stream if
+        // the caller stops polling (`select!`, `now_or_never`), stalling
+        // pushers queued behind it.
+        let Some(mut state) = queue.state.try_lock() else {
+            return Poll::Pending;
+        };
+
+        if let Some(event) = Queue::pop(&mut state) {
+            return Poll::Ready(Some(event));
+        }
+
+        if queue.shutdown.is_closed() {
+            return Poll::Ready(None);
+        }
+
+        Poll::Pending
     }
 }
 
@@ -273,6 +618,17 @@ pub trait RemoteHeadsNotifier<Async: FutureForm> {
         peer: PeerId,
         heads: RemoteHeads,
     ) -> Async::Future<'_, ()>;
+
+    /// Subscribe to the changes this handler reports, from now on.
+    ///
+    /// Handlers that report no heads return [`RemoteHeadsStream::ended`].
+    fn subscribe_remote_heads(&self) -> RemoteHeadsStream;
+
+    /// End every stream from [`subscribe_remote_heads`](Self::subscribe_remote_heads),
+    /// so observers driven from them return. Called by
+    /// [`Subduction::shutdown`](crate::subduction::Subduction::shutdown);
+    /// wrapping handlers must forward it.
+    fn close_remote_heads(&self);
 }
 
 #[cfg(test)]
@@ -280,26 +636,9 @@ pub trait RemoteHeadsNotifier<Async: FutureForm> {
 mod tests {
     use std::sync::Mutex as StdMutex;
 
+    use futures::{FutureExt, executor::block_on, future::BoxFuture};
+
     use super::*;
-
-    #[derive(Clone, Debug, Default)]
-    struct RecordingObserver(Arc<StdMutex<Vec<(SedimentreeId, PeerId, RemoteHeads)>>>);
-
-    impl RecordingObserver {
-        fn deliveries(&self) -> Vec<(SedimentreeId, PeerId, RemoteHeads)> {
-            self.0.lock().expect("poisoned").clone()
-        }
-
-        fn count(&self) -> usize {
-            self.0.lock().expect("poisoned").len()
-        }
-    }
-
-    impl RemoteHeadsObserver for RecordingObserver {
-        fn on_remote_heads(&self, id: SedimentreeId, peer: PeerId, heads: RemoteHeads) {
-            self.0.lock().expect("poisoned").push((id, peer, heads));
-        }
-    }
 
     fn peer(n: u8) -> PeerId {
         PeerId::new([n; 32])
@@ -322,12 +661,17 @@ mod tests {
         }
     }
 
+    /// Everything pending right now, without waiting.
+    fn drain(stream: &mut RemoteHeadsStream) -> Vec<RemoteHeadsEvent> {
+        core::iter::from_fn(|| stream.next().now_or_never().flatten()).collect()
+    }
+
     /// Peers stamp one counter sequence across every tree, so a message about
     /// tree Y must not mask a fresh, lower-counter message about tree X.
     #[tokio::test]
     async fn a_later_tree_does_not_mask_an_earlier_one() {
-        let observer = RecordingObserver::default();
-        let notifier = FilteredHeadsNotifier::new(observer.clone());
+        let notifier = FilteredHeadsNotifier::new();
+        let mut stream = notifier.subscribe();
 
         notifier
             .notify(tree(b'y'), peer(1), heads(6, &[0xBB]))
@@ -336,15 +680,16 @@ mod tests {
             .notify(tree(b'x'), peer(1), heads(5, &[0xAA]))
             .await;
 
-        assert_eq!(observer.count(), 2);
+        assert_eq!(drain(&mut stream).len(), 2);
     }
 
-    /// Reference model of the documented rule: delivered iff the counter is
-    /// non-zero, advanced for `(peer, tree)`, and the canonical heads differ
-    /// from the last delivery; `remove_peer` forgets that peer's entries.
+    /// Reference model of the documented rules. A report is a change iff its
+    /// counter is non-zero, advanced for `(peer, tree)`, and its canonical
+    /// heads differ from the last change; `remove_peer` forgets that peer.
+    /// A subscriber's queue holds the latest change per pair, in the order
+    /// pairs first became pending, and drains in that order.
     #[test]
-    fn prop_observer_sees_exactly_the_changes() {
-        use futures::executor::block_on;
+    fn prop_stream_yields_coalesced_changes() {
         use sedimentree_core::collections::Map as ModelMap;
 
         const PEERS: u8 = 3;
@@ -362,6 +707,7 @@ mod tests {
             RemovePeer {
                 peer: u8,
             },
+            Drain,
         }
 
         let peers: Vec<PeerId> = (0..PEERS).map(peer).collect();
@@ -371,17 +717,32 @@ mod tests {
         bolero::check!()
             .with_type::<Vec<Op>>()
             .for_each(|ops: &Vec<Op>| {
-                let observer = RecordingObserver::default();
-                let notifier = FilteredHeadsNotifier::new(observer.clone());
+                let notifier = FilteredHeadsNotifier::new();
+                let mut stream = notifier.subscribe();
 
-                let mut model: ModelMap<(usize, usize), (u64, Vec<CommitId>)> = ModelMap::new();
-                let mut expected: Vec<(SedimentreeId, PeerId, Vec<CommitId>)> = Vec::new();
+                let mut filter: ModelMap<(usize, usize), (u64, Vec<CommitId>)> = ModelMap::new();
+                let mut queue: Vec<((usize, usize), Vec<CommitId>)> = Vec::new();
+
+                let drain_and_check =
+                    |stream: &mut RemoteHeadsStream,
+                     queue: &mut Vec<((usize, usize), Vec<CommitId>)>| {
+                        let actual: Vec<(SedimentreeId, PeerId, Vec<CommitId>)> = drain(stream)
+                            .into_iter()
+                            .map(|e| (e.id, e.peer, e.heads.heads))
+                            .collect();
+                        let expected: Vec<(SedimentreeId, PeerId, Vec<CommitId>)> = queue
+                            .drain(..)
+                            .map(|((pi, ti), heads)| (trees[ti], peers[pi], heads))
+                            .collect();
+                        assert_eq!(actual, expected);
+                    };
 
                 for op in ops.iter().take(32) {
                     match op {
+                        Op::Drain => drain_and_check(&mut stream, &mut queue),
                         Op::RemovePeer { peer } => {
                             let pi = usize::from(*peer % PEERS);
-                            model.retain(|(p, _), _| *p != pi);
+                            filter.retain(|(p, _), _| *p != pi);
                             block_on(notifier.remove_peer(peers[pi]));
                         }
                         Op::Notify {
@@ -390,7 +751,7 @@ mod tests {
                             counter,
                             heads,
                         } => {
-                            let (pi, ti) = (usize::from(*peer % PEERS), usize::from(*tree % TREES));
+                            let key = (usize::from(*peer % PEERS), usize::from(*tree % TREES));
                             let counter = u64::from(*counter);
 
                             let raw: Vec<CommitId> = heads
@@ -402,28 +763,33 @@ mod tests {
                             canonical.sort_unstable();
                             canonical.dedup();
 
-                            if counter != 0 {
-                                match model.entry((pi, ti)) {
+                            let changed = counter != 0
+                                && match filter.entry(key) {
                                     Entry::Occupied(mut e) => {
                                         let (last_counter, last_heads) = e.get_mut();
-                                        if counter > *last_counter {
+                                        counter > *last_counter && {
                                             *last_counter = counter;
-                                            if *last_heads != canonical {
-                                                last_heads.clone_from(&canonical);
-                                                expected.push((trees[ti], peers[pi], canonical));
-                                            }
+                                            let differs = *last_heads != canonical;
+                                            last_heads.clone_from(&canonical);
+                                            differs
                                         }
                                     }
                                     Entry::Vacant(v) => {
                                         v.insert((counter, canonical.clone()));
-                                        expected.push((trees[ti], peers[pi], canonical));
+                                        true
                                     }
+                                };
+
+                            if changed {
+                                match queue.iter_mut().find(|(k, _)| *k == key) {
+                                    Some((_, pending)) => *pending = canonical,
+                                    None => queue.push((key, canonical)),
                                 }
                             }
 
                             block_on(notifier.notify(
-                                trees[ti],
-                                peers[pi],
+                                trees[key.1],
+                                peers[key.0],
                                 RemoteHeads {
                                     counter,
                                     heads: raw,
@@ -433,13 +799,7 @@ mod tests {
                     }
                 }
 
-                let actual: Vec<(SedimentreeId, PeerId, Vec<CommitId>)> = observer
-                    .deliveries()
-                    .into_iter()
-                    .map(|(id, peer, heads)| (id, peer, heads.heads))
-                    .collect();
-
-                assert_eq!(actual, expected);
+                drain_and_check(&mut stream, &mut queue);
             });
     }
 
@@ -447,20 +807,18 @@ mod tests {
     /// fires once, and `remove_peer` frees the budget.
     #[tokio::test]
     async fn cap_delivers_without_recording() {
-        let observer = RecordingObserver::default();
-        let notifier = FilteredHeadsNotifier::new(observer.clone());
+        let notifier = FilteredHeadsNotifier::new();
+        let mut stream = notifier.subscribe();
         let p = peer(1);
 
+        let mut delivered = 0;
         for t in 0..=MAX_TREES_PER_PEER {
             notifier.notify(tree_from(t), p, heads(1, &[1])).await;
+            delivered += drain(&mut stream).len();
         }
-        assert_eq!(
-            observer.count(),
-            MAX_TREES_PER_PEER + 1,
-            "every update delivered"
-        );
+        assert_eq!(delivered, MAX_TREES_PER_PEER + 1, "every update delivered");
 
-        let recorded = |notifier: &FilteredHeadsNotifier<_>| {
+        let recorded = |notifier: &FilteredHeadsNotifier| {
             let peers = notifier.peers.try_lock().expect("uncontended");
             let filter = peers.get(&p).expect("peer present");
             let filter = filter.try_lock().expect("uncontended");
@@ -472,11 +830,11 @@ mod tests {
         notifier
             .notify(tree_from(MAX_TREES_PER_PEER), p, heads(2, &[1]))
             .await;
-        assert_eq!(observer.count(), MAX_TREES_PER_PEER + 2);
+        assert_eq!(drain(&mut stream).len(), 1);
 
         // A recorded tree still filters.
         notifier.notify(tree_from(0), p, heads(3, &[1])).await;
-        assert_eq!(observer.count(), MAX_TREES_PER_PEER + 2);
+        assert!(drain(&mut stream).is_empty());
 
         notifier.remove_peer(p).await;
         notifier
@@ -489,20 +847,144 @@ mod tests {
         );
     }
 
-    /// Concurrent notifications for one `(peer, tree)` must be delivered in
-    /// the order they were recorded; a stale last delivery is permanent.
+    /// A subscriber that stops reading holds at most one report per pair,
+    /// and at most `MAX_TREES_PER_PEER` pairs per peer; reports for further
+    /// trees are dropped. Other subscribers are unaffected.
+    #[tokio::test]
+    async fn stalled_subscriber_is_bounded_and_isolated() {
+        let notifier = FilteredHeadsNotifier::new();
+        let mut stalled = notifier.subscribe();
+        let mut live = notifier.subscribe();
+        let p = peer(2);
+
+        let mut live_seen = 0;
+        for t in 0..=MAX_TREES_PER_PEER {
+            for counter in 1..=2 {
+                notifier
+                    .notify(
+                        tree_from(t),
+                        p,
+                        heads(counter, &[u8::try_from(counter).expect("small")]),
+                    )
+                    .await;
+                live_seen += drain(&mut live).len();
+            }
+        }
+        assert_eq!(live_seen, 2 * (MAX_TREES_PER_PEER + 1));
+
+        let backlog = drain(&mut stalled);
+        assert_eq!(backlog.len(), MAX_TREES_PER_PEER, "one per pair, capped");
+        assert!(
+            backlog.iter().all(|e| e.heads.counter == 2),
+            "each pending report is the latest for its pair"
+        );
+
+        // Caught up: new trees are accepted again.
+        notifier
+            .notify(tree_from(MAX_TREES_PER_PEER + 1), p, heads(3, &[3]))
+            .await;
+        assert_eq!(drain(&mut stalled).len(), 1);
+    }
+
+    /// A reader that polls while a push holds its queue lock, then stops
+    /// polling (a lost `select!` branch, `now_or_never`), must not stall
+    /// later pushers. Waiting on the lock from the stream would park a
+    /// listener that absorbs the unlock notification and is never polled.
+    #[tokio::test]
+    async fn abandoned_poll_does_not_stall_pushers() {
+        let notifier = Arc::new(FilteredHeadsNotifier::new());
+        let mut stream = notifier.subscribe();
+        let queue = Arc::clone(stream.queue.as_ref().expect("live stream"));
+
+        let held = queue.state.lock().await;
+        assert!(stream.next().now_or_never().is_none(), "lock is busy");
+
+        let pusher = tokio::spawn({
+            let notifier = Arc::clone(&notifier);
+            async move { notifier.notify(tree(1), peer(1), heads(1, &[1])).await }
+        });
+        tokio::task::yield_now().await;
+        drop(held);
+
+        tokio::time::timeout(core::time::Duration::from_secs(5), pusher)
+            .await
+            .expect("pusher must not stall behind the abandoned poll")
+            .expect("pusher task");
+        assert_eq!(drain(&mut stream).len(), 1);
+    }
+
+    /// Dropping a stream unsubscribes it; dropping the notifier ends streams
+    /// once their pending reports are drained.
+    #[tokio::test]
+    async fn stream_lifecycle() {
+        let notifier = FilteredHeadsNotifier::new();
+        let dropped = notifier.subscribe();
+        let mut kept = notifier.subscribe();
+        drop(dropped);
+
+        notifier.notify(tree(1), peer(1), heads(1, &[1])).await;
+        assert_eq!(notifier.subscribers.live.lock().await.len(), 1);
+
+        drop(notifier);
+        assert_eq!(kept.next().await.map(|e| e.heads.counter), Some(1));
+        assert_eq!(kept.next().await, None);
+        assert_eq!(RemoteHeadsStream::ended().next().await, None);
+    }
+
+    /// `close` ends every stream after what is already pending, including a
+    /// reader parked in `next()`; later reports are dropped and later
+    /// subscribers end at once.
+    #[tokio::test]
+    async fn close_ends_streams_after_draining() {
+        let notifier = FilteredHeadsNotifier::new();
+        let mut drained = notifier.subscribe();
+        let mut parked = notifier.subscribe();
+        notifier.notify(tree(1), peer(1), heads(1, &[1])).await;
+        assert_eq!(parked.next().await.map(|e| e.heads.counter), Some(1));
+
+        let waiting = tokio::spawn(async move { parked.next().await });
+        tokio::task::yield_now().await;
+        notifier.close();
+        notifier.notify(tree(2), peer(1), heads(2, &[2])).await;
+
+        assert_eq!(
+            tokio::time::timeout(core::time::Duration::from_secs(5), waiting)
+                .await
+                .expect("parked reader was not woken")
+                .expect("reader panicked"),
+            None
+        );
+        assert_eq!(drained.next().await.map(|e| e.heads.counter), Some(1));
+        assert_eq!(drained.next().await, None, "nothing after close");
+        assert_eq!(notifier.subscribe().next().await, None);
+    }
+
+    /// Concurrent notifications for one `(peer, tree)` must reach a consumer
+    /// in the order they were recorded, ending with the newest; a stale last
+    /// report would be permanent.
     ///
     /// Needs worker threads: on `current_thread` an uncontended
-    /// `async_lock::Mutex` never yields, every `notify` runs to completion,
-    /// and a deliver-after-unlock implementation would pass.
+    /// `async_lock::Mutex` never yields, so every `notify` runs to completion
+    /// and an enqueue-after-unlock implementation would pass.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_updates_deliver_in_recorded_order() {
+    async fn concurrent_updates_arrive_in_recorded_order() {
         const ROUNDS: usize = 200;
         const UPDATES: u8 = 64;
 
         for round in 0..ROUNDS {
-            let observer = RecordingObserver::default();
-            let notifier = Arc::new(FilteredHeadsNotifier::new(observer.clone()));
+            let notifier = Arc::new(FilteredHeadsNotifier::new());
+            let mut stream = notifier.subscribe();
+
+            let consumer = tokio::spawn(async move {
+                let mut counters = Vec::new();
+                while let Some(event) = stream.next().await {
+                    counters.push(event.heads.counter);
+                    if event.heads.counter == u64::from(UPDATES) {
+                        break;
+                    }
+                }
+                counters
+            });
 
             let tasks: Vec<_> = (1..=UPDATES)
                 .map(|counter| {
@@ -518,20 +1000,73 @@ mod tests {
                 task.await.expect("notify task panicked");
             }
 
-            let counters: Vec<u64> = observer
-                .deliveries()
-                .iter()
-                .map(|(_, _, h)| h.counter)
-                .collect();
+            let counters = tokio::time::timeout(core::time::Duration::from_secs(5), consumer)
+                .await
+                .expect("newest report never arrived")
+                .expect("consumer panicked");
             assert!(
                 counters.windows(2).all(|w| w[0] < w[1]),
-                "round {round}: deliveries out of order: {counters:?}"
-            );
-            assert_eq!(
-                counters.last().copied(),
-                Some(u64::from(UPDATES)),
-                "round {round}: final delivery is not the newest: {counters:?}"
+                "round {round}: reports out of order: {counters:?}"
             );
         }
+    }
+
+    /// An observer may await and call back into the notifier (as an app that
+    /// syncs in response does) without deadlocking: its own report is
+    /// queued and delivered after it returns.
+    #[tokio::test]
+    async fn observer_may_reenter_the_notifier() {
+        #[derive(Clone)]
+        struct Resyncing {
+            notifier: FilteredHeadsNotifier,
+            seen: Arc<StdMutex<Vec<u64>>>,
+        }
+
+        impl RemoteHeadsObserver<Sendable> for Resyncing {
+            fn on_remote_heads(
+                &self,
+                id: SedimentreeId,
+                peer: PeerId,
+                heads: RemoteHeads,
+            ) -> BoxFuture<'_, ()> {
+                Box::pin(async move {
+                    self.seen.lock().expect("poisoned").push(heads.counter);
+                    tokio::task::yield_now().await;
+                    if heads.counter < 5 {
+                        let next = heads.counter + 1;
+                        self.notifier
+                            .notify(
+                                id,
+                                peer,
+                                super::tests::heads(next, &[u8::try_from(next).expect("small")]),
+                            )
+                            .await;
+                    }
+                })
+            }
+        }
+
+        let notifier = FilteredHeadsNotifier::new();
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let stream = notifier.subscribe();
+        let pump = tokio::spawn(Sendable::run_remote_heads_observer(
+            stream,
+            Resyncing {
+                notifier: notifier.clone(),
+                seen: Arc::clone(&seen),
+            },
+        ));
+
+        notifier.notify(tree(3), peer(3), heads(1, &[1])).await;
+        tokio::time::timeout(core::time::Duration::from_secs(5), async {
+            while seen.lock().expect("poisoned").last() != Some(&5) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("re-entrant observer stalled");
+
+        assert_eq!(*seen.lock().expect("poisoned"), [1, 2, 3, 4, 5]);
+        pump.abort();
     }
 }

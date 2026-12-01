@@ -19,7 +19,7 @@ use subduction_core::{
     },
     handler::Handler,
     peer::id::PeerId,
-    remote_heads::{RemoteHeads, RemoteHeadsNotifier},
+    remote_heads::{RemoteHeads, RemoteHeadsNotifier, RemoteHeadsStream},
     storage::traits::Storage,
     subduction::error::{IoError, ListenError},
 };
@@ -96,6 +96,14 @@ impl<Async: FutureForm, SyncH: RemoteHeadsNotifier<Async>, EphH, W> RemoteHeadsN
         heads: RemoteHeads,
     ) -> Async::Future<'_, ()> {
         self.sync.notify_remote_heads(id, peer, heads)
+    }
+
+    fn subscribe_remote_heads(&self) -> RemoteHeadsStream {
+        self.sync.subscribe_remote_heads()
+    }
+
+    fn close_remote_heads(&self) {
+        self.sync.close_remote_heads();
     }
 }
 
