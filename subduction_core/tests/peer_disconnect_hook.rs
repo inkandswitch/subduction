@@ -22,7 +22,7 @@ use subduction_core::{
     handler::{Handler, sync::SyncHandler},
     peer::id::PeerId,
     policy::open::OpenPolicy,
-    remote_heads::{NoRemoteHeadsObserver, RemoteHeads, RemoteHeadsNotifier},
+    remote_heads::{RemoteHeads, RemoteHeadsNotifier, RemoteHeadsStream},
     storage::memory::MemoryStorage,
     subduction::{Subduction, builder::SubductionBuilder},
     transport::message::MessageTransport,
@@ -34,7 +34,7 @@ type Conn = MessageTransport<ChannelTransport>;
 
 type Cfg = Config<MemoryStorage, OpenPolicy, MemorySigner, InstantTimeout, TokioSpawn>;
 
-type Inner = SyncHandler<Sendable, Cfg, Conn, CountLeadingZeroBytes, NoRemoteHeadsObserver>;
+type Inner = SyncHandler<Sendable, Cfg, Conn, CountLeadingZeroBytes>;
 
 type Node = Arc<Subduction<'static, Sendable, Cfg, Conn, CountingDisconnects>>;
 
@@ -75,6 +75,14 @@ impl RemoteHeadsNotifier<Sendable> for CountingDisconnects {
     ) -> BoxFuture<'_, ()> {
         Box::pin(async move { self.inner.notify_remote_heads(id, peer, heads).await })
     }
+
+    fn subscribe_remote_heads(&self) -> RemoteHeadsStream {
+        self.inner.subscribe_remote_heads()
+    }
+
+    fn close_remote_heads(&self) {
+        self.inner.close_remote_heads();
+    }
 }
 
 fn node(seed: u8) -> (Node, Arc<AtomicUsize>) {
@@ -84,7 +92,6 @@ fn node(seed: u8) -> (Node, Arc<AtomicUsize>) {
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
         .timer(InstantTimeout)
-        .heads_observer(NoRemoteHeadsObserver)
         .build_composed::<Sendable, Conn, CountingDisconnects, ()>(|sync_handler| {
             (
                 Arc::new(CountingDisconnects {

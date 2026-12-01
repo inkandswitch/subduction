@@ -12,11 +12,15 @@
 use core::convert::Infallible;
 use std::{
     collections::BTreeSet,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use future_form::Sendable;
-use futures::future::BoxFuture;
+use futures::{FutureExt, StreamExt, future::BoxFuture};
 use sedimentree_core::{
     blob::{Blob, BlobMeta},
     depth::CountLeadingZeroBytes,
@@ -34,7 +38,10 @@ use subduction_core::{
     handler::{Handler, sync::SyncHandler},
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, open::OpenPolicy, storage::StoragePolicy},
-    remote_heads::{FilteredHeadsNotifier, RemoteHeads, RemoteHeadsObserver},
+    remote_heads::{
+        FilteredHeadsNotifier, RemoteHeads, RemoteHeadsObserver, RemoteHeadsStream,
+        RunRemoteHeadsObserver,
+    },
     storage::memory::MemoryStorage,
     subduction::{Subduction, builder::SubductionBuilder},
     timeout::call::CallTimeout,
@@ -49,15 +56,15 @@ type Conn = MessageTransport<ChannelTransport>;
 
 type Cfg<P> = Config<MemoryStorage, P, MemorySigner, InstantTimeout, TokioSpawn>;
 
-type NodeHandler<P, R> = Arc<SyncHandler<Sendable, Cfg<P>, Conn, CountLeadingZeroBytes, R>>;
+type NodeHandler<P> = Arc<SyncHandler<Sendable, Cfg<P>, Conn, CountLeadingZeroBytes>>;
 
-type Node<P, R> = Arc<
+type Node<P> = Arc<
     Subduction<
         'static,
         Sendable,
         Cfg<P>,
         Conn,
-        SyncHandler<Sendable, Cfg<P>, Conn, CountLeadingZeroBytes, R>,
+        SyncHandler<Sendable, Cfg<P>, Conn, CountLeadingZeroBytes>,
     >,
 >;
 
@@ -107,17 +114,39 @@ impl StoragePolicy<Sendable> for DenyWrites {
     }
 }
 
-/// Remembers every delivery.
+/// Remembers every report on a node's [`RemoteHeadsStream`].
+///
+/// Reads drain whatever is pending first. `notify` enqueues before it
+/// returns, so a read right after an operation sees its reports with no
+/// settling delay.
 #[derive(Clone, Debug, Default)]
-struct RecordingObserver(Arc<Mutex<Vec<(SedimentreeId, PeerId, RemoteHeads)>>>);
+struct RecordingObserver(Arc<Mutex<Recording>>);
+
+#[derive(Debug, Default)]
+struct Recording {
+    stream: Option<RemoteHeadsStream>,
+    seen: Vec<(SedimentreeId, PeerId, RemoteHeads)>,
+}
 
 impl RecordingObserver {
+    fn attach(&self, stream: RemoteHeadsStream) {
+        self.0.lock().expect("poisoned").stream = Some(stream);
+    }
+
     fn deliveries(&self) -> Vec<(SedimentreeId, PeerId, RemoteHeads)> {
-        self.0.lock().expect("poisoned").clone()
+        let mut recording = self.0.lock().expect("poisoned");
+        let Recording { stream, seen } = &mut *recording;
+        if let Some(stream) = stream {
+            seen.extend(
+                core::iter::from_fn(|| stream.next().now_or_never().flatten())
+                    .map(|e| (e.id, e.peer, e.heads)),
+            );
+        }
+        seen.clone()
     }
 
     fn count(&self) -> usize {
-        self.0.lock().expect("poisoned").len()
+        self.deliveries().len()
     }
 
     fn heads(&self) -> Vec<Vec<CommitId>> {
@@ -125,12 +154,6 @@ impl RecordingObserver {
             .into_iter()
             .map(|(_, _, h)| h.heads)
             .collect()
-    }
-}
-
-impl RemoteHeadsObserver for RecordingObserver {
-    fn on_remote_heads(&self, id: SedimentreeId, peer: PeerId, heads: RemoteHeads) {
-        self.0.lock().expect("poisoned").push((id, peer, heads));
     }
 }
 
@@ -142,28 +165,28 @@ fn peer_id(seed: u8) -> PeerId {
     PeerId::from(signer(seed).verifying_key())
 }
 
-fn node<R: RemoteHeadsObserver + Send + Sync + 'static>(
-    seed: u8,
-    observer: R,
-) -> Node<OpenPolicy, R> {
+fn node(seed: u8, observer: &RecordingObserver) -> Node<OpenPolicy> {
     node_with_policy(seed, observer, OpenPolicy).0
 }
 
-fn node_with_policy<P, R>(seed: u8, observer: R, policy: P) -> (Node<P, R>, NodeHandler<P, R>)
+fn node_with_policy<P>(
+    seed: u8,
+    observer: &RecordingObserver,
+    policy: P,
+) -> (Node<P>, NodeHandler<P>)
 where
     P: ConnectionPolicy<Sendable> + StoragePolicy<Sendable> + Clone + Send + Sync + 'static,
     <P as StoragePolicy<Sendable>>::PutDisallowed: Send + Sync + 'static,
     <P as StoragePolicy<Sendable>>::FetchDisallowed: Send + Sync + 'static,
     <P as ConnectionPolicy<Sendable>>::ConnectionDisallowed: Send + Sync + 'static,
-    R: RemoteHeadsObserver + Send + Sync + 'static,
 {
     let (sd, handler, listener, manager) = SubductionBuilder::new()
         .signer(signer(seed))
         .storage(MemoryStorage::new(), Arc::new(policy))
         .spawner(TokioSpawn)
         .timer(InstantTimeout)
-        .heads_observer(observer)
         .build::<Sendable, Conn>();
+    observer.attach(sd.remote_heads());
 
     tokio::spawn(listener);
     tokio::spawn(manager);
@@ -171,10 +194,10 @@ where
 }
 
 /// Connect `a` and `b` over a channel pair, returning `a`'s side.
-async fn connect_nodes<PA, RA, PB, RB>(
-    a: &Node<PA, RA>,
+async fn connect_nodes<PA, PB>(
+    a: &Node<PA>,
     a_seed: u8,
-    b: &Node<PB, RB>,
+    b: &Node<PB>,
     b_seed: u8,
 ) -> TestResult<Authenticated<Conn, Sendable>>
 where
@@ -186,8 +209,6 @@ where
     <PB as StoragePolicy<Sendable>>::PutDisallowed: Send + Sync + 'static,
     <PB as StoragePolicy<Sendable>>::FetchDisallowed: Send + Sync + 'static,
     <PB as ConnectionPolicy<Sendable>>::ConnectionDisallowed: Send + Sync + 'static,
-    RA: RemoteHeadsObserver + Send + Sync + 'static,
-    RB: RemoteHeadsObserver + Send + Sync + 'static,
 {
     let (ta, tb) = ChannelTransport::pair();
 
@@ -207,13 +228,122 @@ where
     Ok(a_side)
 }
 
+/// Syncs with the reporting peer on every report: the app pattern this
+/// module exists for.
+struct SyncOnHeads {
+    node: Arc<OnceLock<Weak<NodeInner<OpenPolicy>>>>,
+    calls: Arc<AtomicUsize>,
+}
+
+type NodeInner<P> = Subduction<
+    'static,
+    Sendable,
+    Cfg<P>,
+    Conn,
+    SyncHandler<Sendable, Cfg<P>, Conn, CountLeadingZeroBytes>,
+>;
+
+impl RemoteHeadsObserver<Sendable> for SyncOnHeads {
+    fn on_remote_heads(
+        &self,
+        id: SedimentreeId,
+        peer: PeerId,
+        _heads: RemoteHeads,
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(node) = self.node.get().and_then(Weak::upgrade) {
+                // Calls back into the node from the observer: on #299 this
+                // waited on the lock the observer was called under.
+                drop(
+                    node.sync_with_peer(&peer, id, true, CallTimeout::TimeoutMillis(500))
+                        .await,
+                );
+            }
+        })
+    }
+}
+
+/// Wait until `calls` stops changing for a while, returning its value.
+async fn settled(calls: &AtomicUsize) -> usize {
+    let mut last = calls.load(Ordering::SeqCst);
+    loop {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let now = calls.load(Ordering::SeqCst);
+        if now == last {
+            return now;
+        }
+        last = now;
+    }
+}
+
+/// An async observer that syncs on every report may
+/// call back into the node without deadlocking, and goes quiet once the
+/// peers have converged, including after a later change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn syncing_observer_reenters_and_quiesces() -> TestResult {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let slot = Arc::new(OnceLock::new());
+    let (a, _handler, listener, manager) = SubductionBuilder::new()
+        .signer(signer(41))
+        .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
+        .spawner(TokioSpawn)
+        .timer(InstantTimeout)
+        .build::<Sendable, Conn>();
+    slot.set(Arc::downgrade(&a))
+        .map_err(|_| "observer slot already set")?;
+    tokio::spawn(listener);
+    tokio::spawn(manager);
+    let observer_task = tokio::spawn(Sendable::run_remote_heads_observer(
+        a.remote_heads(),
+        SyncOnHeads {
+            node: Arc::clone(&slot),
+            calls: Arc::clone(&calls),
+        },
+    ));
+
+    let b = node(42, &RecordingObserver::default());
+    connect_nodes(&a, 41, &b, 42).await?;
+
+    let doc = SedimentreeId::new([40u8; 32]);
+    for (round, commit) in [[1u8; 32], [2u8; 32]].into_iter().enumerate() {
+        b.add_commit(
+            doc,
+            CommitId::new(commit),
+            BTreeSet::new(),
+            Blob::new(commit.to_vec()),
+        )
+        .await?;
+        a.sync_with_peer(&peer_id(42), doc, true, CallTimeout::TimeoutMillis(500))
+            .await?;
+
+        let after = tokio::time::timeout(Duration::from_secs(10), settled(&calls))
+            .await
+            .map_err(|_| format!("round {round}: observer kept firing (no quiescence)"))?;
+        assert!(after > 0, "round {round}: observer never ran");
+        assert!(
+            after <= 4 * (round + 1),
+            "round {round}: {after} observer calls; expected a handful per change"
+        );
+    }
+
+    // Shutdown ends the node's heads streams, so the observer task returns
+    // on its own; nothing has to abort it.
+    a.shutdown();
+    tokio::time::timeout(Duration::from_secs(10), observer_task)
+        .await
+        .map_err(|_| "observer task outlived shutdown")??;
+
+    Ok(())
+}
+
 /// `sync_with_peer` reports `responder_heads` before returning, so no settling
 /// is needed between rounds.
 #[tokio::test]
 async fn repeated_sync_of_converged_trees_stops_notifying() -> TestResult {
     let observer = RecordingObserver::default();
-    let a = node(1, observer.clone());
-    let b = node(2, RecordingObserver::default());
+    let a = node(1, &observer);
+    let b = node(2, &RecordingObserver::default());
     connect_nodes(&a, 1, &b, 2).await?;
 
     let doc = SedimentreeId::new([9u8; 32]);
@@ -250,8 +380,8 @@ async fn repeated_sync_of_converged_trees_stops_notifying() -> TestResult {
 #[tokio::test]
 async fn changed_heads_still_notify() -> TestResult {
     let observer = RecordingObserver::default();
-    let a = node(3, observer.clone());
-    let b = node(4, RecordingObserver::default());
+    let a = node(3, &observer);
+    let b = node(4, &RecordingObserver::default());
     connect_nodes(&a, 3, &b, 4).await?;
 
     let doc = SedimentreeId::new([8u8; 32]);
@@ -266,6 +396,9 @@ async fn changed_heads_still_notify() -> TestResult {
         .await?;
         a.sync_with_peer(&peer_id(4), doc, true, CallTimeout::TimeoutMillis(500))
             .await?;
+
+        // Read each round: an unread queue coalesces to the latest heads.
+        observer.deliveries();
     }
 
     let distinct: BTreeSet<Vec<CommitId>> = observer.heads().into_iter().collect();
@@ -286,8 +419,8 @@ enum Disconnect {
 /// heads are reported again.
 async fn reported_again_after(how: Disconnect, doc: SedimentreeId) -> TestResult {
     let observer = RecordingObserver::default();
-    let a = node(5, observer.clone());
-    let b = node(6, RecordingObserver::default());
+    let a = node(5, &observer);
+    let b = node(6, &RecordingObserver::default());
     let a_side = connect_nodes(&a, 5, &b, 6).await?;
 
     b.add_commit(
@@ -339,7 +472,8 @@ async fn disconnecting_one_connection_clears_filter_state() -> TestResult {
 }
 
 /// One peer's reports never cost another peer's: with several peers
-/// reporting at once on a multi-threaded runtime, every change is delivered.
+/// reporting at once on a multi-threaded runtime, every change is delivered
+/// to a reader that keeps up.
 /// A filter shared by all peers behind a `try_lock` (as on `main`) loses some.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_peers_are_all_delivered() -> TestResult {
@@ -347,7 +481,8 @@ async fn concurrent_peers_are_all_delivered() -> TestResult {
     const ROUNDS: u64 = 200;
 
     let observer = RecordingObserver::default();
-    let notifier = Arc::new(FilteredHeadsNotifier::new(observer.clone()));
+    let notifier = Arc::new(FilteredHeadsNotifier::new());
+    observer.attach(notifier.subscribe());
     let doc = SedimentreeId::new([16u8; 32]);
 
     for round in 1..=ROUNDS {
@@ -371,13 +506,16 @@ async fn concurrent_peers_are_all_delivered() -> TestResult {
         for report in futures::future::join_all(reports).await {
             report?;
         }
+
+        // Read every round: an unread queue would coalesce a pair's rounds
+        // into its latest, by design.
+        assert_eq!(
+            observer.count(),
+            usize::from(PEERS) * usize::try_from(round)?,
+            "round {round}: every change from every peer is delivered"
+        );
     }
 
-    assert_eq!(
-        observer.count(),
-        usize::from(PEERS) * usize::try_from(ROUNDS)?,
-        "every change from every peer is delivered"
-    );
     Ok(())
 }
 
@@ -391,7 +529,7 @@ async fn restarted_sender_behind_a_half_open_connection_is_reported() -> TestRes
     const DOC: SedimentreeId = SedimentreeId::new([17u8; 32]);
 
     let observer = RecordingObserver::default();
-    let (a, handler) = node_with_policy(31, observer.clone(), OpenPolicy);
+    let (a, handler) = node_with_policy(31, &observer, OpenPolicy);
 
     let report = |counter, head: u8| SyncMessage::HeadsUpdate {
         id: DOC,
@@ -450,7 +588,7 @@ mod policy_denied_pushes {
 
     async fn assert_not_notified(message: SyncMessage) -> TestResult {
         let observer = RecordingObserver::default();
-        let (locked, handler) = node_with_policy(21, observer.clone(), DenyWrites);
+        let (locked, handler) = node_with_policy(21, &observer, DenyWrites);
         let (transport, _far_end) = ChannelTransport::pair();
         let conn = Authenticated::new_for_test(
             MessageTransport::new(transport),
@@ -524,7 +662,7 @@ mod invalid_pushes {
 
     async fn assert_not_notified(commit: Signed<LooseCommit>, blob: Blob) -> TestResult {
         let observer = RecordingObserver::default();
-        let (open, handler) = node_with_policy(23, observer.clone(), OpenPolicy);
+        let (open, handler) = node_with_policy(23, &observer, OpenPolicy);
         let (transport, _far_end) = ChannelTransport::pair();
         let conn = Authenticated::new_for_test(
             MessageTransport::new(transport),

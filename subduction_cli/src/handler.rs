@@ -23,7 +23,7 @@ use subduction_core::{
     effects::config::Config,
     handler::{Handler, sync::SyncHandler},
     peer::id::PeerId,
-    remote_heads::{RemoteHeads, RemoteHeadsNotifier},
+    remote_heads::{RemoteHeads, RemoteHeadsNotifier, RemoteHeadsStream},
     storage::metrics::MetricsStorage,
     subduction::error::{IoError, ListenError},
     transport::message::MessageTransport,
@@ -178,6 +178,14 @@ impl RemoteHeadsNotifier<Sendable> for CliHandler {
     ) -> BoxFuture<'_, ()> {
         self.core.notify_remote_heads(id, peer, heads)
     }
+
+    fn subscribe_remote_heads(&self) -> RemoteHeadsStream {
+        self.core.subscribe_remote_heads()
+    }
+
+    fn close_remote_heads(&self) {
+        self.core.close_remote_heads();
+    }
 }
 
 impl RemoteHeadsNotifier<Sendable> for CliHandlerOpenPolicy {
@@ -188,6 +196,14 @@ impl RemoteHeadsNotifier<Sendable> for CliHandlerOpenPolicy {
         heads: RemoteHeads,
     ) -> BoxFuture<'_, ()> {
         RemoteHeadsNotifier::notify_remote_heads(self.sync.as_ref(), id, peer, heads)
+    }
+
+    fn subscribe_remote_heads(&self) -> RemoteHeadsStream {
+        RemoteHeadsNotifier::<Sendable>::subscribe_remote_heads(self.sync.as_ref())
+    }
+
+    fn close_remote_heads(&self) {
+        RemoteHeadsNotifier::<Sendable>::close_remote_heads(self.sync.as_ref());
     }
 }
 

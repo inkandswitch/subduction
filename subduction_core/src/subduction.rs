@@ -95,7 +95,7 @@ use crate::{
     nonce_cache::NonceCache,
     peer::{counter::PeerCounter, id::PeerId},
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
-    remote_heads::{RemoteHeads, RemoteHeadsNotifier},
+    remote_heads::{RemoteHeads, RemoteHeadsNotifier, RemoteHeadsStream},
     spawn::Spawn,
     storage::{
         fetcher::Fetcher,
@@ -494,6 +494,17 @@ where
         PeerId::from(self.signer.verifying_key())
     }
 
+    /// Subscribe to changes in remote peers' heads, from now on.
+    ///
+    /// Each stream has its own bounded queue, holding the latest undelivered
+    /// heads per `(peer, sedimentree)`; a slow reader never holds up the
+    /// protocol or other subscribers. Drop the stream to unsubscribe. See
+    /// [`RemoteHeadsStream`].
+    #[must_use]
+    pub fn remote_heads(&self) -> RemoteHeadsStream {
+        self.handler.subscribe_remote_heads()
+    }
+
     /// Returns a reference to the nonce cache for replay protection.
     #[must_use]
     pub fn nonce_cache(&self) -> &NonceCache {
@@ -671,11 +682,14 @@ where
     /// Gracefully shut down the manager and listener loops by closing
     /// the channels they read from. Unlike [`Drop`] (which aborts mid-
     /// await), the listener drains its outstanding spawned `Handler::handle`
-    /// dispatch tasks before exiting. Idempotent.
+    /// dispatch tasks before exiting. Also ends every
+    /// [`remote_heads`](Self::remote_heads) stream, so observers driven from
+    /// them return. Idempotent.
     pub fn shutdown(&self) {
         self.storage.state.close();
         self.manager_channel.close();
         self.msg_queue.close();
+        self.handler.close_remote_heads();
     }
 
     /// Gracefully shut down a specific connection.

@@ -20,7 +20,6 @@ use futures::stream::{Abortable, Aborted};
 ///
 /// This lets the caller decide how they want to manage the listener's lifecycle,
 /// including the ability to abort it when needed.
-#[derive(Debug)]
 pub struct ListenerFuture<'a, Async: FutureForm> {
     fut: Pin<Box<Abortable<Async::Future<'a, ()>>>>,
 }
@@ -51,5 +50,13 @@ impl<Async: FutureForm> Future for ListenerFuture<'_, Async> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.fut.as_mut().poll(cx)
+    }
+}
+
+impl<Async: FutureForm> core::fmt::Debug for ListenerFuture<'_, Async> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ListenerFuture")
+            .field("aborted", &self.fut.is_aborted())
+            .finish_non_exhaustive()
     }
 }

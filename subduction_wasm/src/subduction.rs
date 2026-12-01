@@ -59,6 +59,7 @@ use subduction_core::{
     multiplexer::DEFAULT_ROUNDTRIP_TIMEOUT,
     nonce_cache::NonceCache,
     peer::{counter::PeerCounter, id::PeerId},
+    remote_heads::RunRemoteHeadsObserver,
     spawn::Spawn,
     subduction::{
         StorageTasks, Subduction,
@@ -119,6 +120,7 @@ pub struct Node {
     keyhive: Option<Rc<KeyhiveSync>>,
     runtime: Runtime,
     ephemeral_task: AbortHandle,
+    heads_task: Option<AbortHandle>,
 }
 impl core::fmt::Debug for Node {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -171,17 +173,12 @@ impl Node {
                 spawner.clone(),
             );
 
-        let observer = match opts.on_remote_heads() {
-            Some(f) => JsRemoteHeadsObserver::with_callback(f),
-            None => JsRemoteHeadsObserver::new(),
-        };
-        let sync_handler = SyncHandler::with_remote_heads_observer(
+        let sync_handler = SyncHandler::new(
             minimized_tree_store.clone(),
             connections.clone(),
             subscriptions.clone(),
             powerbox.clone(),
             depth_metric.clone(),
-            observer,
             spawner.clone(),
         )
         // Not required: receivers reset their marks on each new connection.
@@ -199,6 +196,10 @@ impl Node {
         );
         let ephemeral_for_node = ephemeral_handler.clone();
         let send_counter = sync_handler.send_counter().clone();
+        // Subscribe before any connection exists, so no report is missed.
+        let heads_observer = opts
+            .on_remote_heads()
+            .map(|f| (sync_handler.remote_heads(), JsRemoteHeadsObserver::new(f)));
         let keyhive_handler = Arc::new(Mutex::new(None));
         let keyhive = opts.keyhive().map(|access| {
             Rc::new(KeyhiveSync::new(
@@ -254,6 +255,9 @@ impl Node {
             }
             .boxed_local(),
         );
+        let heads_task = heads_observer.map(|(stream, observer)| {
+            spawner.spawn(Local::run_remote_heads_observer(stream, observer))
+        });
         Ok(Self {
             core,
             js_storage,
@@ -262,6 +266,7 @@ impl Node {
             keyhive,
             runtime,
             ephemeral_task,
+            heads_task,
         })
     }
 
@@ -285,6 +290,9 @@ impl Node {
     }
     fn start_close(&self) {
         self.ephemeral_task.abort();
+        if let Some(task) = &self.heads_task {
+            task.abort();
+        }
         let core = self.core.clone();
         let shutdown_core = core.clone();
         self.runtime.close(
@@ -563,6 +571,15 @@ impl Node {
         self.runtime.ensure_open()?;
         let signal = crate::stored::signal(options)?;
         crate::stored::wrap(self.core.load_and_watch(*id), self.runtime.clone(), signal)
+    }
+    /// Follow changes to remote peers' heads, from now on.
+    pub fn remote_heads(
+        &self,
+        options: Option<crate::remote_heads::JsRemoteHeadsOptions>,
+    ) -> Result<crate::remote_heads::JsRemoteHeadsUpdates, JsValue> {
+        self.runtime.ensure_open()?;
+        let signal = crate::stored::heads_signal(options)?;
+        crate::remote_heads::wrap(self.core.remote_heads(), self.runtime.clone(), signal)
     }
     /// Persist a commit using core values (also used by lifecycle integration tests).
     pub async fn store_commit(

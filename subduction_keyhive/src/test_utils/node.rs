@@ -46,7 +46,7 @@ use subduction_core::{
     effects::config::Config,
     handler::{Handler, sync::SyncHandler},
     peer::id::PeerId,
-    remote_heads::{RemoteHeads, RemoteHeadsNotifier},
+    remote_heads::{RemoteHeads, RemoteHeadsNotifier, RemoteHeadsStream},
     storage::memory::MemoryStorage,
     subduction::{
         Subduction,
@@ -475,6 +475,14 @@ impl<T: NodeTransport> RemoteHeadsNotifier<Sendable> for NodeHandler<T> {
         heads: RemoteHeads,
     ) -> BoxFuture<'_, ()> {
         RemoteHeadsNotifier::<Sendable>::notify_remote_heads(self.sync.as_ref(), id, peer, heads)
+    }
+
+    fn subscribe_remote_heads(&self) -> RemoteHeadsStream {
+        RemoteHeadsNotifier::<Sendable>::subscribe_remote_heads(self.sync.as_ref())
+    }
+
+    fn close_remote_heads(&self) {
+        RemoteHeadsNotifier::<Sendable>::close_remote_heads(self.sync.as_ref());
     }
 }
 

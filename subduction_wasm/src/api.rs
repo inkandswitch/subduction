@@ -637,6 +637,19 @@ impl SubductionApi {
         self.0.runtime.ensure_open()?;
         self.0.load_and_watch(&p::tree(id, "id")?, options)
     }
+    /// Follow changes to remote peers' heads, from now on. Each iterator has
+    /// its own queue holding the latest unread heads per (peer, tree), so a
+    /// slow reader never holds up sync or other readers.
+    ///
+    /// # Errors
+    /// Rejects aborted signals or construction after shutdown.
+    #[wasm_bindgen(js_name = remoteHeads)]
+    pub fn remote_heads(
+        &self,
+        options: Option<crate::remote_heads::JsRemoteHeadsOptions>,
+    ) -> Result<crate::remote_heads::JsRemoteHeadsUpdates, JsValue> {
+        self.0.remote_heads(options)
+    }
     /// Sync one tree with a peer, awaiting local response processing.
     #[wasm_bindgen(js_name = syncWithPeer)]
     pub fn sync_with_peer(

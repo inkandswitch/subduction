@@ -341,6 +341,9 @@ test('custom metrics receive canonical commit IDs and return numeric depths', as
 
 // onRemoteHeads: reports are filtered per (peer, tree) and forwarded only when the heads change.
 
+/** Let the heads observer task run; it is fed when the triggering call returns. */
+const settle = () => new Promise(resolveSettle => setTimeout(resolveSettle, 0));
+
 /** Resolve once `count()` stops changing for `ms`; reject if it is still changing after 5 s. */
 async function quiet(count, ms = 300) {
     const end = Date.now() + 5000;
@@ -360,9 +363,10 @@ function watched(t, { syncBack = false } = {}) {
     const signer = createMemorySigner();
     const n = node(t, {
         signer,
-        onRemoteHeads: (tree, peer, heads) => {
+        onRemoteHeads: async (tree, peer, heads) => {
             seen.push({ tree, peer, heads });
-            if (syncBack) queueMicrotask(() => { n.syncWithPeer(peer, tree).catch(() => {}); });
+            // Awaited, and calls back into the node: no deferral needed.
+            if (syncBack) await n.syncWithPeer(peer, tree).catch(() => {});
         },
     });
     return { n, seen, peer: signer.peerId() };
@@ -384,9 +388,11 @@ test('syncing a converged tree again reports nothing', async t => {
     await deadline(Subduction.link(a.n, b.n));
     await a.n.storeCommit(id(8), input(3));
     await deadline(b.n.syncWithPeer(a.peer, id(8)));
+    await settle();
     const before = b.seen.length;
     assert.ok(before >= 1, 'the first sync reports the heads');
     for (let k = 0; k < 5; k++) await deadline(b.n.syncWithPeer(a.peer, id(8)));
+    await settle();
     assert.equal(b.seen.length, before);
 });
 
@@ -397,6 +403,7 @@ test('reported heads are sorted and deduplicated', async t => {
     const heads = Array.from({ length: 8 }, (_, k) => require('node:crypto').createHash('sha256').update(`head ${k}`).digest('hex'));
     for (const [k, head] of heads.entries()) await a.n.storeCommit(id(6), { head, parents: [], blob: Uint8Array.of(k) });
     await deadline(b.n.syncWithPeer(a.peer, id(6)));
+    await settle();
     const reported = b.seen.at(-1).heads;
     assert.deepEqual(reported, [...heads].sort());
 });
@@ -407,10 +414,64 @@ test('disconnectAll clears the filter, so a re-linked peer is reported again', a
     await a.n.storeCommit(id(5), input(4));
     await deadline(b.n.syncWithPeer(a.peer, id(5)));
     await deadline(b.n.syncWithPeer(a.peer, id(5)));
+    await settle();
     const before = b.seen.length;
     assert.equal(before, 1, 'an unchanged re-sync reports nothing');
     await deadline(b.n.disconnectAll());
     await deadline(Subduction.link(a.n, b.n));
     await deadline(b.n.syncWithPeer(a.peer, id(5)));
+    await settle();
     assert.equal(b.seen.length, before + 1);
+});
+
+test('onRemoteHeads calls run one at a time, awaiting each returned Promise', async t => {
+    let running = 0, overlapped = false, calls = 0;
+    const signer = createMemorySigner();
+    const b = node(t, {
+        onRemoteHeads: async () => {
+            calls++;
+            running++;
+            overlapped ||= running > 1;
+            await new Promise(resolveSlow => setTimeout(resolveSlow, 20));
+            running--;
+        },
+    });
+    const a = node(t, { signer });
+    await deadline(Subduction.link(a, b));
+    for (let k = 1; k <= 3; k++) {
+        await a.storeCommit(id(10 + k), input(k));
+        await deadline(b.syncWithPeer(signer.peerId(), id(10 + k)));
+    }
+    await quiet(() => calls, 100);
+    assert.ok(calls >= 3, `one call per changed tree (${calls})`);
+    assert.equal(overlapped, false);
+});
+
+test('remoteHeads() iterates changes; break and close() unsubscribe', async t => {
+    const signer = createMemorySigner();
+    const a = node(t, { signer }), b = node(t);
+    await deadline(Subduction.link(a, b));
+
+    const updates = b.remoteHeads();
+    const second = b.remoteHeads();
+    await a.storeCommit(id(20), input(1));
+    await deadline(b.syncWithPeer(signer.peerId(), id(20)));
+
+    for await (const event of updates) {
+        assert.deepEqual(event, { id: id(20), peer: signer.peerId(), heads: sorted(await b.getHeads(id(20))) });
+        break;
+    }
+    assert.deepEqual(await updates.next(), { done: true }, 'break unsubscribes');
+
+    // Each iterator has its own queue: the first one's break did not consume this.
+    const { value } = await deadline(second.next());
+    assert.equal(value.id, id(20));
+
+    const pending = second.next();
+    second.close();
+    assert.deepEqual(await deadline(pending), { done: true }, 'close() ends a pending read');
+
+    const aborted = new AbortController();
+    aborted.abort(new Error('stop'));
+    assert.throws(() => b.remoteHeads({ signal: aborted.signal }), /stop/);
 });
