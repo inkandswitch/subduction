@@ -39,6 +39,12 @@ impl core::fmt::Debug for JsStorage {
 }
 
 impl JsStorage {
+    /// Whether the storage implements the optional method `name`.
+    fn has_method(&self, name: &str) -> Result<bool, JsStorageError> {
+        let method = p::field(self.as_ref(), name).map_err(JsStorageError::JsError)?;
+        Ok(method.is_function())
+    }
+
     async fn call(&self, name: &str, args: &[JsValue]) -> Result<JsValue, JsStorageError> {
         let method = p::field(self.as_ref(), name).map_err(JsStorageError::JsError)?;
         let method: Function = method
@@ -97,6 +103,26 @@ fn load_records<T: HasBlobMeta + Schema + EncodeFields + DecodeFields>(
         .collect()
 }
 
+/// Decode the payload of a stored envelope loaded without its blob. Like
+/// [`load_record`], this relies on the storage contract and does not verify the
+/// signature again. Unlike [`load_record`], this cannot check blob agreement.
+fn load_payload<T: Schema + EncodeFields + DecodeFields>(
+    value: &JsValue,
+) -> Result<T, JsStorageError> {
+    let signed = p::bytes(value, "signed[]").map_err(JsStorageError::JsError)?;
+    Ok(Signed::<T>::try_decode(&signed)?.try_decode_trusted_payload()?)
+}
+
+fn load_payloads<T: Schema + EncodeFields + DecodeFields>(
+    value: &JsValue,
+) -> Result<Vec<T>, JsStorageError> {
+    p::array(value, "signed")
+        .map_err(JsStorageError::JsError)?
+        .iter()
+        .map(load_payload)
+        .collect()
+}
+
 fn load_ids(value: &JsValue) -> Result<Set<CommitId>, JsStorageError> {
     p::ids(value, "ids")
         .map(|ids| ids.into_iter().collect())
@@ -141,9 +167,7 @@ impl Storage<Local> for JsStorage {
         id: SedimentreeId,
     ) -> LocalBoxFuture<'_, Result<bool, Self::Error>> {
         Local::from_future(async move {
-            let method = p::field(self.as_ref(), "containsSedimentreeId")
-                .map_err(JsStorageError::JsError)?;
-            if method.is_undefined() {
+            if !self.has_method("containsSedimentreeId")? {
                 return Ok(self.load_all_sedimentree_ids().await?.contains(&id));
             }
             self.call("containsSedimentreeId", &[id_value(id)])
@@ -197,7 +221,12 @@ impl Storage<Local> for JsStorage {
         &self,
         id: SedimentreeId,
     ) -> LocalBoxFuture<'_, Result<Vec<LooseCommit>, Self::Error>> {
-        Local::from_future(load_loose_commit_metas_via_full(self, id))
+        Local::from_future(async move {
+            if !self.has_method("loadAllCommitMetas")? {
+                return load_loose_commit_metas_via_full(self, id).await;
+            }
+            load_payloads(&self.call("loadAllCommitMetas", &[id_value(id)]).await?)
+        })
     }
     fn load_loose_commit(
         &self,
@@ -274,7 +303,12 @@ impl Storage<Local> for JsStorage {
         &self,
         id: SedimentreeId,
     ) -> LocalBoxFuture<'_, Result<Vec<Fragment>, Self::Error>> {
-        Local::from_future(load_fragment_metas_via_full(self, id))
+        Local::from_future(async move {
+            if !self.has_method("loadAllFragmentMetas")? {
+                return load_fragment_metas_via_full(self, id).await;
+            }
+            load_payloads(&self.call("loadAllFragmentMetas", &[id_value(id)]).await?)
+        })
     }
     fn load_fragment(
         &self,

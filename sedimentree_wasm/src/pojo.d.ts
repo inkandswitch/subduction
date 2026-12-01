@@ -55,12 +55,14 @@ export interface SedimentreeStorage {
     loadCommit(id: SedimentreeId, head: CommitId): Promise<StoredCommit | null>;
     listCommitIds(id: SedimentreeId): Promise<CommitId[]>;
     loadAllCommits(id: SedimentreeId): Promise<StoredCommit[]>;
+    loadAllCommitMetas?(id: SedimentreeId): Promise<Uint8Array[]>;
     deleteCommit(id: SedimentreeId, head: CommitId): Promise<void>;
     deleteAllCommits(id: SedimentreeId): Promise<void>;
     saveFragment(id: SedimentreeId, head: CommitId, signed: Uint8Array, blob: Uint8Array): Promise<void>;
     loadFragment(id: SedimentreeId, head: CommitId): Promise<StoredFragment | null>;
     listFragmentIds(id: SedimentreeId): Promise<CommitId[]>;
     loadAllFragments(id: SedimentreeId): Promise<StoredFragment[]>;
+    loadAllFragmentMetas?(id: SedimentreeId): Promise<Uint8Array[]>;
     deleteFragment(id: SedimentreeId, head: CommitId): Promise<void>;
     deleteAllFragments(id: SedimentreeId): Promise<void>;
     saveBatchAll(id: SedimentreeId,

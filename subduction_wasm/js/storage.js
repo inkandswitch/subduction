@@ -1,6 +1,7 @@
 // Structural backends, exported by the wasm-bodge wrapper without a Wasm round
 // trip. Only persist locally signed or previously verified envelopes: reloading
-// through Rust checks encoding and blob agreement, not signatures again.
+// through Rust checks encoding, and blob agreement whenever the blob is loaded,
+// but not signatures again.
 //
 // These local-realm intrinsic getters work on foreign-realm typed arrays because
 // they inspect internal slots, not the receiver's prototype or instanceof. Calling
