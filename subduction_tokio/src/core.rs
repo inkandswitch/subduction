@@ -19,6 +19,7 @@ use subduction_core::{
     handler::sync::SyncHandler,
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
+    remote_heads::RemoteHeadsStream,
     storage::traits::Storage,
     stored::StoredUpdates,
     subduction::{Subduction, builder::SubductionBuilder},
@@ -47,6 +48,7 @@ pub struct PeerSyncReport {
 pub(crate) trait Core: Send + Sync {
     fn shutdown(&self);
     fn load_and_watch(&self, id: SedimentreeId) -> StoredUpdates;
+    fn remote_heads(&self) -> RemoteHeadsStream;
     fn add(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>>;
     fn remove(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>>;
     fn store(
@@ -86,6 +88,9 @@ where
     }
     fn load_and_watch(&self, id: SedimentreeId) -> StoredUpdates {
         self.0.load_and_watch(id)
+    }
+    fn remote_heads(&self) -> RemoteHeadsStream {
+        self.0.remote_heads()
     }
     fn add(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move {
