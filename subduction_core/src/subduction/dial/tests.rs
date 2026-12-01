@@ -8,7 +8,7 @@ use crate::{
     minimized_tree_store::memory::MemoryMinimizedTreeStore,
     nonce_cache::NonceCache,
     policy::{connection::ConnectionPolicy, open::OpenPolicy, storage::StoragePolicy},
-    remote_heads::RemoteHeads,
+    remote_heads::{RemoteHeads, RemoteHeadsStream},
     storage::memory::MemoryStorage,
     subduction::builder::SubductionBuilder,
     test_utils::{ChannelConn, TestEffects, TestNode, make_peer_id, make_signer, spawn_node},
@@ -647,6 +647,14 @@ impl RemoteHeadsNotifier<Sendable> for Stall {
         heads: RemoteHeads,
     ) -> BoxFuture<'_, ()> {
         self.inner.notify_remote_heads(id, peer, heads)
+    }
+
+    fn subscribe_remote_heads(&self) -> RemoteHeadsStream {
+        self.inner.subscribe_remote_heads()
+    }
+
+    fn close_remote_heads(&self) {
+        self.inner.close_remote_heads();
     }
 }
 

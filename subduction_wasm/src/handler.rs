@@ -20,7 +20,7 @@ use subduction_core::{
     connection::message::SyncMessage,
     handler::{Handler, sync::SyncHandler},
     peer::id::PeerId,
-    remote_heads::{RemoteHeads, RemoteHeadsNotifier},
+    remote_heads::{RemoteHeads, RemoteHeadsNotifier, RemoteHeadsStream},
     subduction::error::{IoError, ListenError},
     transport::message::MessageTransport,
 };
@@ -32,7 +32,6 @@ use crate::{
     clock::JsClock,
     keyhive::KeyhiveSync,
     policy::ephemeral::JsEphemeralPolicy,
-    remote_heads::JsRemoteHeadsObserver,
     runtime::ManagedTransport,
     subduction::{JsDepthMetric, WasmEffects, WasmSpawn},
     wire::WireMessage,
@@ -170,8 +169,7 @@ impl Handler<Local, WasmConn> for WasmKeyhiveHandler {
 
 // ── WasmComposedHandler ──────────────────────────────────────────────
 
-type WasmSyncHandler =
-    SyncHandler<Local, WasmEffects, WasmConn, JsDepthMetric, JsRemoteHeadsObserver>;
+type WasmSyncHandler = SyncHandler<Local, WasmEffects, WasmConn, JsDepthMetric>;
 
 type WasmEphemeralHandler =
     EphemeralHandler<Local, WasmConn, JsEphemeralPolicy, JsClock, WasmSpawn>;
@@ -213,6 +211,14 @@ impl RemoteHeadsNotifier<Local> for WasmComposedHandler {
         heads: RemoteHeads,
     ) -> LocalBoxFuture<'_, ()> {
         self.sync.notify_remote_heads(id, peer, heads)
+    }
+
+    fn subscribe_remote_heads(&self) -> RemoteHeadsStream {
+        self.sync.subscribe_remote_heads()
+    }
+
+    fn close_remote_heads(&self) {
+        self.sync.close_remote_heads();
     }
 }
 

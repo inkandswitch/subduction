@@ -22,7 +22,7 @@ use subduction_core::{
     handler::Handler,
     peer::id::PeerId,
     policy::open::OpenPolicy,
-    remote_heads::{RemoteHeads, RemoteHeadsNotifier},
+    remote_heads::{RemoteHeads, RemoteHeadsNotifier, RemoteHeadsStream},
     storage::memory::MemoryStorage,
     subduction::{Subduction, builder::SubductionBuilder, error::ListenError},
     transport::{
@@ -159,6 +159,12 @@ impl RemoteHeadsNotifier<Sendable> for RejectMessages {
     ) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
+
+    fn subscribe_remote_heads(&self) -> RemoteHeadsStream {
+        RemoteHeadsStream::ended()
+    }
+
+    fn close_remote_heads(&self) {}
 }
 type Node = Subduction<
     'static,

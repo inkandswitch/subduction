@@ -1,6 +1,8 @@
-//! An observer set via [`SubductionBuilder::heads_observer`] must be wired
-//! into the built [`SyncHandler`]: fresh heads updates reach the observer,
-//! stale ones (non-increasing per-peer counter) are filtered out.
+//! An async observer driven from [`Subduction::remote_heads`] sees fresh
+//! heads updates; stale ones (non-increasing per-peer counter) are filtered
+//! out; and a panicking observer stops only its own task.
+//!
+//! [`Subduction::remote_heads`]: subduction_core::subduction::Subduction::remote_heads
 //!
 //! Regression guard for the builder silently discarding the observer.
 
@@ -10,6 +12,7 @@ use core::time::Duration;
 use std::sync::{Arc, Mutex};
 
 use future_form::Sendable;
+use futures::{StreamExt, future::BoxFuture};
 use sedimentree_core::{id::SedimentreeId, loose_commit::id::CommitId};
 use subduction_core::{
     connection::{
@@ -18,7 +21,7 @@ use subduction_core::{
     },
     peer::id::PeerId,
     policy::open::OpenPolicy,
-    remote_heads::{RemoteHeads, RemoteHeadsObserver},
+    remote_heads::{RemoteHeads, RemoteHeadsObserver, RunRemoteHeadsObserver},
     storage::memory::MemoryStorage,
     subduction::builder::SubductionBuilder,
 };
@@ -36,12 +39,19 @@ impl RecordingObserver {
     }
 }
 
-impl RemoteHeadsObserver for RecordingObserver {
-    fn on_remote_heads(&self, id: SedimentreeId, peer: PeerId, heads: RemoteHeads) {
-        self.seen
-            .lock()
-            .expect("observer mutex poisoned")
-            .push((id, peer, heads));
+impl RemoteHeadsObserver<Sendable> for RecordingObserver {
+    fn on_remote_heads(
+        &self,
+        id: SedimentreeId,
+        peer: PeerId,
+        heads: RemoteHeads,
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.seen
+                .lock()
+                .expect("observer mutex poisoned")
+                .push((id, peer, heads));
+        })
     }
 }
 
@@ -63,11 +73,14 @@ async fn builder_observer_receives_heads_updates() -> TestResult {
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
         .timer(InstantTimeout)
-        .heads_observer(observer.clone())
         .build::<Sendable, ChannelMockConnection<SyncMessage>>();
 
     let actor_task = tokio::spawn(actor_fut);
     let listener_task = tokio::spawn(listener_fut);
+    let observer_task = tokio::spawn(Sendable::run_remote_heads_observer(
+        subduction.remote_heads(),
+        observer.clone(),
+    ));
 
     let peer_id = PeerId::new([1u8; 32]);
     let (conn, handle) = ChannelMockConnection::new_with_handle(peer_id);
@@ -97,6 +110,7 @@ async fn builder_observer_receives_heads_updates() -> TestResult {
 
     actor_task.abort();
     listener_task.abort();
+    observer_task.abort();
     Ok(())
 }
 
@@ -109,11 +123,14 @@ async fn stale_heads_updates_are_filtered() -> TestResult {
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
         .timer(InstantTimeout)
-        .heads_observer(observer.clone())
         .build::<Sendable, ChannelMockConnection<SyncMessage>>();
 
     let actor_task = tokio::spawn(actor_fut);
     let listener_task = tokio::spawn(listener_fut);
+    let observer_task = tokio::spawn(Sendable::run_remote_heads_observer(
+        subduction.remote_heads(),
+        observer.clone(),
+    ));
 
     let peer_id = PeerId::new([2u8; 32]);
     let (conn, handle) = ChannelMockConnection::new_with_handle(peer_id);
@@ -167,5 +184,73 @@ async fn stale_heads_updates_are_filtered() -> TestResult {
 
     actor_task.abort();
     listener_task.abort();
+    observer_task.abort();
+    Ok(())
+}
+
+/// Panics on every report.
+#[derive(Clone, Copy, Debug)]
+struct PanickingObserver;
+
+impl RemoteHeadsObserver<Sendable> for PanickingObserver {
+    fn on_remote_heads(
+        &self,
+        _id: SedimentreeId,
+        _peer: PeerId,
+        _heads: RemoteHeads,
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(async { panic!("observer failure") })
+    }
+}
+
+/// A panicking observer ends only its own task: later messages are still
+/// dispatched and reported to other subscribers.
+#[tokio::test]
+async fn panicking_observer_does_not_stop_the_node() -> TestResult {
+    let (subduction, _handler, listener_fut, actor_fut) = SubductionBuilder::new()
+        .signer(test_signer())
+        .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
+        .spawner(TokioSpawn)
+        .timer(InstantTimeout)
+        .build::<Sendable, ChannelMockConnection<SyncMessage>>();
+
+    let actor_task = tokio::spawn(actor_fut);
+    let listener_task = tokio::spawn(listener_fut);
+    let observer_task = tokio::spawn(Sendable::run_remote_heads_observer(
+        subduction.remote_heads(),
+        PanickingObserver,
+    ));
+    let mut stream = subduction.remote_heads();
+
+    let peer_id = PeerId::new([3u8; 32]);
+    let (conn, handle) = ChannelMockConnection::new_with_handle(peer_id);
+    subduction.add_connection(conn.authenticated()).await?;
+
+    for n in 1..=2u8 {
+        let id = SedimentreeId::new([n; 32]);
+        handle
+            .inbound_tx
+            .send(SyncMessage::HeadsUpdate {
+                id,
+                heads: RemoteHeads {
+                    counter: u64::from(n),
+                    heads: vec![CommitId::new([n; 32])],
+                },
+            })
+            .await?;
+        let event = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await?
+            .ok_or("stream ended")?;
+        assert_eq!(event.id, id);
+        tokio::task::yield_now().await;
+    }
+
+    assert!(
+        !listener_task.is_finished(),
+        "the listener survived the panic"
+    );
+    actor_task.abort();
+    listener_task.abort();
+    observer_task.abort();
     Ok(())
 }
