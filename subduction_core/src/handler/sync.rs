@@ -288,13 +288,13 @@ impl<
     fn on_peer_connect(&self, peer: PeerId) -> Async::Future<'_, ()> {
         // A new connection may come from a restarted process whose counter
         // started over; its old marks would drop its reports as stale.
-        Async::from_future(async move { self.heads_notifier.remove_peer(peer).await })
+        Async::from_future(async move { self.heads_notifier.reset_peer(peer).await })
     }
 
     fn on_peer_disconnect(&self, peer: PeerId) -> Async::Future<'_, ()> {
         // The send counter survives (see `PeerCounter`); notifier entries are
         // per-session.
-        Async::from_future(async move { self.heads_notifier.remove_peer(peer).await })
+        Async::from_future(async move { self.heads_notifier.reset_peer(peer).await })
     }
 }
 
