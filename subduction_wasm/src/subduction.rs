@@ -181,8 +181,8 @@ impl Node {
             depth_metric.clone(),
             spawner.clone(),
         )
-        // Not required: receivers reset their marks on each new connection.
-        // Kept until the seeding is removed across the workspace.
+        // Seeded so a restarted page starts above anything its previous run
+        // sent; see `subduction_core::peer::counter`.
         .with_send_counter(PeerCounter::with_seed(date_now_micros_seed));
         let eph_policy = opts
             .ephemeral_policy()

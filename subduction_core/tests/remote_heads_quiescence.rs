@@ -718,3 +718,83 @@ mod invalid_pushes {
         assert_not_notified(commit, Blob::new(b"actual, different".to_vec())).await
     }
 }
+
+/// Allows connections and writes, refuses every read.
+#[derive(Debug, Clone, Copy)]
+struct DenyReads;
+
+#[derive(Debug, thiserror::Error)]
+#[error("reads are refused")]
+struct ReadsRefused;
+
+impl ConnectionPolicy<Sendable> for DenyReads {
+    type ConnectionDisallowed = Infallible;
+
+    fn authorize_connect(&self, _peer: PeerId) -> BoxFuture<'_, Result<(), Infallible>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl StoragePolicy<Sendable> for DenyReads {
+    type FetchDisallowed = ReadsRefused;
+    type PutDisallowed = Infallible;
+
+    fn authorize_fetch(
+        &self,
+        _peer: PeerId,
+        _id: SedimentreeId,
+    ) -> BoxFuture<'_, Result<(), ReadsRefused>> {
+        Box::pin(async { Err(ReadsRefused) })
+    }
+
+    fn authorize_put(
+        &self,
+        _requestor: PeerId,
+        _author: VerifiedAuthor,
+        _id: SedimentreeId,
+    ) -> BoxFuture<'_, Result<(), Infallible>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn filter_authorized_fetch(
+        &self,
+        _peer: PeerId,
+        _ids: Vec<SedimentreeId>,
+    ) -> BoxFuture<'_, Vec<SedimentreeId>> {
+        Box::pin(async { Vec::new() })
+    }
+}
+
+/// `HeadsUpdate` heads are unverified claims, and observers act on them, so
+/// a peer that may not read a tree cannot report heads for it.
+#[tokio::test]
+async fn heads_update_needs_read_access() -> TestResult {
+    let observer = RecordingObserver::default();
+    let (_node, handler) = node_with_policy(41, &observer, DenyReads);
+    let (transport, _far_end) = ChannelTransport::pair();
+    let conn = Authenticated::new_for_test(
+        MessageTransport::new(transport),
+        peer_id(42),
+        Direction::Accepted,
+    );
+
+    handler
+        .handle(
+            &conn,
+            SyncMessage::HeadsUpdate {
+                id: SedimentreeId::new([43u8; 32]),
+                heads: RemoteHeads {
+                    counter: 1,
+                    heads: vec![CommitId::new([44u8; 32])],
+                },
+            },
+        )
+        .await?;
+
+    assert!(
+        observer.deliveries().is_empty(),
+        "heads from a peer without read access reached the observer: {:?}",
+        observer.deliveries()
+    );
+    Ok(())
+}

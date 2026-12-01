@@ -418,8 +418,11 @@ impl<Sign, Sp, Store, Timer, Met, Trees> SubductionBuilder<Sign, Sp, Store, Time
     }
 
     /// Override the shared per-peer send counter. Defaults to an unseeded
-    /// counter, which is sufficient: receivers reset their per-peer state
-    /// on each new connection (see the `peer::counter` module docs).
+    /// counter. Embedders with a clock should pass a seeded one
+    /// ([`PeerCounter::with_seed`]): receivers reset their per-peer state on
+    /// each new connection, but only a seeded counter keeps a report in
+    /// flight from a previous process from overriding newer ones (see the
+    /// `peer::counter` module docs).
     #[must_use]
     pub fn send_counter(mut self, counter: PeerCounter) -> Self {
         self.send_counter = Some(counter);

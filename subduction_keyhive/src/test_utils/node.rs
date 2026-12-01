@@ -288,8 +288,8 @@ impl Node<ChannelTransport> {
         if accepted.is_err() {
             // Undo our half, so a refused connection leaves no live peer
             // behind that later syncs would send into and time out on.
+            // Fires `on_peer_disconnect`, which also cleans up keyhive.
             let Ok(_) = self.subduction.disconnect_from_peer(&other.peer_id()).await;
-            self.keyhive_handler.remove_peer(other.peer_id()).await;
         }
         accepted
     }

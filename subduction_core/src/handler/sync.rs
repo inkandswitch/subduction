@@ -48,6 +48,7 @@ use crate::{
     },
     minimized_tree_store::MinimizedTreeStore,
     peer::id::PeerId,
+    policy::storage::StoragePolicy,
     spawn::Spawn,
     storage::{
         mutation::MutationError, powerbox::StoragePowerbox, putter::Putter, state::cache::Resident,
@@ -545,8 +546,23 @@ impl<
                 None
             }
             SyncMessage::HeadsUpdate { id, heads } => {
-                tracing::debug!(peer = %from, tree = ?id, heads = heads.heads.len(), "peer reports heads");
-                self.heads_notifier.notify(id, from, heads).await;
+                // Unverified claims: report them only from a peer allowed to
+                // read the tree, since observers act on them (often by
+                // syncing with that peer, which needs the same permission).
+                // A peer allowed only to write gets its post-ingest ack
+                // dropped here.
+                if self
+                    .storage
+                    .policy()
+                    .authorize_fetch(from, id)
+                    .await
+                    .is_ok()
+                {
+                    tracing::debug!(peer = %from, tree = ?id, heads = heads.heads.len(), "peer reports heads");
+                    self.heads_notifier.notify(id, from, heads).await;
+                } else {
+                    tracing::debug!(peer = %from, tree = ?id, "ignoring heads from a peer not allowed to fetch the tree");
+                }
                 None
             }
         };
@@ -628,8 +644,9 @@ impl<
             .map_err(IoError::from)?;
 
         // Report heads only after the commit is verified, authorized, and
-        // stored. Other paths are weaker: `HeadsUpdate` reports without an
-        // authorization check, and `responder_heads` before ingest.
+        // stored. Other paths are weaker: `HeadsUpdate` is checked only for
+        // the sender's read access, and `responder_heads` is reported before
+        // ingest.
         self.heads_notifier.notify(id, *from, sender_heads).await;
 
         let fanout = if was_new {

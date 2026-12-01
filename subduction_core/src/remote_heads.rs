@@ -203,13 +203,25 @@ impl HeadsDigest {
     }
 }
 
+/// Sort and deduplicate `heads` in place, and digest the result.
+///
+/// Senders build `heads` from a `Set` with unspecified order; canonicalizing
+/// makes equal sets compare equal, and `heads` is delivered in this form.
+fn canonicalize(heads: &mut Vec<CommitId>) -> HeadsDigest {
+    heads.sort_unstable();
+    heads.dedup();
+    HeadsDigest::of(heads)
+}
+
 /// How many `(peer, sedimentree)` entries one peer may occupy, in the filter
 /// and in each subscriber's queue.
 ///
 /// `HeadsUpdate` names an arbitrary sedimentree with no authorship to check,
 /// so an unbounded map lets a peer grow memory by streaming fresh ids. Past
-/// the cap, filter updates are still delivered but not recorded, so
-/// quiescence is lost for that peer's excess trees. A stalled subscriber
+/// the cap, reports for further trees from that peer are dropped until its
+/// next session ([`reset_peer`](FilteredHeadsNotifier::reset_peer)):
+/// delivering them unrecorded would let one peer fire observers (and the
+/// syncs they start) without limit. A stalled subscriber
 /// holding the cap drops reports for further trees from that peer; the filter
 /// has already recorded them, so that subscriber sees those trees again only
 /// when their heads next change. A memory bound, not a tuning knob.
@@ -258,12 +270,6 @@ impl FilteredHeadsNotifier {
             return;
         }
 
-        // Senders build `heads` from a `Set` with unspecified order;
-        // canonicalize so equal sets compare equal.
-        heads.heads.sort_unstable();
-        heads.heads.dedup();
-        let digest = HeadsDigest::of(&heads.heads);
-
         let filter = self.peers.lock().await.entry(peer).or_default().clone();
         let mut filter = filter.lock().await;
         let PeerFilter {
@@ -275,11 +281,14 @@ impl FilteredHeadsNotifier {
         match reported.entry(id) {
             Entry::Occupied(mut entry) => {
                 let last = entry.get_mut();
+                // Checked before canonicalizing, so a stale report costs
+                // nothing.
                 if heads.counter <= last.counter {
                     return;
                 }
 
                 last.counter = heads.counter;
+                let digest = canonicalize(&mut heads.heads);
                 if last.heads == digest {
                     return;
                 }
@@ -288,23 +297,24 @@ impl FilteredHeadsNotifier {
             }
             Entry::Vacant(slot) => {
                 if at_cap {
-                    // At the cap: deliver without recording. Warn once per session.
+                    // Warn once per session.
                     if *cap_warned {
-                        tracing::trace!(peer = %peer, tree = ?id, "heads notifier at cap; delivering without recording");
+                        tracing::trace!(peer = %peer, tree = ?id, "heads notifier at cap; dropping report");
                     } else {
                         *cap_warned = true;
                         tracing::warn!(
                             peer = %peer,
                             cap = MAX_TREES_PER_PEER,
-                            "heads notifier at its per-peer cap; delivering without recording"
+                            "heads notifier at its per-peer cap; dropping reports for further trees"
                         );
                     }
-                } else {
-                    slot.insert(Reported {
-                        counter: heads.counter,
-                        heads: digest,
-                    });
+                    return;
                 }
+
+                slot.insert(Reported {
+                    counter: heads.counter,
+                    heads: canonicalize(&mut heads.heads),
+                });
             }
         }
 
@@ -326,8 +336,11 @@ impl FilteredHeadsNotifier {
     /// two cannot publish out of order. With a sender whose counter keeps
     /// rising across restarts (seeded, see [`PeerCounter`]), a report from
     /// the old connection that arrives after one from the new connection is
-    /// then filtered as stale. The emptied entry stays, so the map grows with
-    /// distinct peers seen, as [`PeerCounter`]'s does.
+    /// then filtered as stale. The emptied entry stays (removing it would let
+    /// an old and a new `notify` run under different locks again), so the map
+    /// grows by one small entry per distinct peer seen, as [`PeerCounter`]'s
+    /// does. Under an open connection policy, a client that cycles through
+    /// fresh keypairs adds one entry per identity.
     ///
     /// [`Handler::on_peer_connect`]: crate::handler::Handler::on_peer_connect
     /// [`Handler::on_peer_disconnect`]: crate::handler::Handler::on_peer_disconnect
@@ -536,6 +549,10 @@ impl Queue {
 /// or other subscribers. Reports for different pairs are yielded in the
 /// order they first became pending.
 ///
+/// Coalescing compares a report with what is pending, not with what this
+/// stream last yielded: if a pair's heads go A → B → A while the reader is
+/// busy, it receives A again.
+///
 /// Sees changes from the moment it is created; there is no snapshot of
 /// earlier heads. Ends once the notifier is closed (for example by
 /// [`Subduction::shutdown`]) or dropped, and the queue is drained.
@@ -584,12 +601,15 @@ impl Stream for RemoteHeadsStream {
         // Register before looking, so a push or close after the check still
         // wakes us.
         queue.waker.register(cx.waker());
-        let shutdown = this
-            .shutdown
-            .get_or_insert_with(|| Box::pin(queue.shutdown.event.listen()));
-        if shutdown.as_mut().poll(cx).is_ready() {
-            // Fired: the flag is set. Re-listen on a later poll if needed.
-            this.shutdown = None;
+        // Once closed, the flag (checked below) is enough; a fresh listener
+        // would never fire.
+        if !queue.shutdown.is_closed() {
+            let shutdown = this
+                .shutdown
+                .get_or_insert_with(|| Box::pin(queue.shutdown.event.listen()));
+            if shutdown.as_mut().poll(cx).is_ready() {
+                this.shutdown = None;
+            }
         }
 
         // Only pushers contend for the lock, and each wakes us after
@@ -819,10 +839,10 @@ mod tests {
             });
     }
 
-    /// Past the cap, updates are delivered but not recorded, the warning
+    /// Past the cap, reports for further trees are dropped, the warning
     /// fires once, and `reset_peer` frees the budget.
     #[tokio::test]
-    async fn cap_delivers_without_recording() {
+    async fn cap_drops_further_trees() {
         let notifier = FilteredHeadsNotifier::new();
         let mut stream = notifier.subscribe();
         let p = peer(1);
@@ -832,7 +852,10 @@ mod tests {
             notifier.notify(tree_from(t), p, heads(1, &[1])).await;
             delivered += drain(&mut stream).len();
         }
-        assert_eq!(delivered, MAX_TREES_PER_PEER + 1, "every update delivered");
+        assert_eq!(
+            delivered, MAX_TREES_PER_PEER,
+            "the tree past the cap is dropped"
+        );
 
         let recorded = |notifier: &FilteredHeadsNotifier| {
             let peers = notifier.peers.try_lock().expect("uncontended");
@@ -842,11 +865,12 @@ mod tests {
         };
         assert_eq!(recorded(&notifier), (MAX_TREES_PER_PEER, true));
 
-        // The excess tree is never remembered: identical heads are delivered again.
+        // Past the cap, every report for a further tree is dropped, so a peer
+        // cannot keep observers firing by repeating or inventing ids.
         notifier
-            .notify(tree_from(MAX_TREES_PER_PEER), p, heads(2, &[1]))
+            .notify(tree_from(MAX_TREES_PER_PEER), p, heads(2, &[2]))
             .await;
-        assert_eq!(drain(&mut stream).len(), 1);
+        assert!(drain(&mut stream).is_empty());
 
         // A recorded tree still filters.
         notifier.notify(tree_from(0), p, heads(3, &[1])).await;
@@ -874,7 +898,7 @@ mod tests {
         let p = peer(2);
 
         let mut live_seen = 0;
-        for t in 0..=MAX_TREES_PER_PEER {
+        for t in 0..MAX_TREES_PER_PEER {
             for counter in 1..=2 {
                 notifier
                     .notify(
@@ -886,7 +910,15 @@ mod tests {
                 live_seen += drain(&mut live).len();
             }
         }
-        assert_eq!(live_seen, 2 * (MAX_TREES_PER_PEER + 1));
+        assert_eq!(live_seen, 2 * MAX_TREES_PER_PEER);
+
+        // A new session frees the filter's budget, but the stalled queue is
+        // still full: it drops the new tree while the live reader gets it.
+        notifier.reset_peer(p).await;
+        notifier
+            .notify(tree_from(MAX_TREES_PER_PEER), p, heads(3, &[3]))
+            .await;
+        assert_eq!(drain(&mut live).len(), 1);
 
         let backlog = drain(&mut stalled);
         assert_eq!(backlog.len(), MAX_TREES_PER_PEER, "one per pair, capped");
@@ -897,7 +929,7 @@ mod tests {
 
         // Caught up: new trees are accepted again.
         notifier
-            .notify(tree_from(MAX_TREES_PER_PEER + 1), p, heads(3, &[3]))
+            .notify(tree_from(MAX_TREES_PER_PEER + 1), p, heads(4, &[4]))
             .await;
         assert_eq!(drain(&mut stalled).len(), 1);
     }
