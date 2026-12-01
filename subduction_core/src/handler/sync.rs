@@ -324,16 +324,44 @@ impl<
 // RemoteHeadsNotifier implementation
 // ---------------------------------------------------------------------------
 
+#[future_form(
+    Sendable where
+        E::MinimizedTreeStore: Send + Sync,
+        <E::MinimizedTreeStore as MinimizedTreeStore<Sendable>>::Error: Send,
+        <E::MinimizedTreeStore as MinimizedTreeStore<Sendable>>::Generation: Send + Sync,
+        E::Policy: Send + Sync,
+        E::Spawner: Send + Sync + 'static,
+        E::Storage: Send + Sync,
+        E::FetchDisallowed: Send + 'static,
+        E::PutDisallowed: Send + 'static,
+        E::StorageError: Send + 'static,
+        Conn: Connection<Sendable, SyncMessage> + PartialEq + Clone + Send + Sync + Debug + 'static,
+        Conn::SendError: Send + 'static,
+        Conn::RecvError: Send + 'static,
+        Conn::DisconnectionError: Send + 'static,
+        Metric: DepthMetric + Send + Sync,
+        R: RemoteHeadsObserver + Send + Sync,
+    Local where
+        E::Spawner: 'static,
+        Conn: Connection<Local, SyncMessage> + PartialEq + Clone + Debug + 'static,
+        Metric: DepthMetric,
+        R: RemoteHeadsObserver
+)]
 impl<
     Async: FutureForm,
     E: HasMinimizedTreeStore<Async> + HasStoragePolicy<Async> + HasSpawner<Async> + HasStorage<Async>,
     Conn: Connection<Async, SyncMessage> + PartialEq + Clone + 'static,
     Metric: DepthMetric,
     R: RemoteHeadsObserver,
-> RemoteHeadsNotifier for SyncHandler<Async, E, Conn, Metric, R>
+> RemoteHeadsNotifier<Async> for SyncHandler<Async, E, Conn, Metric, R>
 {
-    fn notify_remote_heads(&self, id: SedimentreeId, peer: PeerId, heads: RemoteHeads) {
-        self.heads_notifier.notify(id, peer, heads);
+    fn notify_remote_heads(
+        &self,
+        id: SedimentreeId,
+        peer: PeerId,
+        heads: RemoteHeads,
+    ) -> Async::Future<'_, ()> {
+        Async::from_future(async move { self.heads_notifier.notify(id, peer, heads).await })
     }
 }
 
@@ -474,7 +502,7 @@ impl<
                 blob,
                 sender_heads,
             } => {
-                self.heads_notifier.notify(id, from, sender_heads);
+                self.heads_notifier.notify(id, from, sender_heads).await;
                 self.recv_commit(&from, id, &commit, blob, conn).await?
             }
             SyncMessage::Fragment {
@@ -483,7 +511,7 @@ impl<
                 blob,
                 sender_heads,
             } => {
-                self.heads_notifier.notify(id, from, sender_heads);
+                self.heads_notifier.notify(id, from, sender_heads).await;
                 self.recv_fragment(&from, id, &fragment, blob, conn).await?
             }
             SyncMessage::BatchSyncRequest(BatchSyncRequest {
@@ -535,7 +563,7 @@ impl<
             }
             SyncMessage::HeadsUpdate { id, heads } => {
                 tracing::debug!(peer = %from, tree = ?id, heads = heads.heads.len(), "peer reports heads");
-                self.heads_notifier.notify(id, from, heads);
+                self.heads_notifier.notify(id, from, heads).await;
                 None
             }
         };

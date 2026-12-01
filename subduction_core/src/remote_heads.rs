@@ -12,6 +12,7 @@
 use alloc::{sync::Arc, vec::Vec};
 
 use async_lock::Mutex;
+use future_form::FutureForm;
 use sedimentree_core::{collections::Map, id::SedimentreeId, loose_commit::id::CommitId};
 
 use crate::peer::id::PeerId;
@@ -91,14 +92,10 @@ impl<R: RemoteHeadsObserver> FilteredHeadsNotifier<R> {
 
     /// Notify the observer if the heads are not stale.
     ///
-    /// Uses [`Mutex::try_lock`] for `no_std`/Wasm compatibility. If the
-    /// lock is contended (rare — held for nanoseconds), the update is
-    /// dropped rather than forwarded unfiltered.
-    pub fn notify(&self, id: SedimentreeId, peer: PeerId, heads: RemoteHeads) {
-        let Some(mut counters) = self.recv_counter.try_lock() else {
-            tracing::debug!(peer = %peer, "recv_counter contended, dropping heads update");
-            return;
-        };
+    /// Waits for the lock rather than dropping the update when it is
+    /// contended.
+    pub async fn notify(&self, id: SedimentreeId, peer: PeerId, heads: RemoteHeads) {
+        let mut counters = self.recv_counter.lock().await;
 
         let last = counters.entry(peer).or_insert(0);
         if heads.counter <= *last {
@@ -141,7 +138,12 @@ impl<R: RemoteHeadsObserver + Clone> Clone for FilteredHeadsNotifier<R> {
 /// [`Subduction`]: crate::subduction::Subduction
 /// [`BatchSyncResponse`]: crate::connection::message::BatchSyncResponse
 /// [`SyncHandler`]: crate::handler::sync::SyncHandler
-pub trait RemoteHeadsNotifier {
+pub trait RemoteHeadsNotifier<Async: FutureForm> {
     /// Notify the application of a remote peer's current heads for a sedimentree.
-    fn notify_remote_heads(&self, id: SedimentreeId, peer: PeerId, heads: RemoteHeads);
+    fn notify_remote_heads(
+        &self,
+        id: SedimentreeId,
+        peer: PeerId,
+        heads: RemoteHeads,
+    ) -> Async::Future<'_, ()>;
 }

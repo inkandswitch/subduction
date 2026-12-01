@@ -656,7 +656,7 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, HeadsObserver: RemoteH
             Conn,
             Metric,
             HeadsObserver,
-        >: Handler<Async, Conn, Message = SyncMessage>,
+        >: Handler<Async, Conn, Message = SyncMessage> + RemoteHeadsNotifier<Async>,
         <SyncHandler<
             Async,
             Config<Store, Policy, Sign, Timer, Sp, Trees>,
@@ -789,7 +789,7 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees>
         Sp: Spawn<Async> + Clone + Send + Sync + 'static,
         Trees: MinimizedTreeStore<Async>,
         'a: 'static,
-        Hdl: Handler<Async, Conn> + RemoteHeadsNotifier,
+        Hdl: Handler<Async, Conn> + RemoteHeadsNotifier<Async>,
         Hdl::Message: From<SyncMessage>,
         Hdl::HandlerError: Into<ListenError<Async, Store, Conn, Hdl::Message>>,
         ManagedConnection<Conn, Async, Timer>: ManagedCall<
@@ -901,7 +901,7 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, HeadsObserver: RemoteH
         Sp: Spawn<Async> + Clone + Send + Sync + 'static,
         Trees: MinimizedTreeStore<Async>,
         'a: 'static,
-        Hdl: Handler<Async, Conn> + RemoteHeadsNotifier,
+        Hdl: Handler<Async, Conn> + RemoteHeadsNotifier<Async>,
         Hdl::Message: From<SyncMessage>,
         Hdl::HandlerError: Into<ListenError<Async, Store, Conn, Hdl::Message>>,
         Metric: Clone,
@@ -911,7 +911,7 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, HeadsObserver: RemoteH
             Conn,
             Metric,
             HeadsObserver,
-        >: Handler<Async, Conn, Message = SyncMessage>,
+        >: Handler<Async, Conn, Message = SyncMessage> + RemoteHeadsNotifier<Async>,
         <SyncHandler<
             Async,
             Config<Store, Policy, Sign, Timer, Sp, Trees>,
