@@ -695,8 +695,8 @@ where
     /// * Returns [`Conn::DisconnectionError`] if disconnect fails or it occurs ungracefully.
     pub async fn disconnect_all(&self) -> Result<(), Conn::DisconnectionError> {
         // Drain connections and muxes in one `connections` critical
-        // section (outer before inner), then cancel off the lock. This is
-        // the bulk equivalent of `teardown_peer` for every peer at once.
+        // section (outer before inner), then clean up off the lock as
+        // `teardown_peer` does, in bulk.
         let (all_conns, removed_muxes): (Vec<Authenticated<Conn, Async>>, Vec<Arc<Multiplexer>>) = {
             let mut guard = self.connections.lock().await;
             let (conns, muxes) = {
@@ -715,8 +715,19 @@ where
             (conns, muxes)
         };
 
+        let peers_torn_down: Set<PeerId> = all_conns.iter().map(Authenticated::peer_id).collect();
+
         Self::cancel_detached_muxes(removed_muxes).await;
         // Send counters survive on purpose; see `teardown_peer`.
+
+        // Proactive teardown is still a disconnect; see `teardown_peer`. Skip
+        // a peer that reconnected while we were draining.
+        for peer_id in peers_torn_down {
+            let reconnected = self.connections.lock().await.contains_key(&peer_id);
+            if !reconnected {
+                self.handler.on_peer_disconnect(peer_id).await;
+            }
+        }
 
         #[cfg(feature = "metrics")]
         for _ in &all_conns {
@@ -999,10 +1010,12 @@ where
     /// Finish per-peer teardown after the peer's last connection is gone
     /// and its muxes have been detached under the connections and mux-map locks.
     ///
-    /// Shared post-lock cleanup for [`disconnect`](Self::disconnect) and
-    /// [`disconnect_from_peer`](Self::disconnect_from_peer) so they clean
-    /// up the same state in the same order. Emits `conn_count`
-    /// `connection_closed` metrics.
+    /// Shared post-lock cleanup for [`disconnect`](Self::disconnect),
+    /// [`disconnect_from_peer`](Self::disconnect_from_peer), and
+    /// [`remove_connection`](Self::remove_connection); fires
+    /// [`Handler::on_peer_disconnect`](crate::handler::Handler::on_peer_disconnect)
+    /// and emits `conn_count` `connection_closed` metrics.
+    /// [`disconnect_all`](Self::disconnect_all) does the same in bulk.
     async fn teardown_peer(
         &self,
         peer_id: &PeerId,
@@ -1010,19 +1023,28 @@ where
         conn_count: usize,
     ) {
         Self::cancel_detached_muxes(muxes).await;
-        {
+        let gone = {
             // It's possible that a new connection to the same peer was added
             // just before the caller called us, in that case we do nothing
             let connections = self.connections.lock().await;
-            if !connections.contains_key(peer_id) {
+            let gone = !connections.contains_key(peer_id);
+            if gone {
                 peers::remove_peer_from_subscriptions(&self.subscriptions, *peer_id).await;
                 self.outgoing_subscriptions.lock().await.remove(peer_id);
             }
-        }
+            gone
+        };
 
         // The send counter is deliberately not cleared: receivers keep a
         // never-reset high-water mark, so a restarted sequence would be
         // dropped as stale.
+
+        // Every disconnect path ends here, so this is where handlers hear of
+        // it. Skip a peer that reconnected meanwhile, and call after the lock,
+        // since a handler may call back in.
+        if gone {
+            self.handler.on_peer_disconnect(*peer_id).await;
+        }
 
         #[cfg(feature = "metrics")]
         for _ in 0..conn_count {
@@ -1468,9 +1490,8 @@ where
     ///
     /// Frames are built here (so per-peer send counters are stamped in
     /// order) and sent on a spawned task so a slow subscriber cannot stall
-    /// the caller. Best effort: a failed send is logged and the transport is
-    /// left for the read loop's canonical teardown, so the `on_peer_disconnect`
-    /// hook still fires.
+    /// the caller. Best effort: a failed send is logged and the connection is
+    /// left in place; the read loop tears it down when the transport closes.
     pub(crate) async fn push_to_subscribers(
         &self,
         id: SedimentreeId,
@@ -3185,9 +3206,7 @@ where
                                     "error dispatching message"
                                 );
 
-                                if self.remove_connection(&conn).await == Some(true) {
-                                    handler.on_peer_disconnect(peer_id).await;
-                                }
+                                self.remove_connection(&conn).await;
                                 tracing::debug!(peer = %peer_id, "removed failed connection");
                             }
                             DispatchOutcome::Completed { result: Ok(()), .. } => {
@@ -3241,9 +3260,7 @@ where
                     if let Ok((conn_id, conn)) = closed_result {
                         let peer_id = conn.peer_id();
                         tracing::warn!(conn = %conn_id, peer = %peer_id, "connection closed, removing");
-                        if self.remove_connection(&conn).await == Some(true) {
-                            handler.on_peer_disconnect(peer_id).await;
-                        }
+                        self.remove_connection(&conn).await;
                     } else {
                         // Must break: a permanently-ready arm above
                         // `msg_queue` would starve dispatch forever.
