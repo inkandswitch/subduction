@@ -28,6 +28,10 @@ pub use node::{CloseReport, Connect, Node, NodeBuilder, NodeEvent, NodeHandle, N
 pub use reconnect::{ConnectionHandle, ConnectionStatus, ReconnectPolicy};
 pub use subduction_core::{
     handshake::audience::Audience as ExpectedPeer,
+    remote_heads::{
+        RemoteHeads, RemoteHeadsEvent, RemoteHeadsObserver, RemoteHeadsStream,
+        RunRemoteHeadsObserver,
+    },
     timeout::call::CallTimeout,
     watch::{LoadError, PeerState, PeerSyncState, StoredItem, WatchEvent, WatchStream},
 };
