@@ -320,10 +320,26 @@ impl FilteredHeadsNotifier {
     /// report is delivered, even if it restarted unobserved and its counter
     /// started over. Reports already queued for subscribers are kept.
     ///
+    /// Clears the peer's filter in place, under its lock, rather than
+    /// replacing it: a `notify` still running for the peer's old connection
+    /// finishes first, and one for the new connection starts after, so the
+    /// two cannot publish out of order. With a sender whose counter keeps
+    /// rising across restarts (seeded, see [`PeerCounter`]), a report from
+    /// the old connection that arrives after one from the new connection is
+    /// then filtered as stale. The emptied entry stays, so the map grows with
+    /// distinct peers seen, as [`PeerCounter`]'s does.
+    ///
     /// [`Handler::on_peer_connect`]: crate::handler::Handler::on_peer_connect
     /// [`Handler::on_peer_disconnect`]: crate::handler::Handler::on_peer_disconnect
-    pub async fn remove_peer(&self, peer: PeerId) {
-        self.peers.lock().await.remove(&peer);
+    /// [`PeerCounter`]: crate::peer::counter::PeerCounter
+    pub async fn reset_peer(&self, peer: PeerId) {
+        let Some(filter) = self.peers.lock().await.get(&peer).cloned() else {
+            return;
+        };
+
+        let mut filter = filter.lock().await;
+        filter.reported.clear();
+        filter.cap_warned = false;
     }
 }
 
@@ -685,7 +701,7 @@ mod tests {
 
     /// Reference model of the documented rules. A report is a change iff its
     /// counter is non-zero, advanced for `(peer, tree)`, and its canonical
-    /// heads differ from the last change; `remove_peer` forgets that peer.
+    /// heads differ from the last change; `reset_peer` forgets that peer.
     /// A subscriber's queue holds the latest change per pair, in the order
     /// pairs first became pending, and drains in that order.
     #[test]
@@ -743,7 +759,7 @@ mod tests {
                         Op::RemovePeer { peer } => {
                             let pi = usize::from(*peer % PEERS);
                             filter.retain(|(p, _), _| *p != pi);
-                            block_on(notifier.remove_peer(peers[pi]));
+                            block_on(notifier.reset_peer(peers[pi]));
                         }
                         Op::Notify {
                             peer,
@@ -804,7 +820,7 @@ mod tests {
     }
 
     /// Past the cap, updates are delivered but not recorded, the warning
-    /// fires once, and `remove_peer` frees the budget.
+    /// fires once, and `reset_peer` frees the budget.
     #[tokio::test]
     async fn cap_delivers_without_recording() {
         let notifier = FilteredHeadsNotifier::new();
@@ -836,7 +852,7 @@ mod tests {
         notifier.notify(tree_from(0), p, heads(3, &[1])).await;
         assert!(drain(&mut stream).is_empty());
 
-        notifier.remove_peer(p).await;
+        notifier.reset_peer(p).await;
         notifier
             .notify(tree_from(MAX_TREES_PER_PEER), p, heads(4, &[1]))
             .await;
@@ -884,6 +900,52 @@ mod tests {
             .notify(tree_from(MAX_TREES_PER_PEER + 1), p, heads(3, &[3]))
             .await;
         assert_eq!(drain(&mut stalled).len(), 1);
+    }
+
+    /// A reset while a report from the old connection is still in `notify`
+    /// must not let the new connection's report publish first. With a
+    /// seeded sender the new counter is higher, so the newer heads end last.
+    #[tokio::test]
+    async fn reset_does_not_reorder_an_in_flight_report() {
+        let notifier = Arc::new(FilteredHeadsNotifier::new());
+        let mut stream = notifier.subscribe();
+        let p = peer(1);
+        notifier.notify(tree(1), p, heads(1, &[1])).await;
+        assert_eq!(drain(&mut stream).len(), 1);
+
+        let filter = Arc::clone(notifier.peers.lock().await.get(&p).expect("peer recorded"));
+        let held = filter.lock().await;
+
+        let spawn = |task: BoxFuture<'static, ()>| tokio::spawn(task);
+        let old = spawn({
+            let notifier = Arc::clone(&notifier);
+            Box::pin(async move { notifier.notify(tree(1), p, heads(100, &[0xA0])).await })
+        });
+        tokio::task::yield_now().await;
+        let reset = spawn({
+            let notifier = Arc::clone(&notifier);
+            Box::pin(async move { notifier.reset_peer(p).await })
+        });
+        tokio::task::yield_now().await;
+        let new = spawn({
+            let notifier = Arc::clone(&notifier);
+            Box::pin(async move { notifier.notify(tree(1), p, heads(1_000, &[0xB0])).await })
+        });
+        tokio::task::yield_now().await;
+        drop(held);
+
+        for task in [old, reset, new] {
+            tokio::time::timeout(core::time::Duration::from_secs(5), task)
+                .await
+                .expect("no stall")
+                .expect("task");
+        }
+
+        let last = drain(&mut stream).pop().expect("a report");
+        assert_eq!(
+            last.heads.counter, 1_000,
+            "the new connection's heads end last"
+        );
     }
 
     /// A reader that polls while a push holds its queue lock, then stops
