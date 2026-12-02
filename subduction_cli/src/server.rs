@@ -50,7 +50,7 @@ use subduction_http_longpoll::server::LongPollHandler;
 use subduction_redb_storage::RedbStorage;
 use subduction_websocket::{
     DEFAULT_MAX_MESSAGE_SIZE,
-    counted::Counted,
+    counted::{Counted, HANDSHAKE_READ_BUDGET},
     handshake::WebSocketHandshake,
     sleep::TokioSleeper,
     timeout::FuturesTimerTimeout,
@@ -1409,8 +1409,9 @@ async fn handle_websocket<H: CliWireHandler>(
     // `X-Forwarded-For` is the only in-band client address.
     let mut forwarded_for: Option<String> = None;
     // Count inbound reads under tungstenite, so the keepalive sees a large
-    // upload while it is still arriving.
-    let tcp = Counted::new(tcp);
+    // upload while it is still arriving, and cap what an unauthenticated
+    // peer can send at the handshake budget rather than `max_message_size`.
+    let tcp = Counted::with_handshake_budget(tcp, HANDSHAKE_READ_BUDGET);
     let inbound = tcp.progress();
     let ws_stream = match async_tungstenite::tokio::accept_hdr_async_with_config(
         tcp,

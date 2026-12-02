@@ -3,7 +3,7 @@
 use subduction_core::{effects::config::Config, timeout::Timeout};
 
 use crate::{
-    counted::{Counted, InboundProgress},
+    counted::{Counted, HANDSHAKE_READ_BUDGET, InboundProgress},
     handshake::{WebSocketHandshake, WebSocketHandshakeError},
     sleep::TokioSleeper,
     tokio::{
@@ -353,8 +353,9 @@ where
         ws_config.max_frame_size = Some(max_message_size);
 
         // Step 1: WebSocket protocol upgrade, over a socket whose inbound
-        // reads the keepalive sees
-        let tcp = Counted::new(tcp);
+        // reads the keepalive sees. Until the handshake completes, the peer
+        // may send at most the handshake budget, not `max_message_size`.
+        let tcp = Counted::with_handshake_budget(tcp, HANDSHAKE_READ_BUDGET);
         let inbound = tcp.progress();
         let ws_stream = match accept_hdr_async_with_config(tcp, NoCallback, Some(ws_config)).await {
             Ok(ws) => ws,
