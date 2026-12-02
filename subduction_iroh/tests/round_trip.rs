@@ -20,7 +20,7 @@ use std::{
 
 use future_form::Sendable;
 use iroh::endpoint::presets;
-use rand::RngCore;
+use rand::Rng;
 use sedimentree_core::{
     blob::Blob, depth::CountLeadingZeroBytes, id::SedimentreeId, loose_commit::id::CommitId,
 };
@@ -77,13 +77,13 @@ fn signer(seed: u8) -> MemorySigner {
 
 fn random_commit_id() -> CommitId {
     let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    rand::rand_core::UnwrapErr(rand::rngs::SysRng).fill_bytes(&mut bytes);
     CommitId::new(bytes)
 }
 
 fn random_blob(size: usize) -> Blob {
     let mut bytes = vec![0u8; size];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    rand::rand_core::UnwrapErr(rand::rngs::SysRng).fill_bytes(&mut bytes);
     Blob::new(bytes)
 }
 
@@ -572,7 +572,7 @@ async fn large_message_handling() -> TestResult {
     let sed_id = SedimentreeId::new([60u8; 32]);
 
     let mut large_data = vec![0u8; 1_000_000];
-    rand::rngs::OsRng.fill_bytes(&mut large_data);
+    rand::rand_core::UnwrapErr(rand::rngs::SysRng).fill_bytes(&mut large_data);
     let blob = Blob::new(large_data);
 
     client

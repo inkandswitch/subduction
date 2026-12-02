@@ -1366,7 +1366,7 @@ mod tests {
     mod proptests {
         use core::sync::atomic::{AtomicU64, Ordering};
 
-        use rand::{Rng, SeedableRng, rngs::SmallRng};
+        use rand::{RngExt, SeedableRng, rngs::SmallRng};
 
         use super::*;
         use crate::{depth::CountLeadingZeroBytes, fragment::FragmentSummary};
@@ -1376,7 +1376,7 @@ mod tests {
         fn id_with_leading_zeros(zeros_count: u32) -> CommitId {
             let seed = SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
             let mut rng = SmallRng::seed_from_u64(seed);
-            let mut byte_arr: [u8; 32] = rng.r#gen::<[u8; 32]>();
+            let mut byte_arr: [u8; 32] = rng.random::<[u8; 32]>();
             for slot in byte_arr.iter_mut().take(zeros_count as usize) {
                 *slot = 0;
             }
@@ -1476,7 +1476,7 @@ mod tests {
                         let contents = Vec::<u8>::arbitrary(u)?;
                         let blob = crate::blob::Blob::from(contents);
                         let blob_meta = BlobMeta::new(&blob);
-                        let head = CommitId::new(rng.r#gen());
+                        let head = CommitId::new(rng.random());
                         let mut parents = BTreeSet::new();
                         let mut num_parents = u.int_in_range(0..=frontier.len())?;
                         let mut parent_choices = frontier.iter().collect::<Vec<_>>();

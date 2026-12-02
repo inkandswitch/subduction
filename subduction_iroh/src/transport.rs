@@ -17,7 +17,7 @@ use core::fmt::Debug;
 
 use future_form::Sendable;
 use futures::{FutureExt, future::BoxFuture};
-use rand::RngCore;
+use rand::Rng;
 use subduction_core::{peer::id::PeerId, transport::Transport};
 
 use crate::error::{DisconnectionError, RecvError, SendError};
@@ -70,7 +70,7 @@ impl IrohTransport {
     ) -> (Self, async_channel::Receiver<Vec<u8>>) {
         let (inbound_writer, inbound_reader) = async_channel::bounded(INBOUND_CHANNEL_CAPACITY);
         let (outbound_tx, outbound_rx) = async_channel::bounded(OUTBOUND_CHANNEL_CAPACITY);
-        let chan_id = rand::rngs::OsRng.next_u64();
+        let chan_id = rand::rand_core::UnwrapErr(rand::rngs::SysRng).next_u64();
 
         let conn = Self {
             inner: Arc::new(Inner {

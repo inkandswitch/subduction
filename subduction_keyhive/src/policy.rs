@@ -89,7 +89,7 @@ pub struct SubductionKeyhive<
     P: Decode,
     C: CiphertextStore<F, T, P> + CiphertextStoreExt<F, T, P> + Clone,
     L: MembershipListener<F, T>,
-    R: rand::CryptoRng + rand::RngCore,
+    R: rand::CryptoRng,
     K: Keyline<F, RetentionWatermark = ContentHeads<T>>,
 >(Keyhive<F, S, T, P, C, L, R, K>);
 
@@ -100,7 +100,7 @@ impl<
     P: Decode,
     C: CiphertextStore<F, T, P> + CiphertextStoreExt<F, T, P> + Clone,
     L: MembershipListener<F, T>,
-    R: rand::CryptoRng + rand::RngCore,
+    R: rand::CryptoRng,
     K: Keyline<F, RetentionWatermark = ContentHeads<T>>,
 > SubductionKeyhive<F, S, T, P, C, L, R, K>
 {
@@ -124,7 +124,7 @@ impl<
     P: Decode,
     C: CiphertextStore<F, T, P> + CiphertextStoreExt<F, T, P> + Clone,
     L: MembershipListener<F, T>,
-    R: rand::CryptoRng + rand::RngCore,
+    R: rand::CryptoRng,
     K: Keyline<F, RetentionWatermark = ContentHeads<T>>,
 > From<Keyhive<F, S, T, P, C, L, R, K>> for SubductionKeyhive<F, S, T, P, C, L, R, K>
 {
@@ -140,7 +140,7 @@ impl<
     P: Decode,
     C: CiphertextStore<F, T, P> + CiphertextStoreExt<F, T, P> + Clone,
     L: MembershipListener<F, T>,
-    R: rand::CryptoRng + rand::RngCore,
+    R: rand::CryptoRng,
     K: Keyline<F, RetentionWatermark = ContentHeads<T>>,
 > From<SubductionKeyhive<F, S, T, P, C, L, R, K>> for Keyhive<F, S, T, P, C, L, R, K>
 {
@@ -155,7 +155,7 @@ impl<
     P: Decode + Send + Sync,
     C: CiphertextStore<Sendable, T, P> + CiphertextStoreExt<Sendable, T, P> + Clone + Send + Sync,
     L: MembershipListener<Sendable, T> + Send + Sync,
-    R: rand::CryptoRng + rand::RngCore + Send + Sync,
+    R: rand::CryptoRng + Send + Sync,
     K: Keyline<Sendable, RetentionWatermark = ContentHeads<T>> + Send + Sync,
 > ConnectionPolicy<Sendable> for SubductionKeyhive<Sendable, S, T, P, C, L, R, K>
 {
@@ -175,7 +175,7 @@ impl<
     P: Decode + Send + Sync,
     C: CiphertextStore<Sendable, T, P> + CiphertextStoreExt<Sendable, T, P> + Clone + Send + Sync,
     L: MembershipListener<Sendable, T> + Send + Sync,
-    R: rand::CryptoRng + rand::RngCore + Send + Sync,
+    R: rand::CryptoRng + Send + Sync,
     K: Keyline<Sendable, RetentionWatermark = ContentHeads<T>> + Send + Sync,
 > StoragePolicy<Sendable> for SubductionKeyhive<Sendable, S, T, P, C, L, R, K>
 where
@@ -221,7 +221,7 @@ impl<
     P: Decode,
     C: CiphertextStore<Local, T, P> + CiphertextStoreExt<Local, T, P> + Clone,
     L: MembershipListener<Local, T>,
-    R: rand::CryptoRng + rand::RngCore,
+    R: rand::CryptoRng,
     K: Keyline<Local, RetentionWatermark = ContentHeads<T>>,
 > ConnectionPolicy<Local> for SubductionKeyhive<Local, S, T, P, C, L, R, K>
 {
@@ -241,7 +241,7 @@ impl<
     P: Decode,
     C: CiphertextStore<Local, T, P> + CiphertextStoreExt<Local, T, P> + Clone,
     L: MembershipListener<Local, T>,
-    R: rand::CryptoRng + rand::RngCore,
+    R: rand::CryptoRng,
     K: Keyline<Local, RetentionWatermark = ContentHeads<T>>,
 > StoragePolicy<Local> for SubductionKeyhive<Local, S, T, P, C, L, R, K>
 where
@@ -299,7 +299,7 @@ where
     P: Decode,
     C: CiphertextStore<F, T, P> + CiphertextStoreExt<F, T, P> + Clone,
     L: MembershipListener<F, T>,
-    R: rand::CryptoRng + rand::RngCore,
+    R: rand::CryptoRng,
     K: Keyline<F, RetentionWatermark = ContentHeads<T>>,
 {
     peer_identifier(peer_id).map(|_| ())
@@ -324,7 +324,7 @@ where
     P: Decode,
     C: CiphertextStore<F, T, P> + CiphertextStoreExt<F, T, P> + Clone,
     L: MembershipListener<F, T>,
-    R: rand::CryptoRng + rand::RngCore,
+    R: rand::CryptoRng,
     K: Keyline<F, RetentionWatermark = ContentHeads<T>>,
     K::Error: Send + Sync + 'static,
 {
@@ -345,7 +345,7 @@ where
     P: Decode,
     C: CiphertextStore<F, T, P> + CiphertextStoreExt<F, T, P> + Clone,
     L: MembershipListener<F, T>,
-    R: rand::CryptoRng + rand::RngCore,
+    R: rand::CryptoRng,
     K: Keyline<F, RetentionWatermark = ContentHeads<T>>,
     K::Error: Send + Sync + 'static,
 {
@@ -379,7 +379,7 @@ where
     P: Decode,
     C: CiphertextStore<F, T, P> + CiphertextStoreExt<F, T, P> + Clone,
     L: MembershipListener<F, T>,
-    R: rand::CryptoRng + rand::RngCore,
+    R: rand::CryptoRng,
     K: Keyline<F, RetentionWatermark = ContentHeads<T>>,
     K::Error: Send + Sync + 'static,
 {
@@ -407,7 +407,7 @@ where
     P: Decode,
     C: CiphertextStore<F, T, P> + CiphertextStoreExt<F, T, P> + Clone,
     L: MembershipListener<F, T>,
-    R: rand::CryptoRng + rand::RngCore,
+    R: rand::CryptoRng,
     K: Keyline<F, RetentionWatermark = ContentHeads<T>>,
     K::Error: Send + Sync + 'static,
 {
@@ -446,7 +446,7 @@ where
     P: Decode,
     C: CiphertextStore<F, T, P> + CiphertextStoreExt<F, T, P> + Clone,
     L: MembershipListener<F, T>,
-    R: rand::CryptoRng + rand::RngCore,
+    R: rand::CryptoRng,
     K: Keyline<F, RetentionWatermark = ContentHeads<T>>,
     K::Error: Send + Sync + 'static,
 {

@@ -93,7 +93,7 @@ where
     P: Decode,
     C: CiphertextStore<F, T, P> + CiphertextStoreExt<F, T, P> + Clone,
     L: MembershipListener<F, T>,
-    R: rand::CryptoRng + rand::RngCore,
+    R: rand::CryptoRng,
     K: Keyline<F, RetentionWatermark = ContentHeads<T>>,
     K::Error: Send + Sync + 'static,
 {

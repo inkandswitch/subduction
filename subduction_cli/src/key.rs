@@ -1,7 +1,7 @@
 //! Key loading utilities.
 
 use eyre::{Result, WrapErr, eyre};
-use rand::{RngCore, rngs::OsRng};
+use rand::{Rng, rand_core::UnwrapErr, rngs::SysRng};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -46,7 +46,7 @@ pub(crate) fn resolve_key_seed(args: &KeyArgs) -> Result<[u8; 32]> {
     if args.ephemeral_key {
         tracing::warn!("Using ephemeral key (will be lost on restart)");
         let mut bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut bytes);
+        UnwrapErr(SysRng).fill_bytes(&mut bytes);
         return Ok(bytes);
     }
 

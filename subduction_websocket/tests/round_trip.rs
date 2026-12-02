@@ -9,7 +9,7 @@ use std::{
 use testresult::TestResult;
 
 use future_form::Sendable;
-use rand::RngCore;
+use rand::Rng;
 use sedimentree_core::{
     blob::Blob, crypto::digest::Digest, depth::CountLeadingZeroBytes, id::SedimentreeId,
     loose_commit::id::CommitId,
@@ -52,7 +52,7 @@ fn test_signer(seed: u8) -> MemorySigner {
 
 fn random_commit_id() -> CommitId {
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     CommitId::new(bytes)
 }
 
@@ -125,9 +125,9 @@ async fn batch_sync() -> TestResult {
     let mut blob_bytes2 = [0u8; 64];
     let mut blob_bytes3 = [0u8; 64];
 
-    rand::thread_rng().fill_bytes(&mut blob_bytes1);
-    rand::thread_rng().fill_bytes(&mut blob_bytes2);
-    rand::thread_rng().fill_bytes(&mut blob_bytes3);
+    rand::rng().fill_bytes(&mut blob_bytes1);
+    rand::rng().fill_bytes(&mut blob_bytes2);
+    rand::rng().fill_bytes(&mut blob_bytes3);
 
     let blob1 = Blob::new(blob_bytes1.to_vec());
     let blob2 = Blob::new(blob_bytes2.to_vec());
@@ -291,7 +291,7 @@ async fn second_sync_round_is_empty() -> TestResult {
     let addr: SocketAddr = "127.0.0.1:0".parse()?;
 
     // Use distinct random blobs for each peer
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let mut blob_bytes = [[0u8; 64]; 4];
     for b in &mut blob_bytes {
         rng.fill_bytes(b);

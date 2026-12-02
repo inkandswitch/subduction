@@ -23,7 +23,7 @@ futures-timer = { workspace = true }
 futures-util = { workspace = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, features = ["http1", "server"], optional = true }
-rand = { workspace = true, features = ["getrandom"] }
+rand = { workspace = true, features = ["sys_rng"] }
 reqwest = { workspace = true, optional = true }
 sedimentree_core = { workspace = true }
 subduction_core = { workspace = true }

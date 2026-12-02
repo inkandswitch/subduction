@@ -15,7 +15,7 @@ authors.workspace = true
 future_form.workspace = true
 futures = { workspace = true, features = ["std"] }
 ed25519-dalek.workspace = true
-rand = { workspace = true, features = ["std", "std_rng"] }
+rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
 sedimentree_core = { workspace = true, features = ["std"] }
 subduction_core = { workspace = true, features = ["system_time"] }
 subduction_crypto = { workspace = true, features = ["std"] }

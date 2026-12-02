@@ -436,7 +436,7 @@ mod tests {
     #[cfg(all(feature = "bolero", feature = "test_utils"))]
     mod proptests {
         use alloc::vec::Vec;
-        use rand::{Rng, SeedableRng, rngs::SmallRng};
+        use rand::{RngExt, SeedableRng, rngs::SmallRng};
 
         use super::*;
         use crate::{depth::CountLeadingZeroBytes, fragment::Fragment};
@@ -459,7 +459,7 @@ mod tests {
                 let mut rng = SmallRng::seed_from_u64(u.arbitrary()?);
 
                 for _ in 0..num_commits {
-                    let head = CommitId::new(rng.r#gen());
+                    let head = CommitId::new(rng.random());
                     let mut parents = BTreeSet::new();
                     let n_parents = u.int_in_range(0..=frontier.len().min(3))?;
                     let mut available: Vec<usize> = (0..frontier.len()).collect();

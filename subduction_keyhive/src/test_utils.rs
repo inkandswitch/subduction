@@ -14,7 +14,7 @@ use keyhive_core::{
 use keyhive_crypto::{identifier::Identifier, signer::memory::MemorySigner};
 use keyline::power::Power;
 use keyline_memory::MemoryKeyline;
-use rand::rngs::OsRng;
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
 
 use crate::{
     connection::KeyhiveConnection,
@@ -38,7 +38,7 @@ pub type SimpleKeyhive = Keyhive<
     Vec<u8>,
     MemoryCiphertextStore<[u8; 32], Vec<u8>>,
     NoListener,
-    OsRng,
+    UnwrapErr<SysRng>,
     TestKeyline,
 >;
 
@@ -103,7 +103,7 @@ impl KeyhiveConnection<Local> for ChannelConnection {
 
 /// Create a simple keyhive instance for testing.
 pub async fn make_keyhive() -> SimpleKeyhive {
-    let mut csprng = OsRng;
+    let mut csprng = UnwrapErr(SysRng);
     let sk = MemorySigner::generate(&mut csprng);
     Keyhive::generate(
         sk,
