@@ -104,7 +104,7 @@ pub(crate) async fn recv_batch_sync_response<
     let mut putter_cache: Map<PeerId, Putter<Async, Store>> = Map::new();
 
     // Collect verified commits and fragments grouped by author,
-    // so we can call save_batch once per author instead of once per item.
+    // so we can call save_records once per author instead of once per item.
     let mut commits_by_author: Map<PeerId, Vec<VerifiedMeta<LooseCommit>>> = Map::new();
     let mut fragments_by_author: Map<PeerId, Vec<VerifiedMeta<Fragment>>> = Map::new();
 
@@ -208,7 +208,7 @@ pub(crate) async fn recv_batch_sync_response<
             .push(verified_meta);
     }
 
-    // Flush each author's batch to storage in a single save_batch call,
+    // Flush each author's batch to storage in a single save_records call,
     // then update the in-memory sedimentree for each item.
     let all_authors: Set<PeerId> = commits_by_author
         .keys()
@@ -226,7 +226,7 @@ pub(crate) async fn recv_batch_sync_response<
         let fragments = fragments_by_author.remove(&author_id).unwrap_or_default();
 
         // Newness is judged against the tree *before* persisting, as in
-        // `insert_commit_locally`: a hydrate-on-miss after `save_batch` would
+        // `insert_commit_locally`: a hydrate-on-miss after `save_records` would
         // load the just-written items and report nothing as new. A `None`
         // tree (absent from storage) means everything is new.
         //
@@ -265,7 +265,7 @@ pub(crate) async fn recv_batch_sync_response<
                 .map(|v| (v.signed().clone(), v.blob().clone())),
         );
         putter
-            .save_batch(commits, fragments)
+            .save_records(commits, fragments)
             .await
             .map_err(IoError::from)?;
         ingested.stored_content = true;
@@ -498,14 +498,20 @@ pub(crate) async fn load_record_blob<Async: FutureForm, Store: Storage<Async>>(
 ) -> Result<Option<Blob>, Store::Error> {
     Ok(match record {
         RecordHead::Commit(head) => fetcher
-            .load_loose_commit(head)
+            .load_records(Set::from([head]), Set::new())
             .await?
-            .filter(|verified| verified.payload().blob_meta().digest() == digest)
+            .into_parts()
+            .0
+            .into_iter()
+            .find(|verified| verified.payload().blob_meta().digest() == digest)
             .map(|verified| verified.into_parts().1),
         RecordHead::Fragment(head) => fetcher
-            .load_fragment(head)
+            .load_records(Set::new(), Set::from([head]))
             .await?
-            .filter(|verified| verified.payload().summary().blob_meta().digest() == digest)
+            .into_parts()
+            .1
+            .into_iter()
+            .find(|verified| verified.payload().summary().blob_meta().digest() == digest)
             .map(|verified| verified.into_parts().1),
     })
 }
@@ -524,8 +530,7 @@ pub(crate) async fn load_tree<Async: FutureForm, Store: Storage<Async>>(
     #[cfg(feature = "metrics")]
     let hydration = crate::metrics::HydrationGuard::new();
     // Metadata-only: the rebuilt tree holds no blobs (see `get_or_hydrate`).
-    let loose_commits = access.load_loose_commit_metas().await?;
-    let fragments = access.load_fragment_metas().await?;
+    let (loose_commits, fragments) = access.load_all_record_headers().await?.into_parts();
 
     if loose_commits.is_empty() && fragments.is_empty() {
         // Not-found probes drop the guard without a duration sample.
@@ -632,26 +637,23 @@ impl Count {
 
 /// Look up a blob from local storage by its digest.
 ///
-/// Loads every stored loose commit with its blob and returns the first blob
-/// with `digest`. Only if no commit matches does it load every fragment with
-/// its blob. Matching is by blob content digest, so the right blob is found
-/// even under equivocation (two payloads with the same head but different
-/// blobs).
+/// Loads every stored record with its blob and returns the first blob with
+/// `digest`, checking commits before fragments. Matching is by blob content
+/// digest, so the right blob is found even under equivocation (two payloads
+/// with the same head but different blobs).
 pub(crate) async fn get_blob<Async: FutureForm, Store: Storage<Async>>(
     fetcher: &Fetcher<Async, Store>,
     digest: Digest<Blob>,
 ) -> Result<Option<Blob>, Store::Error> {
-    for verified in fetcher.load_loose_commits().await? {
-        if verified.payload().blob_meta().digest() == digest {
-            return Ok(Some(verified.into_parts().1));
-        }
-    }
-
-    for verified in fetcher.load_fragments().await? {
-        if verified.payload().summary().blob_meta().digest() == digest {
-            return Ok(Some(verified.into_parts().1));
-        }
-    }
-
-    Ok(None)
+    let (commits, fragments) = fetcher.load_all_records().await?.into_parts();
+    let commit_blob = commits
+        .into_iter()
+        .find(|verified| verified.payload().blob_meta().digest() == digest)
+        .map(|verified| verified.into_parts().1);
+    Ok(commit_blob.or_else(|| {
+        fragments
+            .into_iter()
+            .find(|verified| verified.payload().summary().blob_meta().digest() == digest)
+            .map(|verified| verified.into_parts().1)
+    }))
 }

@@ -37,7 +37,10 @@ use subduction_core::{
     handler::sync::SyncHandler,
     peer::id::PeerId,
     policy::open::OpenPolicy,
-    storage::{memory::MemoryStorage, traits::Storage},
+    storage::{
+        memory::MemoryStorage,
+        traits::{RecordHeaders, Records, Storage},
+    },
     subduction::{Subduction, builder::SubductionBuilder},
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
@@ -54,8 +57,8 @@ type Conn = MessageTransport<ChannelTransport>;
 // ---------------------------------------------------------------------------
 
 /// A storage wrapper that tracks the peak number of concurrent
-/// storage load calls (bulk `load_loose_commits` / `load_fragments` and the
-/// targeted `load_loose_commit` / `load_fragment` point reads the sync
+/// storage load calls (bulk `load_all_records` and the
+/// targeted `load_records` reads the sync
 /// responder uses for cache-resident trees) via an atomic high-water mark.
 ///
 /// Each tracked load call:
@@ -100,12 +103,66 @@ fn exit_tracking(in_flight: &AtomicUsize) {
 impl Storage<Sendable> for ConcurrencyTrackingStorage {
     type Error = <MemoryStorage as Storage<Sendable>>::Error;
 
-    fn save_sedimentree_id(&self, id: SedimentreeId) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::save_sedimentree_id(&self.inner, id)
+    fn save_records(
+        &self,
+        id: SedimentreeId,
+        commits: Vec<VerifiedMeta<LooseCommit>>,
+        fragments: Vec<VerifiedMeta<Fragment>>,
+    ) -> BoxFuture<'_, Result<usize, Self::Error>> {
+        Storage::<Sendable>::save_records(&self.inner, id, commits, fragments)
     }
 
-    fn delete_sedimentree_id(&self, id: SedimentreeId) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::delete_sedimentree_id(&self.inner, id)
+    fn load_records(
+        &self,
+        id: SedimentreeId,
+        commits: Set<CommitId>,
+        fragments: Set<CommitId>,
+    ) -> BoxFuture<'_, Result<Records, Self::Error>> {
+        let in_flight = self.in_flight.clone();
+        let high_water = self.high_water.clone();
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            enter_tracking(&in_flight, &high_water);
+            // Yield to let other concurrent tasks start their loads
+            tokio::task::yield_now().await;
+            let result = Storage::<Sendable>::load_records(&inner, id, commits, fragments).await;
+            exit_tracking(&in_flight);
+            result
+        })
+    }
+
+    fn load_all_records(&self, id: SedimentreeId) -> BoxFuture<'_, Result<Records, Self::Error>> {
+        let in_flight = self.in_flight.clone();
+        let high_water = self.high_water.clone();
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            enter_tracking(&in_flight, &high_water);
+            // Yield to let other concurrent tasks start their loads
+            tokio::task::yield_now().await;
+            let result = Storage::<Sendable>::load_all_records(&inner, id).await;
+            exit_tracking(&in_flight);
+            result
+        })
+    }
+
+    fn load_all_record_headers(
+        &self,
+        id: SedimentreeId,
+    ) -> BoxFuture<'_, Result<RecordHeaders, Self::Error>> {
+        Storage::<Sendable>::load_all_record_headers(&self.inner, id)
+    }
+
+    fn delete_records(
+        &self,
+        id: SedimentreeId,
+        commits: Set<CommitId>,
+        fragments: Set<CommitId>,
+    ) -> BoxFuture<'_, Result<(), Self::Error>> {
+        Storage::<Sendable>::delete_records(&self.inner, id, commits, fragments)
+    }
+
+    fn delete_sedimentree(&self, id: SedimentreeId) -> BoxFuture<'_, Result<(), Self::Error>> {
+        Storage::<Sendable>::delete_sedimentree(&self.inner, id)
     }
 
     fn load_all_sedimentree_ids(&self) -> BoxFuture<'_, Result<Set<SedimentreeId>, Self::Error>> {
@@ -117,155 +174,6 @@ impl Storage<Sendable> for ConcurrencyTrackingStorage {
         id: SedimentreeId,
     ) -> BoxFuture<'_, Result<bool, Self::Error>> {
         Storage::<Sendable>::contains_sedimentree_id(&self.inner, id)
-    }
-
-    fn save_loose_commit(
-        &self,
-        id: SedimentreeId,
-        verified: VerifiedMeta<LooseCommit>,
-    ) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::save_loose_commit(&self.inner, id, verified)
-    }
-
-    fn list_commit_ids(
-        &self,
-        id: SedimentreeId,
-    ) -> BoxFuture<'_, Result<Set<CommitId>, Self::Error>> {
-        Storage::<Sendable>::list_commit_ids(&self.inner, id)
-    }
-
-    fn load_loose_commits(
-        &self,
-        id: SedimentreeId,
-    ) -> BoxFuture<'_, Result<Vec<VerifiedMeta<LooseCommit>>, Self::Error>> {
-        let in_flight = self.in_flight.clone();
-        let high_water = self.high_water.clone();
-        let inner = self.inner.clone();
-        Box::pin(async move {
-            enter_tracking(&in_flight, &high_water);
-            // Yield to let other concurrent tasks start their loads
-            tokio::task::yield_now().await;
-            let result = Storage::<Sendable>::load_loose_commits(&inner, id).await;
-            exit_tracking(&in_flight);
-            result
-        })
-    }
-
-    fn load_loose_commit_metas(
-        &self,
-        id: SedimentreeId,
-    ) -> BoxFuture<'_, Result<Vec<LooseCommit>, Self::Error>> {
-        // Hydration path — not the sync bulk-scan this harness tracks.
-        Storage::<Sendable>::load_loose_commit_metas(&self.inner, id)
-    }
-
-    fn load_loose_commit(
-        &self,
-        id: SedimentreeId,
-        commit_id: CommitId,
-    ) -> BoxFuture<'_, Result<Option<VerifiedMeta<LooseCommit>>, Self::Error>> {
-        // Tracked: the sync responder serves cache-resident trees via
-        // targeted point reads instead of bulk scans, so concurrency on this
-        // path is what proves concurrent handler execution.
-        let in_flight = self.in_flight.clone();
-        let high_water = self.high_water.clone();
-        let inner = self.inner.clone();
-        Box::pin(async move {
-            enter_tracking(&in_flight, &high_water);
-            tokio::task::yield_now().await;
-            let result = Storage::<Sendable>::load_loose_commit(&inner, id, commit_id).await;
-            exit_tracking(&in_flight);
-            result
-        })
-    }
-
-    fn delete_loose_commit(
-        &self,
-        id: SedimentreeId,
-        commit_id: CommitId,
-    ) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::delete_loose_commit(&self.inner, id, commit_id)
-    }
-
-    fn delete_loose_commits(&self, id: SedimentreeId) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::delete_loose_commits(&self.inner, id)
-    }
-
-    fn save_fragment(
-        &self,
-        id: SedimentreeId,
-        verified: VerifiedMeta<Fragment>,
-    ) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::save_fragment(&self.inner, id, verified)
-    }
-
-    fn load_fragment(
-        &self,
-        id: SedimentreeId,
-        fragment_head: CommitId,
-    ) -> BoxFuture<'_, Result<Option<VerifiedMeta<Fragment>>, Self::Error>> {
-        // Tracked for the same reason as `load_loose_commit`.
-        let in_flight = self.in_flight.clone();
-        let high_water = self.high_water.clone();
-        let inner = self.inner.clone();
-        Box::pin(async move {
-            enter_tracking(&in_flight, &high_water);
-            tokio::task::yield_now().await;
-            let result = Storage::<Sendable>::load_fragment(&inner, id, fragment_head).await;
-            exit_tracking(&in_flight);
-            result
-        })
-    }
-
-    fn list_fragment_ids(
-        &self,
-        id: SedimentreeId,
-    ) -> BoxFuture<'_, Result<Set<CommitId>, Self::Error>> {
-        Storage::<Sendable>::list_fragment_ids(&self.inner, id)
-    }
-
-    fn load_fragments(
-        &self,
-        id: SedimentreeId,
-    ) -> BoxFuture<'_, Result<Vec<VerifiedMeta<Fragment>>, Self::Error>> {
-        let in_flight = self.in_flight.clone();
-        let high_water = self.high_water.clone();
-        let inner = self.inner.clone();
-        Box::pin(async move {
-            enter_tracking(&in_flight, &high_water);
-            tokio::task::yield_now().await;
-            let result = Storage::<Sendable>::load_fragments(&inner, id).await;
-            exit_tracking(&in_flight);
-            result
-        })
-    }
-
-    fn load_fragment_metas(
-        &self,
-        id: SedimentreeId,
-    ) -> BoxFuture<'_, Result<Vec<Fragment>, Self::Error>> {
-        Storage::<Sendable>::load_fragment_metas(&self.inner, id)
-    }
-
-    fn delete_fragment(
-        &self,
-        id: SedimentreeId,
-        fragment_head: CommitId,
-    ) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::delete_fragment(&self.inner, id, fragment_head)
-    }
-
-    fn delete_fragments(&self, id: SedimentreeId) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::delete_fragments(&self.inner, id)
-    }
-
-    fn save_batch(
-        &self,
-        id: SedimentreeId,
-        commits: Vec<VerifiedMeta<LooseCommit>>,
-        fragments: Vec<VerifiedMeta<Fragment>>,
-    ) -> BoxFuture<'_, Result<usize, Self::Error>> {
-        Storage::<Sendable>::save_batch(&self.inner, id, commits, fragments)
     }
 }
 

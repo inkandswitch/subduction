@@ -133,7 +133,7 @@ async fn first_available_peer_finishes_before_wedged_peer_and_keeps_streaming() 
 async fn empty_successful_round_has_a_marker_but_does_not_supply_a_document() {
     let id = SedimentreeId::new([31; 32]);
     let storage = MemoryStorage::new();
-    Storage::<Sendable>::save_batch(&storage, id, vec![], vec![])
+    Storage::<Sendable>::save_records(&storage, id, vec![], vec![])
         .await
         .expect("register empty tree");
     let a = node(6, MemoryStorage::new());
@@ -743,7 +743,7 @@ async fn collecting_unknown_tree_uses_supplier_readiness_and_establishes_no_subs
     let a = node(60, MemoryStorage::new());
     let empty_store = MemoryStorage::new();
     let id = SedimentreeId::new([50; 32]);
-    Storage::<Sendable>::save_batch(&empty_store, id, vec![], vec![])
+    Storage::<Sendable>::save_records(&empty_store, id, vec![], vec![])
         .await
         .expect("empty candidate");
     let empty = node(61, empty_store);

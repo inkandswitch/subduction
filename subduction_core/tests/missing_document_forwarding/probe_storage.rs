@@ -10,7 +10,10 @@ use sedimentree_core::{
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
 };
-use subduction_core::storage::{memory::MemoryStorage, traits::Storage};
+use subduction_core::storage::{
+    memory::MemoryStorage,
+    traits::{RecordHeaders, Records, Storage},
+};
 use subduction_crypto::verified_meta::VerifiedMeta;
 
 #[derive(Debug)]
@@ -41,6 +44,52 @@ impl ProbeStorage {
 impl Storage<Sendable> for ProbeStorage {
     type Error = <MemoryStorage as Storage<Sendable>>::Error;
 
+    fn save_records(
+        &self,
+        id: SedimentreeId,
+        commits: Vec<VerifiedMeta<LooseCommit>>,
+        fragments: Vec<VerifiedMeta<Fragment>>,
+    ) -> BoxFuture<'_, Result<usize, Self::Error>> {
+        Storage::<Sendable>::save_records(&self.inner, id, commits, fragments)
+    }
+
+    fn load_records(
+        &self,
+        id: SedimentreeId,
+        commits: Set<CommitId>,
+        fragments: Set<CommitId>,
+    ) -> BoxFuture<'_, Result<Records, Self::Error>> {
+        Storage::<Sendable>::load_records(&self.inner, id, commits, fragments)
+    }
+
+    fn load_all_records(&self, id: SedimentreeId) -> BoxFuture<'_, Result<Records, Self::Error>> {
+        Storage::<Sendable>::load_all_records(&self.inner, id)
+    }
+
+    fn load_all_record_headers(
+        &self,
+        id: SedimentreeId,
+    ) -> BoxFuture<'_, Result<RecordHeaders, Self::Error>> {
+        Storage::<Sendable>::load_all_record_headers(&self.inner, id)
+    }
+
+    fn delete_records(
+        &self,
+        id: SedimentreeId,
+        commits: Set<CommitId>,
+        fragments: Set<CommitId>,
+    ) -> BoxFuture<'_, Result<(), Self::Error>> {
+        Storage::<Sendable>::delete_records(&self.inner, id, commits, fragments)
+    }
+
+    fn delete_sedimentree(&self, id: SedimentreeId) -> BoxFuture<'_, Result<(), Self::Error>> {
+        Storage::<Sendable>::delete_sedimentree(&self.inner, id)
+    }
+
+    fn load_all_sedimentree_ids(&self) -> BoxFuture<'_, Result<Set<SedimentreeId>, Self::Error>> {
+        Storage::<Sendable>::load_all_sedimentree_ids(&self.inner)
+    }
+
     fn contains_sedimentree_id(
         &self,
         id: SedimentreeId,
@@ -55,124 +104,5 @@ impl Storage<Sendable> for ProbeStorage {
             }
             Storage::<Sendable>::contains_sedimentree_id(&self.inner, id).await
         })
-    }
-
-    fn save_sedimentree_id(&self, id: SedimentreeId) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::save_sedimentree_id(&self.inner, id)
-    }
-
-    fn delete_sedimentree_id(&self, id: SedimentreeId) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::delete_sedimentree_id(&self.inner, id)
-    }
-
-    fn load_all_sedimentree_ids(&self) -> BoxFuture<'_, Result<Set<SedimentreeId>, Self::Error>> {
-        Storage::<Sendable>::load_all_sedimentree_ids(&self.inner)
-    }
-
-    fn save_loose_commit(
-        &self,
-        id: SedimentreeId,
-        verified: VerifiedMeta<LooseCommit>,
-    ) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::save_loose_commit(&self.inner, id, verified)
-    }
-
-    fn list_commit_ids(
-        &self,
-        id: SedimentreeId,
-    ) -> BoxFuture<'_, Result<Set<CommitId>, Self::Error>> {
-        Storage::<Sendable>::list_commit_ids(&self.inner, id)
-    }
-
-    fn load_loose_commits(
-        &self,
-        id: SedimentreeId,
-    ) -> BoxFuture<'_, Result<Vec<VerifiedMeta<LooseCommit>>, Self::Error>> {
-        Storage::<Sendable>::load_loose_commits(&self.inner, id)
-    }
-
-    fn load_loose_commit_metas(
-        &self,
-        id: SedimentreeId,
-    ) -> BoxFuture<'_, Result<Vec<LooseCommit>, Self::Error>> {
-        Storage::<Sendable>::load_loose_commit_metas(&self.inner, id)
-    }
-
-    fn load_loose_commit(
-        &self,
-        id: SedimentreeId,
-        commit_id: CommitId,
-    ) -> BoxFuture<'_, Result<Option<VerifiedMeta<LooseCommit>>, Self::Error>> {
-        Storage::<Sendable>::load_loose_commit(&self.inner, id, commit_id)
-    }
-
-    fn delete_loose_commit(
-        &self,
-        id: SedimentreeId,
-        commit_id: CommitId,
-    ) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::delete_loose_commit(&self.inner, id, commit_id)
-    }
-
-    fn delete_loose_commits(&self, id: SedimentreeId) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::delete_loose_commits(&self.inner, id)
-    }
-
-    fn save_fragment(
-        &self,
-        id: SedimentreeId,
-        verified: VerifiedMeta<Fragment>,
-    ) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::save_fragment(&self.inner, id, verified)
-    }
-
-    fn list_fragment_ids(
-        &self,
-        id: SedimentreeId,
-    ) -> BoxFuture<'_, Result<Set<CommitId>, Self::Error>> {
-        Storage::<Sendable>::list_fragment_ids(&self.inner, id)
-    }
-
-    fn load_fragment(
-        &self,
-        id: SedimentreeId,
-        head: CommitId,
-    ) -> BoxFuture<'_, Result<Option<VerifiedMeta<Fragment>>, Self::Error>> {
-        Storage::<Sendable>::load_fragment(&self.inner, id, head)
-    }
-
-    fn load_fragments(
-        &self,
-        id: SedimentreeId,
-    ) -> BoxFuture<'_, Result<Vec<VerifiedMeta<Fragment>>, Self::Error>> {
-        Storage::<Sendable>::load_fragments(&self.inner, id)
-    }
-
-    fn load_fragment_metas(
-        &self,
-        id: SedimentreeId,
-    ) -> BoxFuture<'_, Result<Vec<Fragment>, Self::Error>> {
-        Storage::<Sendable>::load_fragment_metas(&self.inner, id)
-    }
-
-    fn delete_fragment(
-        &self,
-        id: SedimentreeId,
-        head: CommitId,
-    ) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::delete_fragment(&self.inner, id, head)
-    }
-
-    fn delete_fragments(&self, id: SedimentreeId) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::delete_fragments(&self.inner, id)
-    }
-
-    fn save_batch(
-        &self,
-        id: SedimentreeId,
-        commits: Vec<VerifiedMeta<LooseCommit>>,
-        fragments: Vec<VerifiedMeta<Fragment>>,
-    ) -> BoxFuture<'_, Result<usize, Self::Error>> {
-        Storage::<Sendable>::save_batch(&self.inner, id, commits, fragments)
     }
 }

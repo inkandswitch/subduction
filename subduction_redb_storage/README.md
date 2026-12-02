@@ -43,12 +43,9 @@ content-addressed filenames.
 
 ## Durability
 
-redb fsyncs on every transaction commit, so each `save_*` is durable on
-return; `save_batch` amortizes one fsync across the batch. External blob
-files are fully written and fsynced _before_ the referencing database
-transaction commits, so a stored record always points at a complete
-blob. A crash in between leaves at most a harmless orphan blob file
-(content-addressed, so a later save adopts it).
+redb fsyncs on every transaction commit, so each `save_records` call is durable on return. Single-record saves go through a group-commit writer that coalesces concurrent saves into one fsync'd transaction; empty and multi-record saves are one transaction each, amortizing one fsync across the batch. The tree id is registered in the same transaction as the records.
+
+External blob files are fully written and fsynced _before_ the referencing database transaction commits, so a stored record always points at a complete blob. A crash in between leaves at most a harmless orphan blob file (content-addressed, so a later save adopts it).
 
 ## Migrating from the filesystem backend
 
@@ -81,13 +78,7 @@ no incremental backup; snapshot the whole root.
 
 ## Known limitations
 
-- **No blob GC.** `delete_*` removes the redb record but not the external
-  blob file (large blobs are content-addressed and may be shared across
-  trees, so they cannot be unlinked on a single tree's removal). The only
-  caller that deletes is whole-document removal (`Subduction::remove_sedimentree`);
-  normal sync is append-only, so this leaks only in proportion to document
-  removals. Revisit with reference-counting or a mark-and-sweep pass if
-  whole-document removal becomes routine.
+- **No blob GC.** `delete_records` and `delete_sedimentree` remove the redb records but not the external blob files (large blobs are content-addressed and may be shared across trees, so they cannot be unlinked on a single tree's removal). The only caller that deletes is whole-document removal (`Subduction::remove_sedimentree`); normal sync is append-only, so this leaks only in proportion to document removals. Revisit with reference-counting or a mark-and-sweep pass if whole-document removal becomes routine.
 
 ## Example
 

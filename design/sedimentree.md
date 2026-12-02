@@ -264,7 +264,7 @@ flowchart TD
     end
 
     Sedimentree --> DM["DepthMetric<br/>CountLeadingZeroBytes: digest → depth"]
-    DM --> ST["Storage<br/>save_fragment(), save_commit(), save_blob()"]
+    DM --> ST["Storage<br/>save_records(), load_records()"]
 ```
 
 ## Example: Sync Flow

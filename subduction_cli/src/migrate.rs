@@ -172,31 +172,26 @@ async fn migrate_all(
             stats.skipped += 1;
         } else if let Some(dest) = dest {
             // Real run: full load (with blobs) so the destination can store them.
-            let commits = Storage::<Sendable>::load_loose_commits(source, id)
+            let (commits, fragments) = Storage::<Sendable>::load_all_records(source, id)
                 .await
-                .wrap_err_with(|| format!("load commits for {id:?}"))?;
-            let fragments = Storage::<Sendable>::load_fragments(source, id)
-                .await
-                .wrap_err_with(|| format!("load fragments for {id:?}"))?;
+                .wrap_err_with(|| format!("load records for {id:?}"))?
+                .into_parts();
 
             stats.commits += commits.len();
             stats.fragments += fragments.len();
 
             // One durable redb transaction per tree (atomic id + items).
-            Storage::<Sendable>::save_batch(dest, id, commits, fragments)
+            Storage::<Sendable>::save_records(dest, id, commits, fragments)
                 .await
                 .wrap_err_with(|| format!("write tree {id:?} into redb"))?;
             stats.migrated += 1;
         } else {
             // Dry run: metadata-only counts, so a preview never reads blob bytes.
-            stats.commits += Storage::<Sendable>::load_loose_commit_metas(source, id)
+            let headers = Storage::<Sendable>::load_all_record_headers(source, id)
                 .await
-                .wrap_err_with(|| format!("load commit metas for {id:?}"))?
-                .len();
-            stats.fragments += Storage::<Sendable>::load_fragment_metas(source, id)
-                .await
-                .wrap_err_with(|| format!("load fragment metas for {id:?}"))?
-                .len();
+                .wrap_err_with(|| format!("load record headers for {id:?}"))?;
+            stats.commits += headers.commits().len();
+            stats.fragments += headers.fragments().len();
         }
 
         if (processed + 1) % progress_every == 0 {
@@ -373,9 +368,10 @@ mod tests {
         S: Storage<Sendable>,
         S::Error: Send + Sync + 'static,
     {
-        Ok(Storage::<Sendable>::load_loose_commits(s, id)
+        Ok(Storage::<Sendable>::load_all_records(s, id)
             .await
-            .wrap_err("load commits")?
+            .wrap_err("load records")?
+            .commits()
             .iter()
             .map(|vm| Digest::hash(vm.payload()))
             .collect())
@@ -386,9 +382,10 @@ mod tests {
         S: Storage<Sendable>,
         S::Error: Send + Sync + 'static,
     {
-        Ok(Storage::<Sendable>::load_fragments(s, id)
+        Ok(Storage::<Sendable>::load_all_records(s, id)
             .await
-            .wrap_err("load fragments")?
+            .wrap_err("load records")?
+            .fragments()
             .iter()
             .map(|vm| Digest::hash(vm.payload()))
             .collect())
@@ -414,11 +411,11 @@ mod tests {
             commit(&s, tree_a, 0x02, 20 * 1024).await,
         ];
         let a_fragments = vec![fragment(&s, tree_a, 0x03, 32).await];
-        Storage::<Sendable>::save_batch(&source, tree_a, a_commits, a_fragments).await?;
+        Storage::<Sendable>::save_records(&source, tree_a, a_commits, a_fragments).await?;
 
         // Tree B: a single inline commit.
         let b_commits = vec![commit(&s, tree_b, 0x10, 64).await];
-        Storage::<Sendable>::save_batch(&source, tree_b, b_commits, Vec::new()).await?;
+        Storage::<Sendable>::save_records(&source, tree_b, b_commits, Vec::new()).await?;
 
         let stats = migrate_all(&source, Some(&dest), 1).await?;
         assert_eq!(
@@ -537,7 +534,7 @@ mod tests {
         let s = signer();
 
         let tree = SedimentreeId::new([0xC3; 32]);
-        Storage::<Sendable>::save_batch(
+        Storage::<Sendable>::save_records(
             &source,
             tree,
             vec![commit(&s, tree, 0x01, 16).await],
@@ -660,7 +657,7 @@ mod tests {
                         for j in 0..n_f {
                             frags.push(fragment(&s, id, 0xF0 + j as u8, 64).await);
                         }
-                        Storage::<Sendable>::save_batch(&source, id, commits, frags)
+                        Storage::<Sendable>::save_records(&source, id, commits, frags)
                             .await
                             .expect("populate source");
                     }

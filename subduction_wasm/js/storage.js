@@ -29,18 +29,29 @@ function bytes(value) {
     catch { throw new TypeError('expected ordinary ArrayBuffer backing (shared-memory buffers are not supported)'); }
     return new Uint8Array(new Uint8Array(buffer, getOffset.call(value), getLength.call(value)));
 }
-function record(tree, head, signed, blob) {
-    return { sedimentree_id: id(tree), digest: id(head), signed: bytes(signed), blob: bytes(blob) };
+function list(value, path) {
+    if (!Array.isArray(value)) throw new TypeError(`${path}: expected an array`);
+    return value;
+}
+// Read each input field once, copying bytes before any mutation.
+function inputs(tree, value, path) {
+    return list(value, path).map(r => {
+        const { head, signed, blob } = r;
+        return { sedimentree_id: tree, digest: id(head), signed: bytes(signed), blob: bytes(blob) };
+    });
+}
+function heads(value, path) {
+    return list(value, path).map(id);
 }
 function output(value) {
-    return value == null ? null : { signed: bytes(value.signed), blob: bytes(value.blob) };
+    return { signed: bytes(value.signed), blob: bytes(value.blob) };
 }
-function batch(tree, commits, fragments) {
+function save(tree, commits, fragments) {
     tree = id(tree);
-    if (!Array.isArray(commits) || !Array.isArray(fragments)) throw new TypeError('expected batch arrays');
-    return [tree,
-        commits.map(c => record(tree, c.commitId, c.signedCommit, c.blob)),
-        fragments.map(f => record(tree, f.fragmentHead, f.signedFragment, f.blob))];
+    return [tree, inputs(tree, commits, 'commits'), inputs(tree, fragments, 'fragments')];
+}
+function lookup(tree, commits, fragments) {
+    return [id(tree), heads(commits, 'commits'), heads(fragments, 'fragments')];
 }
 
 export function memoryStorage() {
@@ -49,36 +60,46 @@ export function memoryStorage() {
     const fragments = new Map();
     const key = (tree, head) => `${tree}:${head}`;
     const all = (map, tree) => Array.from(map.values()).filter(r => r.sedimentree_id === tree);
-    const methods = (map, singular, plural) => ({
-        [`save${singular}`]: async (tree, head, signed, blob) => {
-            const r = record(tree, head, signed, blob);
-            map.set(key(r.sedimentree_id, r.digest), r);
-            ids.add(r.sedimentree_id);
-        },
-        [`load${singular}`]: async (tree, head) => output(map.get(key(id(tree), id(head)))),
-        [`list${singular}Ids`]: async tree => all(map, id(tree)).map(r => r.digest),
-        [`loadAll${plural}`]: async tree => all(map, id(tree)).map(output),
-        [`delete${singular}`]: async (tree, head) => { map.delete(key(id(tree), id(head))); },
-        [`deleteAll${plural}`]: async tree => {
-            tree = id(tree);
-            for (const r of all(map, tree)) map.delete(key(tree, r.digest));
-        },
+    const get = (map, tree, hs) => hs.flatMap(h => {
+        const r = map.get(key(tree, h));
+        return r ? [output(r)] : [];
     });
     return {
-        async saveSedimentreeId(tree) { ids.add(id(tree)); },
-        async deleteSedimentreeId(tree) { ids.delete(id(tree)); },
-        async loadAllSedimentreeIds() { return [...ids]; },
-        async containsSedimentreeId(tree) { return ids.has(id(tree)); },
-        ...methods(commits, 'Commit', 'Commits'),
-        ...methods(fragments, 'Fragment', 'Fragments'),
-        async saveBatchAll(tree, cs, fs) {
+        async saveRecords(tree, cs, fs) {
             // All reads/copies/validation precede any mutation.
-            [tree, cs, fs] = batch(tree, cs, fs);
+            [tree, cs, fs] = save(tree, cs, fs);
             for (const r of cs) commits.set(key(tree, r.digest), r);
             for (const r of fs) fragments.set(key(tree, r.digest), r);
             ids.add(tree);
             return cs.length + fs.length;
         },
+        async loadRecords(tree, cs, fs) {
+            [tree, cs, fs] = lookup(tree, cs, fs);
+            return { commits: get(commits, tree, cs), fragments: get(fragments, tree, fs) };
+        },
+        async loadAllRecords(tree) {
+            tree = id(tree);
+            return { commits: all(commits, tree).map(output), fragments: all(fragments, tree).map(output) };
+        },
+        async loadAllSigned(tree) {
+            tree = id(tree);
+            const signed = r => bytes(r.signed);
+            return { commits: all(commits, tree).map(signed), fragments: all(fragments, tree).map(signed) };
+        },
+        async deleteRecords(tree, cs, fs) {
+            [tree, cs, fs] = lookup(tree, cs, fs);
+            for (const h of cs) commits.delete(key(tree, h));
+            for (const h of fs) fragments.delete(key(tree, h));
+        },
+        async deleteSedimentree(tree) {
+            tree = id(tree);
+            for (const map of [commits, fragments]) {
+                for (const r of all(map, tree)) map.delete(key(tree, r.digest));
+            }
+            ids.delete(tree);
+        },
+        async loadAllSedimentreeIds() { return [...ids]; },
+        async containsSedimentreeId(tree) { return ids.has(id(tree)); },
     };
 }
 
@@ -133,58 +154,75 @@ export async function indexedDbStorage(factory, name) {
             throw error;
         }
     }
-    function methods(storeName, singular, plural) {
-        return {
-            [`save${singular}`]: async (tree, head, signed, blob) => {
-                const r = record(tree, head, signed, blob);
-                await transaction([storeName, ID_STORE], 'readwrite', tx => {
-                    tx.objectStore(storeName).put(r);
-                    tx.objectStore(ID_STORE).put(1, r.sedimentree_id);
-                });
-            },
-            [`load${singular}`]: async (tree, head) => {
-                const key = [id(tree), id(head)];
-                return transaction([storeName], 'readonly', async tx => output(await request(tx.objectStore(storeName).get(key))));
-            },
-            [`list${singular}Ids`]: async tree => {
-                tree = id(tree);
-                return transaction([storeName], 'readonly', async tx =>
-                    (await request(tx.objectStore(storeName).index(INDEX).getAllKeys(tree))).map(key => id(key[1])));
-            },
-            [`loadAll${plural}`]: async tree => {
-                tree = id(tree);
-                return transaction([storeName], 'readonly', async tx =>
-                    (await request(tx.objectStore(storeName).index(INDEX).getAll(tree))).map(output));
-            },
-            [`delete${singular}`]: async (tree, head) => {
-                const key = [id(tree), id(head)];
-                await transaction([storeName], 'readwrite', tx => { tx.objectStore(storeName).delete(key); });
-            },
-            [`deleteAll${plural}`]: async tree => {
-                tree = id(tree);
-                await transaction([storeName], 'readwrite', tx => new Promise((resolve, reject) => {
-                    const cursor = tx.objectStore(storeName).index(INDEX).openCursor(tree);
-                    cursor.onerror = () => reject(cursor.error);
-                    cursor.onsuccess = () => {
-                        const next = cursor.result;
-                        if (!next) { cursor.onsuccess = cursor.onerror = null; resolve(); return; }
-                        next.delete(); next.continue();
-                    };
-                }));
-            },
-        };
+    const STORES = ['commits', 'fragments'];
+    function deleteAll(tx, storeName, tree) {
+        return new Promise((resolve, reject) => {
+            const cursor = tx.objectStore(storeName).index(INDEX).openCursor(tree);
+            cursor.onerror = () => reject(cursor.error);
+            cursor.onsuccess = () => {
+                const next = cursor.result;
+                if (!next) { cursor.onsuccess = cursor.onerror = null; resolve(); return; }
+                next.delete(); next.continue();
+            };
+        });
     }
     // Version 1, store/index names, compound keys and byte fields are identical
     // to the previous Rust backend. No migration or re-encoding is necessary.
+    // Every write is one readwrite transaction; IndexedDB commits transactions
+    // with overlapping scopes in creation order, which gives saveRecords its
+    // ordering contract.
     return {
         close() { closed = true; db.onversionchange = null; db.close(); },
-        async saveSedimentreeId(tree) {
-            tree = id(tree);
-            await transaction([ID_STORE], 'readwrite', tx => { tx.objectStore(ID_STORE).put(1, tree); });
+        async saveRecords(tree, commits, fragments) {
+            [tree, commits, fragments] = save(tree, commits, fragments);
+            return transaction([ID_STORE, ...STORES], 'readwrite', tx => {
+                for (const r of commits) tx.objectStore('commits').put(r);
+                for (const r of fragments) tx.objectStore('fragments').put(r);
+                tx.objectStore(ID_STORE).put(1, tree);
+                return commits.length + fragments.length;
+            });
         },
-        async deleteSedimentreeId(tree) {
+        async loadRecords(tree, commits, fragments) {
+            [tree, commits, fragments] = lookup(tree, commits, fragments);
+            return transaction(STORES, 'readonly', async tx => {
+                const get = (storeName, hs) => Promise.all(hs.map(h => request(tx.objectStore(storeName).get([tree, h]))));
+                const [cs, fs] = await Promise.all([get('commits', commits), get('fragments', fragments)]);
+                const found = rows => rows.filter(r => r !== undefined).map(output);
+                return { commits: found(cs), fragments: found(fs) };
+            });
+        },
+        async loadAllRecords(tree) {
             tree = id(tree);
-            await transaction([ID_STORE], 'readwrite', tx => { tx.objectStore(ID_STORE).delete(tree); });
+            return transaction(STORES, 'readonly', async tx => {
+                const all = storeName => request(tx.objectStore(storeName).index(INDEX).getAll(tree));
+                const [cs, fs] = await Promise.all([all('commits'), all('fragments')]);
+                return { commits: cs.map(output), fragments: fs.map(output) };
+            });
+        },
+        // Rows hold the envelope and the blob together, so this reads the same
+        // rows as `loadAllRecords` and returns only the envelopes.
+        async loadAllSigned(tree) {
+            tree = id(tree);
+            return transaction(STORES, 'readonly', async tx => {
+                const all = storeName => request(tx.objectStore(storeName).index(INDEX).getAll(tree));
+                const [cs, fs] = await Promise.all([all('commits'), all('fragments')]);
+                const signed = r => bytes(r.signed);
+                return { commits: cs.map(signed), fragments: fs.map(signed) };
+            });
+        },
+        async deleteRecords(tree, commits, fragments) {
+            [tree, commits, fragments] = lookup(tree, commits, fragments);
+            await transaction(STORES, 'readwrite', tx => {
+                for (const h of commits) tx.objectStore('commits').delete([tree, h]);
+                for (const h of fragments) tx.objectStore('fragments').delete([tree, h]);
+            });
+        },
+        async deleteSedimentree(tree) {
+            tree = id(tree);
+            await transaction([ID_STORE, ...STORES], 'readwrite', async tx => {
+                tx.objectStore(ID_STORE).delete(tree);
+                await Promise.all(STORES.map(storeName => deleteAll(tx, storeName, tree)));
+            });
         },
         async loadAllSedimentreeIds() {
             return transaction([ID_STORE], 'readonly', async tx => (await request(tx.objectStore(ID_STORE).getAllKeys())).map(id));
@@ -192,17 +230,6 @@ export async function indexedDbStorage(factory, name) {
         async containsSedimentreeId(tree) {
             tree = id(tree);
             return transaction([ID_STORE], 'readonly', async tx => (await request(tx.objectStore(ID_STORE).count(tree))) !== 0);
-        },
-        ...methods('commits', 'Commit', 'Commits'),
-        ...methods('fragments', 'Fragment', 'Fragments'),
-        async saveBatchAll(tree, commits, fragments) {
-            [tree, commits, fragments] = batch(tree, commits, fragments);
-            return transaction([ID_STORE, 'commits', 'fragments'], 'readwrite', tx => {
-                for (const r of commits) tx.objectStore('commits').put(r);
-                for (const r of fragments) tx.objectStore('fragments').put(r);
-                tx.objectStore(ID_STORE).put(1, tree);
-                return commits.length + fragments.length;
-            });
         },
     };
 }

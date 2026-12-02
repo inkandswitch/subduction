@@ -182,7 +182,7 @@ async fn recv_batch_sync_response_persists_missing_fragments() -> TestResult {
 /// Mixed-content diffs must ingest both commits and fragments in one call.
 ///
 /// Covers both putter-cache branches simultaneously and the
-/// per-author batching path that flushes via `save_batch`.
+/// per-author batching path that flushes via `save_records`.
 #[tokio::test]
 async fn recv_batch_sync_response_persists_mixed_diff() -> TestResult {
     let (sd, listener, manager) = make_subduction();

@@ -225,7 +225,7 @@ mod tests {
         let handle = init_metrics();
         // Record through the installed recorder.
         subduction_core::metrics::dispatch_duration("LooseCommit", 0.000_3);
-        subduction_core::metrics::storage_operation_duration("save_loose_commit", 0.000_8);
+        subduction_core::metrics::storage_operation_duration("save_records", 0.000_8);
         subduction_core::metrics::sync_duration(2.0);
         subduction_core::metrics::outbound_queue_dwell("longpoll", 5.0, 3);
         subduction_core::metrics::dispatch_permit_waited(0.001);

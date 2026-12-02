@@ -2,18 +2,12 @@
 
 use core::marker::PhantomData;
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 
 use future_form::FutureForm;
-use sedimentree_core::{
-    collections::Set,
-    fragment::Fragment,
-    id::SedimentreeId,
-    loose_commit::{LooseCommit, id::CommitId},
-};
-use subduction_crypto::verified_meta::VerifiedMeta;
+use sedimentree_core::{collections::Set, id::SedimentreeId, loose_commit::id::CommitId};
 
-use super::traits::Storage;
+use super::traits::{RecordHeaders, Records, Storage};
 
 /// A capability granting fetch access to a specific sedimentree's data.
 ///
@@ -70,76 +64,32 @@ impl<Async: FutureForm, Store: Storage<Async>> Fetcher<Async, Store> {
         self.storage.contains_sedimentree_id(self.sedimentree_id)
     }
 
-    // ==================== Commits ====================
-
-    /// List all commit IDs for this sedimentree.
+    /// Load the requested commits (by id) and fragments (by head), with
+    /// their blobs. Only the records found are returned. See
+    /// [`Storage::load_records`].
     #[must_use]
-    pub fn list_commit_ids(&self) -> Async::Future<'_, Result<Set<CommitId>, Store::Error>> {
-        self.storage.list_commit_ids(self.sedimentree_id)
-    }
-
-    /// Load all loose commits with their blobs for this sedimentree.
-    #[must_use]
-    pub fn load_loose_commits(
+    pub fn load_records(
         &self,
-    ) -> Async::Future<'_, Result<Vec<VerifiedMeta<LooseCommit>>, Store::Error>> {
-        self.storage.load_loose_commits(self.sedimentree_id)
-    }
-
-    /// Load all loose-commit payloads (no blobs) for this sedimentree — the
-    /// metadata-only hydration read. See
-    /// [`Storage::load_loose_commit_metas`](super::traits::Storage::load_loose_commit_metas).
-    #[must_use]
-    pub fn load_loose_commit_metas(
-        &self,
-    ) -> Async::Future<'_, Result<Vec<LooseCommit>, Store::Error>> {
-        self.storage.load_loose_commit_metas(self.sedimentree_id)
-    }
-
-    /// Load a single loose commit by [`CommitId`].
-    #[must_use]
-    pub fn load_loose_commit(
-        &self,
-        commit_id: CommitId,
-    ) -> Async::Future<'_, Result<Option<VerifiedMeta<LooseCommit>>, Store::Error>> {
+        commits: Set<CommitId>,
+        fragments: Set<CommitId>,
+    ) -> Async::Future<'_, Result<Records, Store::Error>> {
         self.storage
-            .load_loose_commit(self.sedimentree_id, commit_id)
+            .load_records(self.sedimentree_id, commits, fragments)
     }
 
-    // ==================== Fragments ====================
-
-    /// Load a fragment with its blob by fragment head [`CommitId`].
-    ///
-    /// Returns `None` if no fragment exists with the given identity.
+    /// Load every record in this sedimentree, with blobs.
     #[must_use]
-    pub fn load_fragment(
+    pub fn load_all_records(&self) -> Async::Future<'_, Result<Records, Store::Error>> {
+        self.storage.load_all_records(self.sedimentree_id)
+    }
+
+    /// Load every record header (no blobs) in this sedimentree: the
+    /// hydration read. See [`Storage::load_all_record_headers`].
+    #[must_use]
+    pub fn load_all_record_headers(
         &self,
-        fragment_head: CommitId,
-    ) -> Async::Future<'_, Result<Option<VerifiedMeta<Fragment>>, Store::Error>> {
-        self.storage
-            .load_fragment(self.sedimentree_id, fragment_head)
-    }
-
-    /// List all fragment head [`CommitId`] values for this sedimentree.
-    #[must_use]
-    pub fn list_fragment_ids(&self) -> Async::Future<'_, Result<Set<CommitId>, Store::Error>> {
-        self.storage.list_fragment_ids(self.sedimentree_id)
-    }
-
-    /// Load all fragments with their blobs for this sedimentree.
-    #[must_use]
-    pub fn load_fragments(
-        &self,
-    ) -> Async::Future<'_, Result<Vec<VerifiedMeta<Fragment>>, Store::Error>> {
-        self.storage.load_fragments(self.sedimentree_id)
-    }
-
-    /// Load all fragment payloads (no blobs) for this sedimentree — the
-    /// metadata-only hydration read. See
-    /// [`Storage::load_fragment_metas`](super::traits::Storage::load_fragment_metas).
-    #[must_use]
-    pub fn load_fragment_metas(&self) -> Async::Future<'_, Result<Vec<Fragment>, Store::Error>> {
-        self.storage.load_fragment_metas(self.sedimentree_id)
+    ) -> Async::Future<'_, Result<RecordHeaders, Store::Error>> {
+        self.storage.load_all_record_headers(self.sedimentree_id)
     }
 }
 

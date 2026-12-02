@@ -67,7 +67,7 @@ async fn inline_db_size(records: u32, blob_size: usize) -> testresult::TestResul
             .expect("valid metadata"),
         );
     }
-    Storage::<Sendable>::save_batch(&storage, id, commits, Vec::new()).await?;
+    Storage::<Sendable>::save_records(&storage, id, commits, Vec::new()).await?;
     drop(storage);
 
     Ok(std::fs::metadata(dir.path().join(subduction_redb_storage::DB_FILE_NAME))?.len())
@@ -145,7 +145,7 @@ async fn inline_size_amplification_probe() -> testresult::TestResult {
                 .expect("valid metadata"),
             );
         }
-        Storage::<Sendable>::save_batch(&storage, id, commits, Vec::new()).await?;
+        Storage::<Sendable>::save_records(&storage, id, commits, Vec::new()).await?;
         drop(storage);
 
         let db = dir.path().join(subduction_redb_storage::DB_FILE_NAME);

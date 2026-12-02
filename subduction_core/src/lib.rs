@@ -76,7 +76,7 @@
 //!
 //! Validation and persistence are separate steps. Once validation succeeds,
 //! storage can still fail after writing some items on a non-transactional
-//! backend; see [`Storage::save_batch`](storage::traits::Storage::save_batch).
+//! backend; see [`Storage::save_records`](storage::traits::Storage::save_records).
 //!
 //! ## Modules
 //!

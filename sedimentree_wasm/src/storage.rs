@@ -14,9 +14,7 @@ use sedimentree_core::{
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
 };
-use subduction_core::storage::traits::{
-    Storage, load_fragment_metas_via_full, load_loose_commit_metas_via_full,
-};
+use subduction_core::storage::traits::{RecordHeaders, Records, Storage};
 use subduction_crypto::{
     signed::Signed,
     verified_meta::{BlobMismatch, VerifiedMeta},
@@ -39,6 +37,13 @@ impl core::fmt::Debug for JsStorage {
 }
 
 impl JsStorage {
+    /// Whether an optional method is present (any value but `undefined`).
+    fn has_method(&self, name: &str) -> Result<bool, JsStorageError> {
+        p::field(self.as_ref(), name)
+            .map(|method| !method.is_undefined())
+            .map_err(JsStorageError::JsError)
+    }
+
     async fn call(&self, name: &str, args: &[JsValue]) -> Result<JsValue, JsStorageError> {
         let method = p::field(self.as_ref(), name).map_err(JsStorageError::JsError)?;
         let method: Function = method
@@ -87,43 +92,159 @@ fn load_record<T: HasBlobMeta + Schema + EncodeFields + DecodeFields>(
     Ok(VerifiedMeta::new(verified, Blob::new(blob))?)
 }
 
-fn load_records<T: HasBlobMeta + Schema + EncodeFields + DecodeFields>(
+fn load_list<T: HasBlobMeta + Schema + EncodeFields + DecodeFields>(
     value: &JsValue,
+    path: &str,
 ) -> Result<Vec<VerifiedMeta<T>>, JsStorageError> {
-    p::array(value, "stored")
+    p::array(value, path)
         .map_err(JsStorageError::JsError)?
         .iter()
         .map(load_record)
         .collect()
 }
 
-fn load_ids(value: &JsValue) -> Result<Set<CommitId>, JsStorageError> {
-    p::ids(value, "ids")
-        .map(|ids| ids.into_iter().collect())
-        .map_err(JsStorageError::JsError)
+/// Parse a `StoredRecords` value: `{ commits: StoredRecord[], fragments: StoredRecord[] }`.
+fn parse_records(value: &JsValue, name: &str) -> Result<Records, JsStorageError> {
+    p::record(value, name).map_err(JsStorageError::JsError)?;
+    let commits = p::field(value, "commits").map_err(JsStorageError::JsError)?;
+    let fragments = p::field(value, "fragments").map_err(JsStorageError::JsError)?;
+    Ok(Records::new(
+        load_list(&commits, "commits")?,
+        load_list(&fragments, "fragments")?,
+    ))
+}
+
+/// Decode payloads from signed envelopes alone. Like [`load_record`], this
+/// trusts storage and does not re-verify signatures; with no blob there is no
+/// blob agreement to check.
+fn load_headers<T: Schema + EncodeFields + DecodeFields>(
+    value: &JsValue,
+    path: &str,
+) -> Result<Vec<T>, JsStorageError> {
+    p::array(value, path)
+        .map_err(JsStorageError::JsError)?
+        .iter()
+        .map(|signed| {
+            let signed = p::bytes(signed, path).map_err(JsStorageError::JsError)?;
+            Ok(Signed::<T>::try_decode(&signed)?.try_decode_trusted_payload()?)
+        })
+        .collect()
+}
+
+fn record_inputs<T: HasBlobMeta + Schema + EncodeFields + DecodeFields, F: Fn(&T) -> CommitId>(
+    records: &[VerifiedMeta<T>],
+    head: F,
+) -> JsValue {
+    p::values(records.iter().map(|v| {
+        p::object(&[
+            ("head", head_value(head(v.payload()))),
+            ("signed", Uint8Array::from(v.signed().as_bytes()).into()),
+            ("blob", Uint8Array::from(v.blob().as_slice()).into()),
+        ])
+    }))
+}
+
+fn heads_value(ids: Set<CommitId>) -> JsValue {
+    p::values(ids.into_iter().map(head_value))
 }
 
 impl Storage<Local> for JsStorage {
     type Error = JsStorageError;
 
-    fn save_sedimentree_id(
+    fn save_records(
         &self,
         id: SedimentreeId,
+        commits: Vec<VerifiedMeta<LooseCommit>>,
+        fragments: Vec<VerifiedMeta<Fragment>>,
+    ) -> LocalBoxFuture<'_, Result<usize, Self::Error>> {
+        Local::from_future(async move {
+            let count = commits.len() + fragments.len();
+            let commits = record_inputs(&commits, LooseCommit::head);
+            let fragments = record_inputs(&fragments, Fragment::head);
+            // `saveRecords` registers the tree itself, in the same write.
+            let reported = self
+                .call("saveRecords", &[id_value(id), commits, fragments])
+                .await?;
+            if !js_sys::Number::is_safe_integer(&reported)
+                || reported.as_f64().is_none_or(|n| n < 0.0)
+            {
+                return Err(JsStorageError::JsError(p::invalid(
+                    "saveRecords return value",
+                    "expected a nonnegative safe integer",
+                )));
+            }
+            // Report the input count, not a backend's potentially different
+            // notion of newly inserted records.
+            Ok(count)
+        })
+    }
+
+    fn load_records(
+        &self,
+        id: SedimentreeId,
+        commits: Set<CommitId>,
+        fragments: Set<CommitId>,
+    ) -> LocalBoxFuture<'_, Result<Records, Self::Error>> {
+        Local::from_future(async move {
+            let value = self
+                .call(
+                    "loadRecords",
+                    &[id_value(id), heads_value(commits), heads_value(fragments)],
+                )
+                .await?;
+            parse_records(&value, "loadRecords")
+        })
+    }
+
+    fn load_all_records(
+        &self,
+        id: SedimentreeId,
+    ) -> LocalBoxFuture<'_, Result<Records, Self::Error>> {
+        Local::from_future(async move {
+            let value = self.call("loadAllRecords", &[id_value(id)]).await?;
+            parse_records(&value, "loadAllRecords")
+        })
+    }
+
+    fn load_all_record_headers(
+        &self,
+        id: SedimentreeId,
+    ) -> LocalBoxFuture<'_, Result<RecordHeaders, Self::Error>> {
+        Local::from_future(async move {
+            let value = self.call("loadAllSigned", &[id_value(id)]).await?;
+            p::record(&value, "loadAllSigned").map_err(JsStorageError::JsError)?;
+            let commits = p::field(&value, "commits").map_err(JsStorageError::JsError)?;
+            let fragments = p::field(&value, "fragments").map_err(JsStorageError::JsError)?;
+            Ok(RecordHeaders::new(
+                load_headers(&commits, "commits[]")?,
+                load_headers(&fragments, "fragments[]")?,
+            ))
+        })
+    }
+
+    fn delete_records(
+        &self,
+        id: SedimentreeId,
+        commits: Set<CommitId>,
+        fragments: Set<CommitId>,
     ) -> LocalBoxFuture<'_, Result<(), Self::Error>> {
         Local::from_future(async move {
-            self.call("saveSedimentreeId", &[id_value(id)]).await?;
+            self.call(
+                "deleteRecords",
+                &[id_value(id), heads_value(commits), heads_value(fragments)],
+            )
+            .await?;
             Ok(())
         })
     }
-    fn delete_sedimentree_id(
-        &self,
-        id: SedimentreeId,
-    ) -> LocalBoxFuture<'_, Result<(), Self::Error>> {
+
+    fn delete_sedimentree(&self, id: SedimentreeId) -> LocalBoxFuture<'_, Result<(), Self::Error>> {
         Local::from_future(async move {
-            self.call("deleteSedimentreeId", &[id_value(id)]).await?;
+            self.call("deleteSedimentree", &[id_value(id)]).await?;
             Ok(())
         })
     }
+
     fn load_all_sedimentree_ids(
         &self,
     ) -> LocalBoxFuture<'_, Result<Set<SedimentreeId>, Self::Error>> {
@@ -136,14 +257,13 @@ impl Storage<Local> for JsStorage {
                 .collect()
         })
     }
+
     fn contains_sedimentree_id(
         &self,
         id: SedimentreeId,
     ) -> LocalBoxFuture<'_, Result<bool, Self::Error>> {
         Local::from_future(async move {
-            let method = p::field(self.as_ref(), "containsSedimentreeId")
-                .map_err(JsStorageError::JsError)?;
-            if method.is_undefined() {
+            if !self.has_method("containsSedimentreeId")? {
                 return Ok(self.load_all_sedimentree_ids().await?.contains(&id));
             }
             self.call("containsSedimentreeId", &[id_value(id)])
@@ -155,204 +275,6 @@ impl Storage<Local> for JsStorage {
                         "expected a boolean",
                     ))
                 })
-        })
-    }
-    fn save_loose_commit(
-        &self,
-        id: SedimentreeId,
-        verified: VerifiedMeta<LooseCommit>,
-    ) -> LocalBoxFuture<'_, Result<(), Self::Error>> {
-        Local::from_future(async move {
-            self.call(
-                "saveCommit",
-                &[
-                    id_value(id),
-                    head_value(verified.payload().head()),
-                    Uint8Array::from(verified.signed().as_bytes()).into(),
-                    Uint8Array::from(verified.blob().as_slice()).into(),
-                ],
-            )
-            .await?;
-            // Register only after the item is durable.
-            self.save_sedimentree_id(id).await
-        })
-    }
-    fn list_commit_ids(
-        &self,
-        id: SedimentreeId,
-    ) -> LocalBoxFuture<'_, Result<Set<CommitId>, Self::Error>> {
-        Local::from_future(
-            async move { load_ids(&self.call("listCommitIds", &[id_value(id)]).await?) },
-        )
-    }
-    fn load_loose_commits(
-        &self,
-        id: SedimentreeId,
-    ) -> LocalBoxFuture<'_, Result<Vec<VerifiedMeta<LooseCommit>>, Self::Error>> {
-        Local::from_future(async move {
-            load_records(&self.call("loadAllCommits", &[id_value(id)]).await?)
-        })
-    }
-    fn load_loose_commit_metas(
-        &self,
-        id: SedimentreeId,
-    ) -> LocalBoxFuture<'_, Result<Vec<LooseCommit>, Self::Error>> {
-        Local::from_future(load_loose_commit_metas_via_full(self, id))
-    }
-    fn load_loose_commit(
-        &self,
-        id: SedimentreeId,
-        head: CommitId,
-    ) -> LocalBoxFuture<'_, Result<Option<VerifiedMeta<LooseCommit>>, Self::Error>> {
-        Local::from_future(async move {
-            let value = self
-                .call("loadCommit", &[id_value(id), head_value(head)])
-                .await?;
-            if value.is_null() || value.is_undefined() {
-                Ok(None)
-            } else {
-                load_record(&value).map(Some)
-            }
-        })
-    }
-    fn delete_loose_commit(
-        &self,
-        id: SedimentreeId,
-        head: CommitId,
-    ) -> LocalBoxFuture<'_, Result<(), Self::Error>> {
-        Local::from_future(async move {
-            self.call("deleteCommit", &[id_value(id), head_value(head)])
-                .await?;
-            Ok(())
-        })
-    }
-    fn delete_loose_commits(
-        &self,
-        id: SedimentreeId,
-    ) -> LocalBoxFuture<'_, Result<(), Self::Error>> {
-        Local::from_future(async move {
-            self.call("deleteAllCommits", &[id_value(id)]).await?;
-            Ok(())
-        })
-    }
-    fn save_fragment(
-        &self,
-        id: SedimentreeId,
-        verified: VerifiedMeta<Fragment>,
-    ) -> LocalBoxFuture<'_, Result<(), Self::Error>> {
-        Local::from_future(async move {
-            self.call(
-                "saveFragment",
-                &[
-                    id_value(id),
-                    head_value(verified.payload().head()),
-                    Uint8Array::from(verified.signed().as_bytes()).into(),
-                    Uint8Array::from(verified.blob().as_slice()).into(),
-                ],
-            )
-            .await?;
-            self.save_sedimentree_id(id).await
-        })
-    }
-    fn list_fragment_ids(
-        &self,
-        id: SedimentreeId,
-    ) -> LocalBoxFuture<'_, Result<Set<CommitId>, Self::Error>> {
-        Local::from_future(async move {
-            load_ids(&self.call("listFragmentIds", &[id_value(id)]).await?)
-        })
-    }
-    fn load_fragments(
-        &self,
-        id: SedimentreeId,
-    ) -> LocalBoxFuture<'_, Result<Vec<VerifiedMeta<Fragment>>, Self::Error>> {
-        Local::from_future(async move {
-            load_records(&self.call("loadAllFragments", &[id_value(id)]).await?)
-        })
-    }
-    fn load_fragment_metas(
-        &self,
-        id: SedimentreeId,
-    ) -> LocalBoxFuture<'_, Result<Vec<Fragment>, Self::Error>> {
-        Local::from_future(load_fragment_metas_via_full(self, id))
-    }
-    fn load_fragment(
-        &self,
-        id: SedimentreeId,
-        head: CommitId,
-    ) -> LocalBoxFuture<'_, Result<Option<VerifiedMeta<Fragment>>, Self::Error>> {
-        Local::from_future(async move {
-            let value = self
-                .call("loadFragment", &[id_value(id), head_value(head)])
-                .await?;
-            if value.is_null() || value.is_undefined() {
-                Ok(None)
-            } else {
-                load_record(&value).map(Some)
-            }
-        })
-    }
-    fn delete_fragment(
-        &self,
-        id: SedimentreeId,
-        head: CommitId,
-    ) -> LocalBoxFuture<'_, Result<(), Self::Error>> {
-        Local::from_future(async move {
-            self.call("deleteFragment", &[id_value(id), head_value(head)])
-                .await?;
-            Ok(())
-        })
-    }
-    fn delete_fragments(&self, id: SedimentreeId) -> LocalBoxFuture<'_, Result<(), Self::Error>> {
-        Local::from_future(async move {
-            self.call("deleteAllFragments", &[id_value(id)]).await?;
-            Ok(())
-        })
-    }
-    fn save_batch(
-        &self,
-        id: SedimentreeId,
-        commits: Vec<VerifiedMeta<LooseCommit>>,
-        fragments: Vec<VerifiedMeta<Fragment>>,
-    ) -> LocalBoxFuture<'_, Result<usize, Self::Error>> {
-        Local::from_future(async move {
-            let count = commits.len() + fragments.len();
-            let commits = p::values(commits.iter().map(|v| {
-                p::object(&[
-                    ("commitId", head_value(v.payload().head())),
-                    (
-                        "signedCommit",
-                        Uint8Array::from(v.signed().as_bytes()).into(),
-                    ),
-                    ("blob", Uint8Array::from(v.blob().as_slice()).into()),
-                ])
-            }));
-            let fragments = p::values(fragments.iter().map(|v| {
-                p::object(&[
-                    ("fragmentHead", head_value(v.payload().head())),
-                    (
-                        "signedFragment",
-                        Uint8Array::from(v.signed().as_bytes()).into(),
-                    ),
-                    ("blob", Uint8Array::from(v.blob().as_slice()).into()),
-                ])
-            }));
-            // Preserve the storage contract and existing registration order.
-            self.save_sedimentree_id(id).await?;
-            let reported = self
-                .call("saveBatchAll", &[id_value(id), commits, fragments])
-                .await?;
-            if !js_sys::Number::is_safe_integer(&reported)
-                || reported.as_f64().is_none_or(|n| n < 0.0)
-            {
-                return Err(JsStorageError::JsError(p::invalid(
-                    "saveBatchAll return value",
-                    "expected a nonnegative safe integer",
-                )));
-            }
-            // Preserve the core's existing input-count semantics, not a backend's
-            // potentially different notion of newly inserted records.
-            Ok(count)
         })
     }
 }

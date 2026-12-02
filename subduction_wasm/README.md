@@ -64,14 +64,11 @@ This is a breaking API change; there is no implicit legacy-wrapper conversion.
 | `AuthenticatedTransport.setup(...)` then `addConnection(...)` | `node.connectTransport(transport, { expectedPeerId })` |
 | Discovery transport setup | `connectTransport` / `acceptTransport` with `{ serviceName }` |
 
-Custom storage implementations receive hex IDs and signed bytes; loads return
-`{ signed: Uint8Array, blob: Uint8Array }` records, not classes. The built-in
-IndexedDB backend retains the existing version-1 stores, indexes, keys, and record
-layout. Its returned structural object has `close()`; storage is caller-owned and
-is not closed by the node. Storage is trusted to preserve locally signed or
-previously verified envelopes. On reload Subduction checks encoding and blob
-agreement, but does not re-verify signatures. Storage callbacks are not an
-admission path for unverified network records.
+Custom storage implements the record-level `SedimentreeStorage` interface (declared in the generated typings): `saveRecords`, `loadRecords`, `loadAllRecords`, `loadAllSigned`, `deleteRecords`, `deleteSedimentree` and `loadAllSedimentreeIds`, plus the optional `containsSedimentreeId`. It mirrors the Rust `Storage` trait. Methods receive hex IDs and signed bytes; saves take `{ head, signed, blob }` records and loads return `{ commits, fragments }` lists of `{ signed: Uint8Array, blob: Uint8Array }`, not classes.
+
+`saveRecords` must register the sedimentree in the same write, even when both lists are empty, and must not register it when it fails. Once it resolves, no later save may be persisted without it: a crash can lose recent saves, but never an earlier save while it keeps a later one. One IndexedDB readwrite transaction per call gives this, because IndexedDB commits transactions on the same stores in order. Browsers do not promise that a resolved transaction is on disk. If several payloads share one head, loads return at least one of them. `loadAllSigned` returns only the signed envelopes, and hydration reads through it, so a store that keeps blobs apart can skip reading them; it must describe the same records as `loadAllRecords`, with the same representative for a duplicated head.
+
+The built-in IndexedDB backend retains the existing version-1 stores, indexes, keys, and record layout, so existing databases need no migration. Its returned structural object has `close()`; storage is caller-owned and is not closed by the node. Storage is trusted to preserve locally signed or previously verified envelopes. On reload Subduction checks encoding and blob agreement, but does not re-verify signatures. Storage callbacks are not an admission path for unverified network records.
 
 Custom policies, remote-head observers, ephemeral callbacks, and frame handlers
 also receive hex identifiers. `hashMetricOverride` now takes a commit ID string

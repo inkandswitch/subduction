@@ -10,6 +10,7 @@ use super::{fetcher::Fetcher, state::TrackedMutation, traits::Storage};
 use alloc::{sync::Arc, vec::Vec};
 use future_form::FutureForm;
 use sedimentree_core::{
+    collections::Set,
     fragment::Fragment,
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
@@ -34,15 +35,11 @@ impl<E> From<E> for MutationError<E> {
 }
 
 pub(crate) enum Operation {
-    Commit(VerifiedMeta<LooseCommit>),
-    Fragment(VerifiedMeta<Fragment>),
-    Batch(Vec<VerifiedMeta<LooseCommit>>, Vec<VerifiedMeta<Fragment>>),
-    Register,
-    DeleteCommit(CommitId),
-    DeleteCommits,
-    DeleteFragment(CommitId),
-    DeleteFragments,
-    DeleteId,
+    /// Save records. Empty lists register the tree.
+    Save(Vec<VerifiedMeta<LooseCommit>>, Vec<VerifiedMeta<Fragment>>),
+    /// Delete commits (by id) and fragments (by head).
+    Delete(Set<CommitId>, Set<CommitId>),
+    /// Delete every record and the registration.
     DeleteTree,
 }
 impl Operation {
@@ -51,102 +48,60 @@ impl Operation {
             storage::state::{MAX_PENDING_BYTES, MAX_PENDING_ITEMS},
             stored::{StoredItem, item_size},
         };
-        let (count, bytes) = match self {
-            Self::Commit(v) => (1, item_size(v)),
-            Self::Fragment(v) => (1, item_size(v)),
-            Self::Batch(commits, fragments) => (
-                commits.len().saturating_add(fragments.len()),
-                commits
-                    .iter()
-                    .map(item_size)
-                    .chain(fragments.iter().map(item_size))
-                    .fold(0usize, usize::saturating_add),
-            ),
-            Self::Register => return Some(Vec::new()),
-            Self::DeleteCommit(_)
-            | Self::DeleteCommits
-            | Self::DeleteFragment(_)
-            | Self::DeleteFragments
-            | Self::DeleteId
-            | Self::DeleteTree => return None,
+        let Self::Save(commits, fragments) = self else {
+            return None;
         };
+        let count = commits.len().saturating_add(fragments.len());
+        let bytes = commits
+            .iter()
+            .map(item_size)
+            .chain(fragments.iter().map(item_size))
+            .fold(0usize, usize::saturating_add);
         // Do not clone a batch just to discover it exceeds the queue budget.
         if count > MAX_PENDING_ITEMS || bytes > MAX_PENDING_BYTES {
             return None;
         }
-        match self {
-            Self::Commit(v) => Some(alloc::vec![StoredItem::Commit(Arc::new(v.clone()))]),
-            Self::Fragment(v) => Some(alloc::vec![StoredItem::Fragment(Arc::new(v.clone()))]),
-            Self::Batch(commits, fragments) => Some(
-                commits
-                    .iter()
-                    .cloned()
-                    .map(|v| StoredItem::Commit(Arc::new(v)))
-                    .chain(
-                        fragments
-                            .iter()
-                            .cloned()
-                            .map(|v| StoredItem::Fragment(Arc::new(v))),
-                    )
-                    .collect(),
-            ),
-            Self::Register
-            | Self::DeleteCommit(_)
-            | Self::DeleteCommits
-            | Self::DeleteFragment(_)
-            | Self::DeleteFragments
-            | Self::DeleteId
-            | Self::DeleteTree => None,
-        }
+        Some(
+            commits
+                .iter()
+                .cloned()
+                .map(|v| StoredItem::Commit(Arc::new(v)))
+                .chain(
+                    fragments
+                        .iter()
+                        .cloned()
+                        .map(|v| StoredItem::Fragment(Arc::new(v))),
+                )
+                .collect(),
+        )
     }
 
     pub(crate) fn update(&self) -> Option<Sedimentree> {
         match self {
-            Self::Commit(v) => Some(Sedimentree::new(
-                Vec::new(),
-                alloc::vec![v.payload().clone()],
-            )),
-            Self::Fragment(v) => Some(Sedimentree::new(
-                alloc::vec![v.payload().clone()],
-                Vec::new(),
-            )),
-            Self::Batch(commits, fragments) => Some(Sedimentree::new(
+            Self::Save(commits, fragments) => Some(Sedimentree::new(
                 fragments.iter().map(|v| v.payload().clone()).collect(),
                 commits.iter().map(|v| v.payload().clone()).collect(),
             )),
-            Self::Register => Some(Sedimentree::default()),
-            Self::DeleteCommit(_)
-            | Self::DeleteCommits
-            | Self::DeleteFragment(_)
-            | Self::DeleteFragments
-            | Self::DeleteId
-            | Self::DeleteTree => None,
+            Self::Delete(..) | Self::DeleteTree => None,
         }
     }
+
     pub(crate) async fn persist<Async: FutureForm, Store: Storage<Async>>(
         self,
         storage: &Store,
         id: SedimentreeId,
     ) -> Result<usize, Store::Error> {
         match self {
-            Self::Commit(v) => storage.save_loose_commit(id, v).await?,
-            Self::Fragment(v) => storage.save_fragment(id, v).await?,
-            Self::Batch(commits, fragments) => {
-                return storage.save_batch(id, commits, fragments).await;
+            Self::Save(commits, fragments) => storage.save_records(id, commits, fragments).await,
+            Self::Delete(commits, fragments) => {
+                storage.delete_records(id, commits, fragments).await?;
+                Ok(0)
             }
-            Self::Register => storage.save_sedimentree_id(id).await?,
-            Self::DeleteCommit(head) => storage.delete_loose_commit(id, head).await?,
-            Self::DeleteCommits => storage.delete_loose_commits(id).await?,
-            Self::DeleteFragment(head) => storage.delete_fragment(id, head).await?,
-            Self::DeleteFragments => storage.delete_fragments(id).await?,
-            Self::DeleteId => storage.delete_sedimentree_id(id).await?,
             Self::DeleteTree => {
-                storage.delete_loose_commits(id).await?;
-                storage.delete_fragments(id).await?;
-                storage.delete_sedimentree_id(id).await?;
+                storage.delete_sedimentree(id).await?;
+                Ok(0)
             }
         }
-        Ok(1)
     }
 }
 
