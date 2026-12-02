@@ -333,10 +333,10 @@ pub trait Storage<Async: FutureForm + ?Sized> {
 /// Fallback for [`Storage::load_loose_commit_metas`]: load the full commits
 /// and drop their blobs.
 ///
-/// Backends without a cheaper metadata-only read path (e.g. `JsStorage`, or
-/// delegating wrappers) implement the trait method as a one-line call to
-/// this. There is no I/O win — the blobs are still read — but it keeps the
-/// fallback in one place and matches the optimized backends' set semantics.
+/// Backends without a cheaper metadata-only read path (e.g., delegating
+/// wrappers) implement the trait method as a one-line call to this. There is
+/// no I/O win — the blobs are still read — but it keeps the fallback in one
+/// place and matches the optimized backends' set semantics.
 ///
 /// # Errors
 ///

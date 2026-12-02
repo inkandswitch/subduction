@@ -14,9 +14,7 @@ use sedimentree_core::{
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
 };
-use subduction_core::storage::traits::{
-    Storage, load_fragment_metas_via_full, load_loose_commit_metas_via_full,
-};
+use subduction_core::storage::traits::Storage;
 use subduction_crypto::{
     signed::Signed,
     verified_meta::{BlobMismatch, VerifiedMeta},
@@ -94,6 +92,26 @@ fn load_records<T: HasBlobMeta + Schema + EncodeFields + DecodeFields>(
         .map_err(JsStorageError::JsError)?
         .iter()
         .map(load_record)
+        .collect()
+}
+
+/// Decode the payload of a stored envelope loaded without its blob. Like
+/// [`load_record`], this relies on the storage contract and does not verify the
+/// signature again. Unlike [`load_record`], this cannot check blob agreement.
+fn load_payload<T: Schema + EncodeFields + DecodeFields>(
+    value: &JsValue,
+) -> Result<T, JsStorageError> {
+    let signed = p::bytes(value, "signed[]").map_err(JsStorageError::JsError)?;
+    Ok(Signed::<T>::try_decode(&signed)?.try_decode_trusted_payload()?)
+}
+
+fn load_payloads<T: Schema + EncodeFields + DecodeFields>(
+    value: &JsValue,
+) -> Result<Vec<T>, JsStorageError> {
+    p::array(value, "signed")
+        .map_err(JsStorageError::JsError)?
+        .iter()
+        .map(load_payload)
         .collect()
 }
 
@@ -197,7 +215,9 @@ impl Storage<Local> for JsStorage {
         &self,
         id: SedimentreeId,
     ) -> LocalBoxFuture<'_, Result<Vec<LooseCommit>, Self::Error>> {
-        Local::from_future(load_loose_commit_metas_via_full(self, id))
+        Local::from_future(async move {
+            load_payloads(&self.call("loadAllCommitMetas", &[id_value(id)]).await?)
+        })
     }
     fn load_loose_commit(
         &self,
@@ -274,7 +294,9 @@ impl Storage<Local> for JsStorage {
         &self,
         id: SedimentreeId,
     ) -> LocalBoxFuture<'_, Result<Vec<Fragment>, Self::Error>> {
-        Local::from_future(load_fragment_metas_via_full(self, id))
+        Local::from_future(async move {
+            load_payloads(&self.call("loadAllFragmentMetas", &[id_value(id)]).await?)
+        })
     }
     fn load_fragment(
         &self,

@@ -1,6 +1,7 @@
 // Structural backends, exported by the wasm-bodge wrapper without a Wasm round
 // trip. Only persist locally signed or previously verified envelopes: reloading
-// through Rust checks encoding and blob agreement, not signatures again.
+// through Rust checks encoding, and blob agreement whenever the blob is loaded,
+// but not signatures again.
 //
 // These local-realm intrinsic getters work on foreign-realm typed arrays because
 // they inspect internal slots, not the receiver's prototype or instanceof. Calling
@@ -58,6 +59,7 @@ export function memoryStorage() {
         [`load${singular}`]: async (tree, head) => output(map.get(key(id(tree), id(head)))),
         [`list${singular}Ids`]: async tree => all(map, id(tree)).map(r => r.digest),
         [`loadAll${plural}`]: async tree => all(map, id(tree)).map(output),
+        [`loadAll${singular}Metas`]: async tree => all(map, id(tree)).map(r => bytes(r.signed)),
         [`delete${singular}`]: async (tree, head) => { map.delete(key(id(tree), id(head))); },
         [`deleteAll${plural}`]: async tree => {
             tree = id(tree);
@@ -155,6 +157,11 @@ export async function indexedDbStorage(factory, name) {
                 tree = id(tree);
                 return transaction([storeName], 'readonly', async tx =>
                     (await request(tx.objectStore(storeName).index(INDEX).getAll(tree))).map(output));
+            },
+            [`loadAll${singular}Metas`]: async tree => {
+                tree = id(tree);
+                return transaction([storeName], 'readonly', async tx =>
+                    (await request(tx.objectStore(storeName).index(INDEX).getAll(tree))).map(r => bytes(r.signed)));
             },
             [`delete${singular}`]: async (tree, head) => {
                 const key = [id(tree), id(head)];
