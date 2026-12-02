@@ -773,9 +773,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WebSocket<T, Sendable> {
     /// [`TokioSleeper`](crate::sleep::TokioSleeper) or
     /// [`FuturesTimerSleeper`](crate::sleep::FuturesTimerSleeper).
     ///
+    /// Call it once the handshake has succeeded: it lifts the stream's
+    /// handshake read budget, if [`Counted::with_handshake_budget`] set one.
+    ///
     /// This constructor is `Sendable`-specific. A `Local` (e.g. Wasm)
     /// counterpart can be added as an additive `impl WebSocket<T, Local>`
     /// block when needed.
+    ///
+    /// [`Counted::with_handshake_budget`]: crate::counted::Counted::with_handshake_budget
     pub fn new_with_keepalive<S: Sleeper<Sendable> + Send>(
         ws: WebSocketStream<T>,
         inbound: InboundProgress,
@@ -788,6 +793,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WebSocket<T, Sendable> {
         KeepAliveTask<Sendable>,
     ) {
         tracing::info!(peer = %peer_id, keepalive = true, "new WebSocket connection");
+        // Called once the handshake has succeeded: lift its read budget.
+        inbound.end_handshake();
         let (this, sender_task) = Self::new_inner(ws, peer_id, KeepAliveSignals::watching(inbound));
 
         let body = keepalive_loop::<S, Sendable>(
@@ -1784,7 +1791,7 @@ mod tests {
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_millis(15)).await;
-                    inbound.record();
+                    assert!(inbound.record(1).is_ok(), "no handshake budget");
                 }
             })
         };
@@ -1840,7 +1847,7 @@ mod tests {
             tokio::spawn(async move {
                 for _ in 0..14 {
                     tokio::time::sleep(Duration::from_millis(14)).await;
-                    inbound.record();
+                    assert!(inbound.record(1).is_ok(), "no handshake budget");
                 }
             })
         };

@@ -27,11 +27,28 @@
 //!     WebSocket::new_with_keepalive(ws, inbound, peer_id, KeepAlive::balanced(), TokioSleeper);
 //! ```
 //!
+//! # Handshake budget
+//!
+//! tungstenite reads a message under the limit fixed when the socket is
+//! upgraded, which is the large general limit. Before the peer has
+//! authenticated, that lets anyone make the server buffer that much per
+//! connection. [`Counted::with_handshake_budget`] caps the bytes read until
+//! the handshake completes; going over fails the read. Passing the stream's
+//! progress handle to
+//! [`WebSocket::new_with_keepalive`](crate::websocket::WebSocket::new_with_keepalive)
+//! (which happens once the handshake succeeds) lifts the cap; without a
+//! keepalive, call [`InboundProgress::end_handshake`].
+//!
+//! Use it on the accepting side. A client cannot send anything further until
+//! it has our handshake response, so nothing it sends after authenticating
+//! is read before the cap is lifted. A dialing side has no such guarantee:
+//! the server may start sending as soon as it has answered.
+//!
 //! # Cost
 //!
 //! The count goes up once per read that returns data, not once per byte:
-//! one relaxed atomic add beside each socket read, and one shared counter per
-//! connection.
+//! one relaxed atomic add beside each socket read, one more while a
+//! handshake budget is set, and one shared counter per connection.
 
 use alloc::sync::Arc;
 use core::{
@@ -44,6 +61,17 @@ use futures_util::{
     AsyncRead, AsyncWrite,
     io::{self, IoSlice, IoSliceMut},
 };
+use subduction_core::handshake;
+
+/// Bytes an accepted connection may send before its handshake completes.
+///
+/// Covers the HTTP upgrade request, when it is read through the same
+/// stream, and one handshake message of up to
+/// [`handshake::MAX_MESSAGE_SIZE`].
+pub const HANDSHAKE_READ_BUDGET: u64 = 2 * handshake::MAX_MESSAGE_SIZE as u64;
+
+/// No budget: reads are only counted.
+const UNLIMITED: u64 = u64::MAX;
 
 /// A stream that records each read that returns data.
 ///
@@ -62,6 +90,17 @@ impl<S> Counted<S> {
         Self {
             inner,
             reads: InboundProgress::new(),
+        }
+    }
+
+    /// Wrap `inner`, failing any read that takes the bytes read past
+    /// `budget` until the handshake completes. See the
+    /// [module docs](self#handshake-budget).
+    #[must_use]
+    pub fn with_handshake_budget(inner: S, budget: u64) -> Self {
+        Self {
+            inner,
+            reads: InboundProgress::with_budget(budget),
         }
     }
 
@@ -94,23 +133,81 @@ impl<S> Counted<S> {
 /// Outside this crate, only [`Counted::progress`] produces one, so a
 /// keepalive that requires it always watches a real stream.
 #[derive(Debug, Clone)]
-pub struct InboundProgress(Arc<AtomicU64>);
+pub struct InboundProgress(Arc<Progress>);
+
+#[derive(Debug)]
+struct Progress {
+    reads: AtomicU64,
+
+    /// Bytes still allowed before the handshake completes, or [`UNLIMITED`].
+    budget_left: AtomicU64,
+
+    /// The budget it started from, for the error.
+    budget: u64,
+}
 
 impl InboundProgress {
     /// A counter that no stream feeds, for a connection without keepalive.
     pub(crate) fn new() -> Self {
-        Self(Arc::new(AtomicU64::new(0)))
+        Self::with_budget(UNLIMITED)
+    }
+
+    fn with_budget(budget: u64) -> Self {
+        Self(Arc::new(Progress {
+            reads: AtomicU64::new(0),
+            budget_left: AtomicU64::new(budget),
+            budget,
+        }))
+    }
+
+    /// Lift the stream's handshake budget, if it has one. Idempotent.
+    ///
+    /// [`WebSocket::new_with_keepalive`](crate::websocket::WebSocket::new_with_keepalive)
+    /// calls this; call it directly only for a connection built without one.
+    pub fn end_handshake(&self) {
+        self.0.budget_left.store(UNLIMITED, Ordering::Release);
     }
 
     /// The number of reads that returned data so far. Only compared against
     /// an earlier value from the same handle.
     pub(crate) fn load(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
+        self.0.reads.load(Ordering::Relaxed)
     }
 
-    /// Record one read that returned data.
-    pub(crate) fn record(&self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
+    /// Record one read that returned `bytes`, charging them to the handshake
+    /// budget while one is set.
+    pub(crate) fn record(&self, bytes: usize) -> Result<(), HandshakeBudgetExceeded> {
+        self.0.reads.fetch_add(1, Ordering::Relaxed);
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        self.0
+            .budget_left
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                if left == UNLIMITED {
+                    Some(left)
+                } else {
+                    left.checked_sub(bytes)
+                }
+            })
+            .map(|_| ())
+            .map_err(|_| HandshakeBudgetExceeded {
+                budget: self.0.budget,
+            })
+    }
+}
+
+/// A peer sent more than its handshake budget before authenticating.
+///
+/// Surfaces as the [`io::Error`] of the read that went over, with kind
+/// [`io::ErrorKind::InvalidData`].
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("peer sent more than {budget} bytes before completing the handshake")]
+pub struct HandshakeBudgetExceeded {
+    budget: u64,
+}
+
+impl From<HandshakeBudgetExceeded> for io::Error {
+    fn from(exceeded: HandshakeBudgetExceeded) -> Self {
+        Self::new(io::ErrorKind::InvalidData, exceeded)
     }
 }
 
@@ -122,8 +219,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
-        if matches!(poll, Poll::Ready(Ok(n)) if n > 0) {
-            this.reads.record();
+        if let Poll::Ready(Ok(n)) = poll
+            && n > 0
+        {
+            this.reads.record(n)?;
         }
         poll
     }
@@ -135,8 +234,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let poll = Pin::new(&mut this.inner).poll_read_vectored(cx, bufs);
-        if matches!(poll, Poll::Ready(Ok(n)) if n > 0) {
-            this.reads.record();
+        if let Poll::Ready(Ok(n)) = poll
+            && n > 0
+        {
+            this.reads.record(n)?;
         }
         poll
     }
@@ -178,8 +279,9 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Counted<S> {
         let this = self.get_mut();
         let before = buf.filled().len();
         let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
-        if matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() > before {
-            this.reads.record();
+        let read = buf.filled().len().saturating_sub(before);
+        if matches!(poll, Poll::Ready(Ok(()))) && read > 0 {
+            this.reads.record(read)?;
         }
         poll
     }
@@ -249,6 +351,38 @@ mod tests {
 
         assert_eq!(progress.load(), 0);
         assert_eq!(stream.into_inner().into_inner(), b"hello");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_read_past_the_handshake_budget_fails() -> TestResult {
+        let mut stream = Counted::with_handshake_budget(Cursor::new(vec![0u8; 10]), 6);
+        let mut buf = [0u8; 4];
+
+        assert_eq!(stream.read(&mut buf).await?, 4, "within the budget");
+        let err = stream
+            .read(&mut buf)
+            .await
+            .expect_err("the second read takes it to 8 of 6");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            err.get_ref()
+                .is_some_and(|e| e.is::<super::HandshakeBudgetExceeded>()),
+            "{err:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ending_the_handshake_lifts_the_budget() -> TestResult {
+        let mut stream = Counted::with_handshake_budget(Cursor::new(vec![0u8; 10]), 4);
+        let mut buf = [0u8; 4];
+
+        assert_eq!(stream.read(&mut buf).await?, 4, "exactly the budget");
+        stream.progress().end_handshake();
+        assert_eq!(stream.read(&mut buf).await?, 4);
+        assert_eq!(stream.read(&mut buf).await?, 2);
+        assert_eq!(stream.progress().load(), 3, "reads are still counted");
         Ok(())
     }
 }
