@@ -271,7 +271,7 @@ fn prop_heads_with_fragments_match_sedimentree_heads() {
 async fn unknown_is_none_and_registered_empty_is_some_empty() -> TestResult {
     let storage = ProbeStorage::default();
     let empty = SedimentreeId::new([2u8; 32]);
-    Storage::<Sendable>::save_sedimentree_id(&storage, empty).await?;
+    Storage::<Sendable>::save_records(&storage, empty, Vec::new(), Vec::new()).await?;
     let sd = node_over(storage);
 
     assert_eq!(sd.get_heads(SedimentreeId::new([3u8; 32])).await?, None);

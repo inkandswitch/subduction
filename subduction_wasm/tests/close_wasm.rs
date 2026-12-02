@@ -19,32 +19,31 @@ use wasm_bindgen_test::wasm_bindgen_test;
 
 #[wasm_bindgen(inline_js = r#"
 export function storage() {
-  const s = { reads: 0, released: false,
+  const empty = async () => ({ commits: [], fragments: [] });
+  const s = { reads: 0, released: false, calls: 0,
     loadAllSedimentreeIds: async () => [],
     containsSedimentreeId: async () => false,
-    loadAllCommits: async () => [], loadAllFragments: async () => [],
-    listCommitIds: async () => [], listFragmentIds: async () => [],
-    loadCommit: async () => undefined, loadFragment: async () => undefined,
+    loadAllRecords: empty, loadRecords: empty,
   };
   // A complete read-only service for the public constructor. Individual tests
   // replace write hooks where needed; unexpected writes must fail loudly.
-  for (const method of ['saveSedimentreeId', 'deleteSedimentreeId', 'saveCommit',
-    'deleteCommit', 'deleteAllCommits', 'saveFragment', 'deleteFragment',
-    'deleteAllFragments', 'saveBatchAll']) {
+  for (const method of ['saveRecords', 'deleteRecords', 'deleteSedimentree']) {
     s[method] = async () => { throw new Error(`unexpected ${method}`); };
+  }
+  // Count every storage call, so tests can check that none starts late.
+  for (const [name, method] of Object.entries(s)) {
+    if (typeof method === 'function') s[name] = (...args) => { s.calls++; return method(...args); };
   }
   return s;
 }
 export function blockedStorage() {
   const s = storage();
-  s.loadAllCommits = () => { s.reads++; return new Promise(resolve => { s.release = () => { s.released = true; resolve([]); }; }); };
-  s.loadAllFragments = async () => { s.reads++; return []; };
+  s.loadAllRecords = () => { s.reads++; return new Promise(resolve => { s.release = () => { s.released = true; resolve({ commits: [], fragments: [] }); }; }); };
   return s;
 }
 export function blockedWriteStorage() {
-  const s = storage(); s.writes = 0; s.registrations = 0;
-  s.saveCommit = () => new Promise(resolve => { s.release = () => { s.writes++; resolve(); }; });
-  s.saveSedimentreeId = async () => { s.registrations++; };
+  const s = storage(); s.writes = 0;
+  s.saveRecords = () => new Promise(resolve => { s.release = () => { s.writes++; resolve(1); }; });
   return s;
 }
 export function stalledTransport() {
@@ -440,10 +439,11 @@ async fn close_does_not_rollback_an_already_started_storage_write() {
     };
     let (result, ()) = futures::join!(writing, closing);
     assert_eq!(name(&result.unwrap_err()), "SubductionClosedError");
+    let calls = count(&store, "calls");
     release(&store);
     tick().await;
     assert_eq!(count(&store, "writes"), 1.0); // The JS side effect still happens.
-    assert_eq!(count(&store, "registrations"), 0.0); // Rust continuation was cancelled.
+    assert_eq!(count(&store, "calls"), calls); // Rust continuation was cancelled.
 }
 
 #[wasm_bindgen_test]

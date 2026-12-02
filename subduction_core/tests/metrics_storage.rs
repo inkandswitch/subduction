@@ -80,65 +80,140 @@ async fn make_verified_fragment(
     Ok(VerifiedMeta::new(verified_sig, blob)?)
 }
 
+/// The ids of the commits and fragments a load returned.
+fn heads(records: &subduction_core::storage::traits::Records) -> (Vec<CommitId>, Vec<CommitId>) {
+    (
+        records
+            .commits()
+            .iter()
+            .map(|v| v.payload().head())
+            .collect(),
+        records
+            .fragments()
+            .iter()
+            .map(|v| v.payload().head())
+            .collect(),
+    )
+}
+
 // ============================================================================
-// Sedimentree-ID methods
+// Writes
 // ============================================================================
 
-/// `save_sedimentree_id` must register the ID with the inner storage.
+/// `save_records` must write every record through to the inner storage and
+/// register the sedimentree id (per the trait contract).
 ///
-/// Catches `cargo mutants` survivors on `storage/metrics.rs:113-126` such
-/// as `Future::from(Ok(()))` — the wrapper returns success without
-/// invoking the inner store, so the ID never lands.
+/// The most pernicious mutants are `Future::from(Ok(0))` and
+/// `Future::from(Ok(1))`: the wrapper returns a count without persisting
+/// anything. Asserting on both the count and the inner post-state catches
+/// either.
 #[tokio::test]
-async fn save_sedimentree_id_delegates_to_inner() -> TestResult {
-    let inner = MemoryStorage::new();
-    let ms = MetricsStorage::new(inner);
+async fn save_records_writes_through_to_inner() -> TestResult {
+    let sed_id = SedimentreeId::new([8u8; 32]);
+    let commit = make_verified_commit(sed_id, b"batch-commit").await?;
+    let commit_head = commit.payload().head();
+    let fragment = make_verified_fragment(sed_id, 0xEF, b"batch-fragment").await?;
+    let fragment_head = fragment.payload().head();
+
+    let ms = MetricsStorage::new(MemoryStorage::new());
+    let count =
+        Storage::<Sendable>::save_records(&ms, sed_id, vec![commit], vec![fragment]).await?;
+    assert_eq!(count, 2, "save_records should report 2 records written");
+
+    let ids = Storage::<Sendable>::load_all_sedimentree_ids(ms.inner()).await?;
+    assert!(
+        ids.contains(&sed_id),
+        "save_records should register the sedimentree id"
+    );
+
+    let stored = Storage::<Sendable>::load_all_records(ms.inner(), sed_id).await?;
+    assert_eq!(
+        heads(&stored),
+        (vec![commit_head], vec![fragment_head]),
+        "save_records should have persisted the commit and the fragment"
+    );
+    Ok(())
+}
+
+/// An empty `save_records` must still register the id with the inner storage.
+#[tokio::test]
+async fn empty_save_records_registers_with_inner() -> TestResult {
+    let ms = MetricsStorage::new(MemoryStorage::new());
     let id = SedimentreeId::new([1u8; 32]);
 
-    Storage::<Sendable>::save_sedimentree_id(&ms, id).await?;
+    Storage::<Sendable>::save_records(&ms, id, Vec::new(), Vec::new()).await?;
 
-    let ids = Storage::<Sendable>::load_all_sedimentree_ids(ms.inner()).await?;
     assert!(
-        ids.contains(&id),
-        "inner storage should contain the saved id, got {ids:?}"
+        Storage::<Sendable>::contains_sedimentree_id(ms.inner(), id).await?,
+        "inner storage should contain the registered id"
     );
     Ok(())
 }
 
-/// `delete_sedimentree_id` must remove the ID from the inner storage.
-///
-/// Catches mutants on `storage/metrics.rs:128-141` (`Future::from(Ok(()))`
-/// would leave the id in place).
+/// `delete_records` must remove exactly the requested records from the inner
+/// storage. Seeds two fragments so deleting both by accident is also caught.
 #[tokio::test]
-async fn delete_sedimentree_id_delegates_to_inner() -> TestResult {
+async fn delete_records_removes_from_inner() -> TestResult {
     let inner = MemoryStorage::new();
-    let id = SedimentreeId::new([2u8; 32]);
-    Storage::<Sendable>::save_sedimentree_id(&inner, id).await?;
+    let sed_id = SedimentreeId::new([6u8; 32]);
+    let deleted = CommitId::new([0xCD; 32]);
+    let kept = CommitId::new([0xCE; 32]);
+    let f1 = make_verified_fragment(sed_id, 0xCD, b"delete_one").await?;
+    let f2 = make_verified_fragment(sed_id, 0xCE, b"keep_one").await?;
+    Storage::<Sendable>::save_records(&inner, sed_id, Vec::new(), vec![f1, f2]).await?;
 
     let ms = MetricsStorage::new(inner);
-    Storage::<Sendable>::delete_sedimentree_id(&ms, id).await?;
+    Storage::<Sendable>::delete_records(&ms, sed_id, Set::new(), Set::from([deleted])).await?;
 
-    let ids = Storage::<Sendable>::load_all_sedimentree_ids(ms.inner()).await?;
-    assert!(
-        !ids.contains(&id),
-        "inner storage should no longer contain the deleted id, got {ids:?}"
+    let remaining = Storage::<Sendable>::load_all_records(ms.inner(), sed_id).await?;
+    assert_eq!(
+        heads(&remaining),
+        (Vec::new(), vec![kept]),
+        "only the requested fragment should be gone from inner storage"
     );
     Ok(())
 }
 
-/// `load_all_sedimentree_ids` must reflect the inner storage's actual
-/// state, not a fabricated `Set::new()` or `Set::from_iter([Default])`.
-///
-/// Catches mutants on `storage/metrics.rs:143-155`. Asserts on both
-/// length and membership so `Set::from_iter([Default::default()])`
-/// (a single zero-valued id) is also caught — we use two non-zero ids.
+/// `delete_sedimentree` must remove every record and the id from the inner
+/// storage.
+#[tokio::test]
+async fn delete_sedimentree_clears_inner() -> TestResult {
+    let inner = MemoryStorage::new();
+    let sed_id = SedimentreeId::new([7u8; 32]);
+    let commit = make_verified_commit(sed_id, b"tree-commit").await?;
+    let fragment = make_verified_fragment(sed_id, 0x10, b"tree-fragment").await?;
+    Storage::<Sendable>::save_records(&inner, sed_id, vec![commit], vec![fragment]).await?;
+
+    let ms = MetricsStorage::new(inner);
+    Storage::<Sendable>::delete_sedimentree(&ms, sed_id).await?;
+
+    assert!(
+        Storage::<Sendable>::load_all_records(ms.inner(), sed_id)
+            .await?
+            .is_empty(),
+        "every record should be gone from inner storage"
+    );
+    assert!(
+        !Storage::<Sendable>::contains_sedimentree_id(ms.inner(), sed_id).await?,
+        "the id should be gone from inner storage"
+    );
+    Ok(())
+}
+
+// ============================================================================
+// Reads
+// ============================================================================
+
+/// `load_all_sedimentree_ids` must reflect the inner storage's actual state,
+/// not a fabricated `Set::new()` or `Set::from_iter([Default])`. Two non-zero
+/// ids catch both.
 #[tokio::test]
 async fn load_all_sedimentree_ids_reflects_inner_state() -> TestResult {
     let inner = MemoryStorage::new();
     let id1 = SedimentreeId::new([3u8; 32]);
     let id2 = SedimentreeId::new([4u8; 32]);
-    Storage::<Sendable>::save_sedimentree_id(&inner, id1).await?;
-    Storage::<Sendable>::save_sedimentree_id(&inner, id2).await?;
+    Storage::<Sendable>::save_records(&inner, id1, Vec::new(), Vec::new()).await?;
+    Storage::<Sendable>::save_records(&inner, id2, Vec::new(), Vec::new()).await?;
 
     let ms = MetricsStorage::new(inner);
     let loaded = Storage::<Sendable>::load_all_sedimentree_ids(&ms).await?;
@@ -151,136 +226,62 @@ async fn load_all_sedimentree_ids_reflects_inner_state() -> TestResult {
     Ok(())
 }
 
-// ============================================================================
-// Fragment methods
-// ============================================================================
-
-/// `load_fragments` must return whatever the inner storage holds, not a
-/// fabricated empty or default-valued vec.
-///
-/// Catches mutants on `storage/metrics.rs:292-302`. Asserts on payload
-/// identity (the fragment's head) so the `vec![VerifiedMeta::new(Default)]`
-/// variants are detected — `Default::default()` would not match our
-/// non-zero head byte.
+/// `contains_sedimentree_id` must reflect the inner storage, both ways.
 #[tokio::test]
-async fn load_fragments_returns_inner_data() -> TestResult {
+async fn contains_sedimentree_id_reflects_inner_state() -> TestResult {
+    let inner = MemoryStorage::new();
+    let present = SedimentreeId::new([9u8; 32]);
+    let absent = SedimentreeId::new([10u8; 32]);
+    Storage::<Sendable>::save_records(&inner, present, Vec::new(), Vec::new()).await?;
+
+    let ms = MetricsStorage::new(inner);
+    assert!(Storage::<Sendable>::contains_sedimentree_id(&ms, present).await?);
+    assert!(!Storage::<Sendable>::contains_sedimentree_id(&ms, absent).await?);
+    Ok(())
+}
+
+/// The three record loads must return what the inner storage holds, not a
+/// fabricated empty or default-valued result. Non-zero heads catch the
+/// `Default::default()` variants.
+#[tokio::test]
+async fn record_loads_return_inner_data() -> TestResult {
     let inner = MemoryStorage::new();
     let sed_id = SedimentreeId::new([5u8; 32]);
-    let expected_head = CommitId::new([0xAB; 32]);
-    let verified = make_verified_fragment(sed_id, 0xAB, b"load_fragments_payload").await?;
-    Storage::<Sendable>::save_fragment(&inner, sed_id, verified).await?;
-
-    let ms = MetricsStorage::new(inner);
-    let loaded = Storage::<Sendable>::load_fragments(&ms, sed_id).await?;
-
-    let heads: Vec<CommitId> = loaded.iter().map(|v| v.payload().head()).collect();
-    assert_eq!(
-        heads,
-        vec![expected_head],
-        "loaded fragments should be exactly the one we stored"
-    );
-    Ok(())
-}
-
-/// `delete_fragment` must remove the fragment from the inner storage.
-///
-/// Catches mutants on `storage/metrics.rs:304-318`.
-#[tokio::test]
-async fn delete_fragment_removes_from_inner() -> TestResult {
-    let inner = MemoryStorage::new();
-    let sed_id = SedimentreeId::new([6u8; 32]);
-    let head_byte = 0xCD;
-    let head = CommitId::new([head_byte; 32]);
-    let verified = make_verified_fragment(sed_id, head_byte, b"delete_one").await?;
-    Storage::<Sendable>::save_fragment(&inner, sed_id, verified).await?;
-
-    let ms = MetricsStorage::new(inner);
-    Storage::<Sendable>::delete_fragment(&ms, sed_id, head).await?;
-
-    let loaded = Storage::<Sendable>::load_fragment(ms.inner(), sed_id, head).await?;
-    assert!(
-        loaded.is_none(),
-        "fragment should be gone from inner storage after delete"
-    );
-    Ok(())
-}
-
-/// `delete_fragments` must remove all fragments for the sedimentree from
-/// the inner storage.
-///
-/// Catches mutants on `storage/metrics.rs:320-330`. Seeds two fragments
-/// so a partial mutation (deleting one of two by accident) would also be
-/// caught.
-#[tokio::test]
-async fn delete_fragments_clears_all_for_sedimentree() -> TestResult {
-    let inner = MemoryStorage::new();
-    let sed_id = SedimentreeId::new([7u8; 32]);
-    let f1 = make_verified_fragment(sed_id, 0x10, b"frag-one").await?;
-    let f2 = make_verified_fragment(sed_id, 0x20, b"frag-two").await?;
-    Storage::<Sendable>::save_fragment(&inner, sed_id, f1).await?;
-    Storage::<Sendable>::save_fragment(&inner, sed_id, f2).await?;
-
-    let ms = MetricsStorage::new(inner);
-    Storage::<Sendable>::delete_fragments(&ms, sed_id).await?;
-
-    let remaining = Storage::<Sendable>::load_fragments(ms.inner(), sed_id).await?;
-    assert!(
-        remaining.is_empty(),
-        "all fragments for the sedimentree should be gone, got {} remaining",
-        remaining.len()
-    );
-    Ok(())
-}
-
-// ============================================================================
-// Batch operations
-// ============================================================================
-
-/// `save_batch` must write all commits and fragments through to the
-/// inner storage AND register the sedimentree id (per the trait
-/// contract).
-///
-/// Catches mutants on `storage/metrics.rs:334-349`. The most pernicious
-/// surviving variants are `Future::from(Ok(0))` and `Future::from(Ok(1))`
-/// — the wrapper returns a count without persisting anything. We assert
-/// on both the returned count AND the post-state of inner storage so
-/// either bug is detected.
-#[tokio::test]
-async fn save_batch_writes_through_to_inner() -> TestResult {
-    let inner = MemoryStorage::new();
-    let sed_id = SedimentreeId::new([8u8; 32]);
-
-    let commit = make_verified_commit(sed_id, b"batch-commit").await?;
+    let commit = make_verified_commit(sed_id, b"load-commit").await?;
     let commit_head = commit.payload().head();
-    let fragment = make_verified_fragment(sed_id, 0xEF, b"batch-fragment").await?;
-    let fragment_head = fragment.payload().head();
-
+    let fragment = make_verified_fragment(sed_id, 0xAB, b"load-fragment").await?;
+    let fragment_head = CommitId::new([0xAB; 32]);
+    Storage::<Sendable>::save_records(&inner, sed_id, vec![commit], vec![fragment]).await?;
     let ms = MetricsStorage::new(inner);
-    let count = Storage::<Sendable>::save_batch(&ms, sed_id, vec![commit], vec![fragment]).await?;
 
-    assert_eq!(count, 2, "save_batch should report 2 items written");
+    let all = Storage::<Sendable>::load_all_records(&ms, sed_id).await?;
+    assert_eq!(heads(&all), (vec![commit_head], vec![fragment_head]));
 
-    // ID must be registered (trait contract).
-    let ids = Storage::<Sendable>::load_all_sedimentree_ids(ms.inner()).await?;
-    assert!(
-        ids.contains(&sed_id),
-        "save_batch should register the sedimentree id"
+    let by_id = Storage::<Sendable>::load_records(
+        &ms,
+        sed_id,
+        Set::from([commit_head]),
+        Set::from([fragment_head]),
+    )
+    .await?;
+    assert_eq!(heads(&by_id), (vec![commit_head], vec![fragment_head]));
+
+    let headers = Storage::<Sendable>::load_all_record_headers(&ms, sed_id).await?;
+    assert_eq!(
+        headers
+            .commits()
+            .iter()
+            .map(LooseCommit::head)
+            .collect::<Vec<_>>(),
+        vec![commit_head]
     );
-
-    // Commit must be persisted under its head.
-    let stored_commit =
-        Storage::<Sendable>::load_loose_commit(ms.inner(), sed_id, commit_head).await?;
-    assert!(
-        stored_commit.is_some(),
-        "save_batch should have persisted the commit"
-    );
-
-    // Fragment must be persisted under its head.
-    let stored_fragment =
-        Storage::<Sendable>::load_fragment(ms.inner(), sed_id, fragment_head).await?;
-    assert!(
-        stored_fragment.is_some(),
-        "save_batch should have persisted the fragment"
+    assert_eq!(
+        headers
+            .fragments()
+            .iter()
+            .map(Fragment::head)
+            .collect::<Vec<_>>(),
+        vec![fragment_head]
     );
     Ok(())
 }

@@ -7,6 +7,10 @@
 //! digest is used for file naming within identity subdirectories. The
 //! trait surface uses [`CommitId`] for lookup.
 //!
+//! Under Byzantine equivocation (several payloads sharing one [`CommitId`]),
+//! every load path resolves an identity directory to the same single
+//! representative: the complete pair with the lowest content digest.
+//!
 //! # Storage Layout
 //!
 //! Trees are sharded one level deep under `trees/` by a hex bucket taken from
@@ -47,8 +51,8 @@
 use async_lock::Mutex;
 use future_form::{FutureForm, Local, Sendable};
 use sedimentree_core::{
-    blob::Blob,
-    codec::error::DecodeError,
+    blob::{Blob, has_meta::HasBlobMeta},
+    codec::{decode::DecodeFields, encode::EncodeFields, error::DecodeError, schema::Schema},
     collections::Set,
     crypto::digest::Digest,
     fragment::Fragment,
@@ -62,7 +66,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use subduction_core::storage::traits::Storage;
+use subduction_core::storage::traits::{RecordHeaders, Records, Storage};
 use subduction_crypto::{signed::Signed, verified_meta::VerifiedMeta};
 use thiserror::Error;
 
@@ -91,6 +95,68 @@ fn write_compound_sync(item: &PendingWrite) -> Result<(), FsStorageError> {
         fsync_compound_dirs_sync(item)?;
     }
     Ok(())
+}
+
+/// Synchronously persist many compound items with full crash durability.
+///
+/// A single item takes the sequential [`write_compound_sync`] path (no thread
+/// fan-out). Larger batches are phased so the fsync cost amortizes (via the
+/// journal's group commit) instead of being paid per item:
+///
+///   1. stage every item (CAS check + write temps, no fsync)
+///   2. fsync all temps in parallel: group commit coalesces concurrent fsyncs
+///      into shared journal transactions
+///   3. rename all temps into place (blob before meta per item)
+///   4. fsync each touched directory exactly once, in parallel
+///
+/// An early error return drops the staged writes, whose `Drop` impl removes
+/// the not-yet-renamed temp files. Must be called from a blocking context.
+fn write_compounds_sync(items: &[PendingWrite]) -> Result<(), FsStorageError> {
+    if let [item] = items {
+        return write_compound_sync(item);
+    }
+
+    let mut staged: Vec<_> = items
+        .iter()
+        .map(stage_compound_write_sync)
+        .filter_map(Result::transpose)
+        .collect::<Result<_, _>>()?;
+
+    let temp_paths: Vec<&Path> = staged
+        .iter()
+        .flat_map(|s| [s.blob_temp.as_path(), s.meta_temp.as_path()])
+        .collect();
+    fsync_paths_parallel_sync(&temp_paths)?;
+
+    let mut dirs = std::collections::BTreeSet::new();
+    for s in &mut staged {
+        s.rename_into_place()?;
+        dirs.insert(s.item.id_dir.as_path());
+        if let Some(parent) = s.item.id_dir.parent() {
+            dirs.insert(parent);
+        }
+    }
+
+    // Parallel on Unix; directory fsync is a no-op concept on Windows (see
+    // `fsync_dir_sync`).
+    #[cfg(unix)]
+    {
+        let dir_paths: Vec<&Path> = dirs.into_iter().collect();
+        fsync_paths_parallel_sync(&dir_paths)?;
+    }
+    #[cfg(not(unix))]
+    drop(dirs);
+
+    Ok(())
+}
+
+/// Remove `dir` and everything under it; an absent `dir` is not an error.
+/// Must be called from a blocking context.
+fn remove_dir_all_if_present_sync(dir: &Path) -> Result<(), FsStorageError> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 /// Write the temp files (fsynced) and rename them into place, *without* the
@@ -412,11 +478,19 @@ async fn read_all_compound_parallel(parent: PathBuf) -> Result<Vec<RawCompound>,
     })
     .await??;
 
-    let dirs = match first {
-        FirstHop::Done(out) => return Ok(out),
-        FirstHop::FanOut(dirs) => dirs,
-    };
+    match first {
+        FirstHop::Done(out) => Ok(out),
+        FirstHop::FanOut(dirs) => read_compound_dirs_parallel(dirs).await,
+    }
+}
 
+/// Read the lowest-content-digest compound item from each of the given
+/// `(name, <id>/ dir)` entries, fanned across blocking tasks in chunks of
+/// [`READ_CHUNK_SIZE`] (so at most one hop for a small set). Absent
+/// directories, and directories holding no complete pair, are skipped.
+async fn read_compound_dirs_parallel(
+    dirs: Vec<(String, PathBuf)>,
+) -> Result<Vec<RawCompound>, FsStorageError> {
     let handles: Vec<_> = dirs
         .chunks(READ_CHUNK_SIZE)
         .map(|chunk| {
@@ -431,6 +505,30 @@ async fn read_all_compound_parallel(parent: PathBuf) -> Result<Vec<RawCompound>,
     }
 
     Ok(out)
+}
+
+/// Decode raw `(dir_name, signed_bytes, blob_bytes)` items into trusted
+/// [`VerifiedMeta`]s, skipping corrupt items with a warning so one bad record
+/// doesn't make the rest of the tree unreadable.
+fn decode_compounds<T: HasBlobMeta + Schema + EncodeFields + DecodeFields>(
+    raw: Vec<RawCompound>,
+    sedimentree_id: SedimentreeId,
+    what: &str,
+) -> Vec<VerifiedMeta<T>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for (name, signed_data, blob_data) in raw {
+        match Signed::<T>::try_decode(&signed_data)
+            .and_then(|signed| VerifiedMeta::try_from_trusted(signed, Blob::new(blob_data)))
+        {
+            Ok(verified) => out.push(verified),
+            Err(e) => tracing::warn!(
+                ?sedimentree_id,
+                dir = %name,
+                "skipping corrupt stored {what}: {e}"
+            ),
+        }
+    }
+    out
 }
 
 /// Collect the file names directly under `dir`, or `None` if the directory
@@ -597,12 +695,10 @@ async fn read_all_metas_parallel(
 /// Decode metadata-only `(dir_name, signed_bytes)` pairs into payloads,
 /// skipping corrupt items with a warning (mirroring the full-load
 /// tolerance).
-fn decode_metas<T>(raw: Vec<(String, Vec<u8>)>, what: &str) -> Vec<T>
-where
-    T: sedimentree_core::codec::schema::Schema
-        + sedimentree_core::codec::encode::EncodeFields
-        + sedimentree_core::codec::decode::DecodeFields,
-{
+fn decode_metas<T: Schema + EncodeFields + DecodeFields>(
+    raw: Vec<(String, Vec<u8>)>,
+    what: &str,
+) -> Vec<T> {
     let mut out = Vec::with_capacity(raw.len());
     for (name, signed_data) in raw {
         match Signed::<T>::try_decode(&signed_data).and_then(|s| s.try_decode_trusted_payload()) {
@@ -814,6 +910,29 @@ impl FsStorage {
             .join(format!("{}.blob", hex::encode(digest.as_bytes())))
     }
 
+    /// Register `sedimentree_id`: create its `commits/` and `fragments/`
+    /// directories durably, then add it to the id cache.
+    ///
+    /// The cache is only updated once the directories exist, so a failed
+    /// registration leaves the tree unregistered both in the observable view
+    /// and on reopen. Already-cached ids skip the filesystem entirely.
+    async fn register(&self, sedimentree_id: SedimentreeId) -> Result<(), FsStorageError> {
+        if self.ids_cache.lock().await.contains(&sedimentree_id) {
+            return Ok(());
+        }
+
+        let commits_dir = self.commits_dir(sedimentree_id);
+        let fragments_dir = self.fragments_dir(sedimentree_id);
+        tokio::task::spawn_blocking(move || -> Result<(), FsStorageError> {
+            create_dir_all_durable(&commits_dir)?;
+            create_dir_all_durable(&fragments_dir)
+        })
+        .await??;
+
+        self.ids_cache.lock().await.insert(sedimentree_id);
+        Ok(())
+    }
+
     /// Parse a hex-encoded directory name into a [`CommitId`].
     ///
     /// Used for both commit and fragment identity subdirectories, since
@@ -829,41 +948,6 @@ impl FsStorage {
         }
     }
 
-    /// Read the first `.meta` + `.blob` pair from a directory as a `Signed<T>` + `Blob`.
-    async fn read_first_meta_blob_pair(dir: &Path) -> Result<Option<MetaBlobPair>, FsStorageError> {
-        let mut entries = match tokio::fs::read_dir(dir).await {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-
-        while let Some(entry) = entries.next_entry().await? {
-            if let Ok(name) = entry.file_name().into_string()
-                && let Some(stem) = name.strip_suffix(".meta")
-            {
-                let meta_path = dir.join(&name);
-                let blob_name = format!("{stem}.blob");
-                let blob_path = dir.join(&blob_name);
-
-                let signed_data = match tokio::fs::read(&meta_path).await {
-                    Ok(data) => data,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e.into()),
-                };
-
-                let blob_data = match tokio::fs::read(&blob_path).await {
-                    Ok(data) => data,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e.into()),
-                };
-
-                return Ok(Some((signed_data, blob_data)));
-            }
-        }
-
-        Ok(None)
-    }
-
     /// Resolve paths and validate a loose commit into a [`PendingWrite`].
     ///
     /// Validation (the undersized-`.meta` guard) is pure CPU and runs here,
@@ -876,8 +960,7 @@ impl FsStorage {
         let commit_id = verified.payload().head();
         let digest = Digest::hash(verified.payload());
         let signed_data = verified.signed().as_bytes().to_vec();
-        let min_size =
-            <LooseCommit as sedimentree_core::codec::decode::DecodeFields>::MIN_SIGNED_SIZE;
+        let min_size = <LooseCommit as DecodeFields>::MIN_SIGNED_SIZE;
         if signed_data.len() < min_size {
             tracing::error!(
                 ?sedimentree_id,
@@ -910,7 +993,7 @@ impl FsStorage {
         let fragment_head = verified.payload().head();
         let digest = Digest::hash(verified.payload());
         let signed_data = verified.signed().as_bytes().to_vec();
-        let min_size = <Fragment as sedimentree_core::codec::decode::DecodeFields>::MIN_SIGNED_SIZE;
+        let min_size = <Fragment as DecodeFields>::MIN_SIGNED_SIZE;
         if signed_data.len() < min_size {
             tracing::error!(
                 ?sedimentree_id,
@@ -938,45 +1021,181 @@ impl FsStorage {
 impl Storage<Sendable> for FsStorage {
     type Error = FsStorageError;
 
-    // ==================== Sedimentree IDs ====================
-
-    fn save_sedimentree_id(
+    fn save_records(
         &self,
         sedimentree_id: SedimentreeId,
+        commits: Vec<VerifiedMeta<LooseCommit>>,
+        fragments: Vec<VerifiedMeta<Fragment>>,
+    ) -> <Sendable as FutureForm>::Future<'_, Result<usize, Self::Error>> {
+        Sendable::from_future(async move {
+            let num_commits = commits.len();
+            let num_fragments = fragments.len();
+            tracing::trace!(
+                ?sedimentree_id,
+                num_commits,
+                num_fragments,
+                "FsStorage::save_records"
+            );
+
+            // Validate + resolve every item off the filesystem, then persist the
+            // whole batch in a single blocking-pool hop, so an N-item save pays
+            // the spawn-scheduling cost once instead of once per item.
+            let mut items = Vec::with_capacity(num_commits + num_fragments);
+            for verified in &commits {
+                items.push(self.build_commit_write(sedimentree_id, verified)?);
+            }
+            for verified in &fragments {
+                items.push(self.build_fragment_write(sedimentree_id, verified)?);
+            }
+
+            if !items.is_empty() {
+                tokio::task::spawn_blocking(move || write_compounds_sync(&items)).await??;
+            }
+
+            // Contract: a save registers its sedimentree, even when empty.
+            // Registered _after_ the durable record write, so a failed save
+            // doesn't leave a registered-but-empty tree behind.
+            self.register(sedimentree_id).await?;
+
+            Ok(num_commits + num_fragments)
+        })
+    }
+
+    fn load_records(
+        &self,
+        sedimentree_id: SedimentreeId,
+        commits: Set<CommitId>,
+        fragments: Set<CommitId>,
+    ) -> <Sendable as FutureForm>::Future<'_, Result<Records, Self::Error>> {
+        Sendable::from_future(async move {
+            tracing::trace!(
+                ?sedimentree_id,
+                num_commits = commits.len(),
+                num_fragments = fragments.len(),
+                "FsStorage::load_records"
+            );
+
+            // Read only the requested identity directories; never list the
+            // whole tree.
+            let id_dirs =
+                |ids: Set<CommitId>, id_dir: fn(&Self, SedimentreeId, CommitId) -> PathBuf| {
+                    ids.into_iter()
+                        .map(|id| (hex::encode(id.as_bytes()), id_dir(self, sedimentree_id, id)))
+                        .collect::<Vec<_>>()
+                };
+            let commit_dirs = id_dirs(commits, Self::commit_id_dir);
+            let fragment_dirs = id_dirs(fragments, Self::fragment_id_dir);
+
+            let (raw_commits, raw_fragments) = tokio::try_join!(
+                read_compound_dirs_parallel(commit_dirs),
+                read_compound_dirs_parallel(fragment_dirs),
+            )?;
+
+            Ok(Records::new(
+                decode_compounds(raw_commits, sedimentree_id, "loose commit"),
+                decode_compounds(raw_fragments, sedimentree_id, "fragment"),
+            ))
+        })
+    }
+
+    fn load_all_records(
+        &self,
+        sedimentree_id: SedimentreeId,
+    ) -> <Sendable as FutureForm>::Future<'_, Result<Records, Self::Error>> {
+        Sendable::from_future(async move {
+            tracing::trace!(?sedimentree_id, "FsStorage::load_all_records");
+
+            // List once per kind, then fan the per-record reads across
+            // blocking tasks; decode in async land. See
+            // `read_all_compound_parallel`.
+            let (raw_commits, raw_fragments) = tokio::try_join!(
+                read_all_compound_parallel(self.commits_dir(sedimentree_id)),
+                read_all_compound_parallel(self.fragments_dir(sedimentree_id)),
+            )?;
+
+            Ok(Records::new(
+                decode_compounds(raw_commits, sedimentree_id, "loose commit"),
+                decode_compounds(raw_fragments, sedimentree_id, "fragment"),
+            ))
+        })
+    }
+
+    fn load_all_record_headers(
+        &self,
+        sedimentree_id: SedimentreeId,
+    ) -> <Sendable as FutureForm>::Future<'_, Result<RecordHeaders, Self::Error>> {
+        Sendable::from_future(async move {
+            tracing::trace!(?sedimentree_id, "FsStorage::load_all_record_headers");
+
+            // Read only `.meta` files (blob existence checked, contents not
+            // read), then decode payloads: the metadata-only hydration read.
+            let (raw_commits, raw_fragments) = tokio::try_join!(
+                read_all_metas_parallel(self.commits_dir(sedimentree_id)),
+                read_all_metas_parallel(self.fragments_dir(sedimentree_id)),
+            )?;
+
+            Ok(RecordHeaders::new(
+                decode_metas(raw_commits, "loose commit"),
+                decode_metas(raw_fragments, "fragment"),
+            ))
+        })
+    }
+
+    fn delete_records(
+        &self,
+        sedimentree_id: SedimentreeId,
+        commits: Set<CommitId>,
+        fragments: Set<CommitId>,
     ) -> <Sendable as FutureForm>::Future<'_, Result<(), Self::Error>> {
         Sendable::from_future(async move {
-            tracing::trace!(?sedimentree_id, "FsStorage::save_sedimentree_id");
+            tracing::trace!(
+                ?sedimentree_id,
+                num_commits = commits.len(),
+                num_fragments = fragments.len(),
+                "FsStorage::delete_records"
+            );
 
-            if self.ids_cache.lock().await.insert(sedimentree_id) {
-                let commits_dir = self.commits_dir(sedimentree_id);
-                let fragments_dir = self.fragments_dir(sedimentree_id);
-                tokio::task::spawn_blocking(move || -> Result<(), FsStorageError> {
-                    create_dir_all_durable(&commits_dir)?;
-                    create_dir_all_durable(&fragments_dir)?;
-                    Ok(())
-                })
-                .await??;
+            if commits.is_empty() && fragments.is_empty() {
+                return Ok(());
             }
+
+            // Removing an identity directory drops every payload stored for
+            // that id (all equivocating copies). The `commits/` and
+            // `fragments/` parents stay, so the tree stays registered, also
+            // across a reopen.
+            let id_dirs: Vec<PathBuf> = commits
+                .into_iter()
+                .map(|id| self.commit_id_dir(sedimentree_id, id))
+                .chain(
+                    fragments
+                        .into_iter()
+                        .map(|id| self.fragment_id_dir(sedimentree_id, id)),
+                )
+                .collect();
+
+            tokio::task::spawn_blocking(move || {
+                id_dirs
+                    .iter()
+                    .try_for_each(|dir| remove_dir_all_if_present_sync(dir))
+            })
+            .await??;
 
             Ok(())
         })
     }
 
-    fn delete_sedimentree_id(
+    fn delete_sedimentree(
         &self,
         sedimentree_id: SedimentreeId,
     ) -> <Sendable as FutureForm>::Future<'_, Result<(), Self::Error>> {
         Sendable::from_future(async move {
-            tracing::trace!(?sedimentree_id, "FsStorage::delete_sedimentree_id");
+            tracing::trace!(?sedimentree_id, "FsStorage::delete_sedimentree");
 
             self.ids_cache.lock().await.remove(&sedimentree_id);
 
             let tree_dir = self.tree_path(sedimentree_id);
-            if let Err(e) = tokio::fs::remove_dir_all(&tree_dir).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
-            }
+            tokio::task::spawn_blocking(move || remove_dir_all_if_present_sync(&tree_dir))
+                .await??;
 
             Ok(())
         })
@@ -1001,472 +1220,78 @@ impl Storage<Sendable> for FsStorage {
             Ok(self.ids_cache.lock().await.contains(&sedimentree_id))
         })
     }
-
-    // ==================== Commits (compound with blob) ====================
-
-    fn save_loose_commit(
-        &self,
-        sedimentree_id: SedimentreeId,
-        verified: VerifiedMeta<LooseCommit>,
-    ) -> <Sendable as FutureForm>::Future<'_, Result<(), Self::Error>> {
-        Sendable::from_future(async move {
-            tracing::trace!(?sedimentree_id, "FsStorage::save_loose_commit");
-
-            // Validate + resolve paths off the filesystem, then run the
-            // CAS check + mkdir + 2 writes + 2 renames in a single
-            // blocking-pool hop. Doing the whole sequence in one closure pays
-            // the spawn-scheduling cost once instead of per syscall (as a
-            // `tokio::fs` call chain would), tightening the latency tail under
-            // concurrent load.
-            let item = self.build_commit_write(sedimentree_id, &verified)?;
-            tokio::task::spawn_blocking(move || write_compound_sync(&item)).await??;
-
-            // Contract: persisting an item registers its sedimentree id
-            // (cache-gated no-op after the first save for this tree).
-            // Registered *after* the durable item write so a failed write
-            // doesn't leave a registered-but-empty tree behind.
-            Storage::<Sendable>::save_sedimentree_id(self, sedimentree_id).await?;
-
-            Ok(())
-        })
-    }
-
-    fn list_commit_ids(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> <Sendable as FutureForm>::Future<'_, Result<Set<CommitId>, Self::Error>> {
-        Sendable::from_future(async move {
-            tracing::trace!(?sedimentree_id, "FsStorage::list_commit_ids");
-
-            let commits_dir = self.commits_dir(sedimentree_id);
-            let mut ids = Set::new();
-
-            let mut entries = match tokio::fs::read_dir(&commits_dir).await {
-                Ok(e) => e,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ids),
-                Err(e) => return Err(e.into()),
-            };
-
-            while let Some(entry) = entries.next_entry().await? {
-                if let Ok(name) = entry.file_name().into_string()
-                    && let Some(commit_id) = Self::parse_commit_id_from_dirname(&name)
-                {
-                    ids.insert(commit_id);
-                }
-            }
-
-            Ok(ids)
-        })
-    }
-
-    fn load_loose_commit(
-        &self,
-        sedimentree_id: SedimentreeId,
-        commit_id: CommitId,
-    ) -> <Sendable as FutureForm>::Future<'_, Result<Option<VerifiedMeta<LooseCommit>>, Self::Error>>
-    {
-        Sendable::from_future(async move {
-            tracing::trace!(?sedimentree_id, ?commit_id, "FsStorage::load_loose_commit");
-
-            let id_dir = self.commit_id_dir(sedimentree_id, commit_id);
-
-            match Self::read_first_meta_blob_pair(&id_dir).await? {
-                Some((signed_data, blob_data)) => {
-                    let signed = Signed::try_decode(&signed_data)?;
-                    let blob = Blob::new(blob_data);
-                    Ok(Some(VerifiedMeta::try_from_trusted(signed, blob)?))
-                }
-                None => Ok(None),
-            }
-        })
-    }
-
-    fn delete_loose_commit(
-        &self,
-        sedimentree_id: SedimentreeId,
-        commit_id: CommitId,
-    ) -> <Sendable as FutureForm>::Future<'_, Result<(), Self::Error>> {
-        Sendable::from_future(async move {
-            tracing::trace!(
-                ?sedimentree_id,
-                ?commit_id,
-                "FsStorage::delete_loose_commit"
-            );
-
-            let id_dir = self.commit_id_dir(sedimentree_id, commit_id);
-            if let Err(e) = tokio::fs::remove_dir_all(&id_dir).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
-            }
-
-            Ok(())
-        })
-    }
-
-    fn load_loose_commits(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> <Sendable as FutureForm>::Future<'_, Result<Vec<VerifiedMeta<LooseCommit>>, Self::Error>>
-    {
-        Sendable::from_future(async move {
-            tracing::trace!(?sedimentree_id, "FsStorage::load_loose_commits");
-
-            // List once, then fan the per-commit reads across blocking tasks;
-            // decode in async land. See `read_all_compound_parallel`.
-            let commits_dir = self.commits_dir(sedimentree_id);
-            let raw = read_all_compound_parallel(commits_dir).await?;
-
-            let mut results = Vec::with_capacity(raw.len());
-            for (name, signed_data, blob_data) in raw {
-                let signed = match Signed::try_decode(&signed_data) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::warn!(
-                            ?sedimentree_id,
-                            dir = %name,
-                            "skipping corrupt loose commit dir: {e}"
-                        );
-                        continue;
-                    }
-                };
-                let blob = Blob::new(blob_data);
-                match VerifiedMeta::try_from_trusted(signed, blob) {
-                    Ok(verified) => results.push(verified),
-                    Err(e) => {
-                        tracing::warn!(
-                            ?sedimentree_id,
-                            dir = %name,
-                            "skipping corrupt loose commit dir: {e}"
-                        );
-                    }
-                }
-            }
-
-            Ok(results)
-        })
-    }
-
-    fn load_loose_commit_metas(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> <Sendable as FutureForm>::Future<'_, Result<Vec<LooseCommit>, Self::Error>> {
-        Sendable::from_future(async move {
-            tracing::trace!(?sedimentree_id, "FsStorage::load_loose_commit_metas");
-            // Read only `.meta` files (blob existence checked, contents not
-            // read), then decode payloads — the metadata-only hydration read.
-            let raw = read_all_metas_parallel(self.commits_dir(sedimentree_id)).await?;
-            Ok(decode_metas::<LooseCommit>(raw, "loose commit"))
-        })
-    }
-
-    fn delete_loose_commits(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> <Sendable as FutureForm>::Future<'_, Result<(), Self::Error>> {
-        Sendable::from_future(async move {
-            tracing::trace!(?sedimentree_id, "FsStorage::delete_loose_commits");
-
-            let commits_dir = self.commits_dir(sedimentree_id);
-            if let Err(e) = tokio::fs::remove_dir_all(&commits_dir).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
-            }
-
-            // Recreate the empty directory
-            tokio::fs::create_dir_all(&commits_dir).await?;
-
-            Ok(())
-        })
-    }
-
-    // ==================== Fragments (compound with blob) ====================
-
-    fn save_fragment(
-        &self,
-        sedimentree_id: SedimentreeId,
-        verified: VerifiedMeta<Fragment>,
-    ) -> <Sendable as FutureForm>::Future<'_, Result<(), Self::Error>> {
-        Sendable::from_future(async move {
-            tracing::trace!(?sedimentree_id, "FsStorage::save_fragment");
-
-            // Single blocking-pool hop for the whole CAS + write + rename
-            // sequence; see `save_loose_commit` for the rationale.
-            let item = self.build_fragment_write(sedimentree_id, &verified)?;
-            tokio::task::spawn_blocking(move || write_compound_sync(&item)).await??;
-
-            // Contract: persisting an item registers its sedimentree id —
-            // after the durable write, so a failed write doesn't leave a
-            // registered-but-empty tree behind.
-            Storage::<Sendable>::save_sedimentree_id(self, sedimentree_id).await?;
-
-            Ok(())
-        })
-    }
-
-    fn load_fragment(
-        &self,
-        sedimentree_id: SedimentreeId,
-        fragment_head: CommitId,
-    ) -> <Sendable as FutureForm>::Future<'_, Result<Option<VerifiedMeta<Fragment>>, Self::Error>>
-    {
-        Sendable::from_future(async move {
-            tracing::trace!(?sedimentree_id, ?fragment_head, "FsStorage::load_fragment");
-
-            let id_dir = self.fragment_id_dir(sedimentree_id, fragment_head);
-
-            match Self::read_first_meta_blob_pair(&id_dir).await? {
-                Some((signed_data, blob_data)) => {
-                    let signed = match Signed::try_decode(&signed_data) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::error!(
-                                ?sedimentree_id,
-                                ?fragment_head,
-                                "corrupt .meta file for Fragment: {e}"
-                            );
-                            return Err(FsStorageError::from(e));
-                        }
-                    };
-                    let blob = Blob::new(blob_data);
-                    Ok(Some(VerifiedMeta::try_from_trusted(signed, blob)?))
-                }
-                None => Ok(None),
-            }
-        })
-    }
-
-    fn list_fragment_ids(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> <Sendable as FutureForm>::Future<'_, Result<Set<CommitId>, Self::Error>> {
-        Sendable::from_future(async move {
-            tracing::trace!(?sedimentree_id, "FsStorage::list_fragment_ids");
-
-            let fragments_dir = self.fragments_dir(sedimentree_id);
-            let mut ids = Set::new();
-
-            let mut entries = match tokio::fs::read_dir(&fragments_dir).await {
-                Ok(e) => e,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ids),
-                Err(e) => return Err(e.into()),
-            };
-
-            while let Some(entry) = entries.next_entry().await? {
-                if let Ok(name) = entry.file_name().into_string()
-                    && let Some(fragment_id) = Self::parse_commit_id_from_dirname(&name)
-                {
-                    ids.insert(fragment_id);
-                }
-            }
-
-            Ok(ids)
-        })
-    }
-
-    fn load_fragments(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> <Sendable as FutureForm>::Future<'_, Result<Vec<VerifiedMeta<Fragment>>, Self::Error>>
-    {
-        Sendable::from_future(async move {
-            tracing::trace!(?sedimentree_id, "FsStorage::load_fragments");
-
-            // List once, then fan the per-fragment reads across blocking
-            // tasks; decode in async land. See `read_all_compound_parallel`.
-            let fragments_dir = self.fragments_dir(sedimentree_id);
-            let raw = read_all_compound_parallel(fragments_dir).await?;
-
-            let mut results = Vec::with_capacity(raw.len());
-            for (name, signed_data, blob_data) in raw {
-                let signed = match Signed::try_decode(&signed_data) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::warn!(
-                            ?sedimentree_id,
-                            dir = %name,
-                            "skipping corrupt fragment dir: {e}"
-                        );
-                        continue;
-                    }
-                };
-                let blob = Blob::new(blob_data);
-                match VerifiedMeta::try_from_trusted(signed, blob) {
-                    Ok(verified) => results.push(verified),
-                    Err(e) => {
-                        tracing::warn!(
-                            ?sedimentree_id,
-                            dir = %name,
-                            "skipping corrupt fragment dir: {e}"
-                        );
-                    }
-                }
-            }
-
-            Ok(results)
-        })
-    }
-
-    fn load_fragment_metas(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> <Sendable as FutureForm>::Future<'_, Result<Vec<Fragment>, Self::Error>> {
-        Sendable::from_future(async move {
-            tracing::trace!(?sedimentree_id, "FsStorage::load_fragment_metas");
-            let raw = read_all_metas_parallel(self.fragments_dir(sedimentree_id)).await?;
-            Ok(decode_metas::<Fragment>(raw, "fragment"))
-        })
-    }
-
-    fn delete_fragment(
-        &self,
-        sedimentree_id: SedimentreeId,
-        fragment_head: CommitId,
-    ) -> <Sendable as FutureForm>::Future<'_, Result<(), Self::Error>> {
-        Sendable::from_future(async move {
-            tracing::trace!(
-                ?sedimentree_id,
-                ?fragment_head,
-                "FsStorage::delete_fragment"
-            );
-
-            let id_dir = self.fragment_id_dir(sedimentree_id, fragment_head);
-            if let Err(e) = tokio::fs::remove_dir_all(&id_dir).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
-            }
-
-            Ok(())
-        })
-    }
-
-    fn delete_fragments(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> <Sendable as FutureForm>::Future<'_, Result<(), Self::Error>> {
-        Sendable::from_future(async move {
-            tracing::trace!(?sedimentree_id, "FsStorage::delete_fragments");
-
-            let fragments_dir = self.fragments_dir(sedimentree_id);
-            if let Err(e) = tokio::fs::remove_dir_all(&fragments_dir).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
-            }
-
-            // Recreate the empty directory
-            tokio::fs::create_dir_all(&fragments_dir).await?;
-
-            Ok(())
-        })
-    }
-
-    // ==================== Batch Operations ====================
-
-    fn save_batch(
-        &self,
-        sedimentree_id: SedimentreeId,
-        commits: Vec<VerifiedMeta<LooseCommit>>,
-        fragments: Vec<VerifiedMeta<Fragment>>,
-    ) -> <Sendable as FutureForm>::Future<'_, Result<usize, Self::Error>> {
-        Sendable::from_future(async move {
-            let num_commits = commits.len();
-            let num_fragments = fragments.len();
-            tracing::trace!(
-                ?sedimentree_id,
-                num_commits,
-                num_fragments,
-                "FsStorage::save_batch"
-            );
-
-            // Validate + resolve every item off the filesystem, then persist the
-            // whole batch in a single blocking-pool hop, so an N-item batch
-            // pays the spawn-scheduling cost once instead of once per item.
-            let mut items = Vec::with_capacity(num_commits + num_fragments);
-            for verified in &commits {
-                items.push(self.build_commit_write(sedimentree_id, verified)?);
-            }
-            for verified in &fragments {
-                items.push(self.build_fragment_write(sedimentree_id, verified)?);
-            }
-
-            tokio::task::spawn_blocking(move || -> Result<(), FsStorageError> {
-                // Phased batch write so the fsync cost amortizes (via the
-                // journal's group commit) instead of being paid per item:
-                //
-                //   1. stage every item (CAS check + write temps, no fsync)
-                //   2. fsync all temps in parallel — group commit coalesces
-                //      concurrent fsyncs into shared journal transactions
-                //   3. rename all temps into place (blob before meta per item)
-                //   4. fsync each touched directory exactly once, in parallel
-                // An early error return drops the staged writes, whose
-                // `Drop` impl removes the not-yet-renamed temp files.
-                let mut staged: Vec<_> = items
-                    .iter()
-                    .map(stage_compound_write_sync)
-                    .filter_map(Result::transpose)
-                    .collect::<Result<_, _>>()?;
-
-                let temp_paths: Vec<&Path> = staged
-                    .iter()
-                    .flat_map(|s| [s.blob_temp.as_path(), s.meta_temp.as_path()])
-                    .collect();
-                fsync_paths_parallel_sync(&temp_paths)?;
-
-                let mut dirs = std::collections::BTreeSet::new();
-                for s in &mut staged {
-                    s.rename_into_place()?;
-                    dirs.insert(s.item.id_dir.as_path());
-                    if let Some(parent) = s.item.id_dir.parent() {
-                        dirs.insert(parent);
-                    }
-                }
-
-                // Parallel on Unix; directory fsync is a no-op concept on
-                // Windows (see `fsync_dir_sync`).
-                #[cfg(unix)]
-                {
-                    let dir_paths: Vec<&Path> = dirs.into_iter().collect();
-                    fsync_paths_parallel_sync(&dir_paths)?;
-                }
-                #[cfg(not(unix))]
-                drop(dirs);
-
-                Ok(())
-            })
-            .await??;
-
-            // Contract: persisting items registers their sedimentree id —
-            // after the durable batch write, so a failed batch doesn't
-            // leave a registered-but-empty tree behind (mirrors the
-            // single-item `save_loose_commit` / `save_fragment` ordering).
-            Storage::<Sendable>::save_sedimentree_id(self, sedimentree_id).await?;
-
-            Ok(num_commits + num_fragments)
-        })
-    }
 }
 
 impl Storage<Local> for FsStorage {
     type Error = FsStorageError;
 
-    fn save_sedimentree_id(
+    fn save_records(
         &self,
         sedimentree_id: SedimentreeId,
-    ) -> <Local as FutureForm>::Future<'_, Result<(), Self::Error>> {
-        Local::from_future(<Self as Storage<Sendable>>::save_sedimentree_id(
+        commits: Vec<VerifiedMeta<LooseCommit>>,
+        fragments: Vec<VerifiedMeta<Fragment>>,
+    ) -> <Local as FutureForm>::Future<'_, Result<usize, Self::Error>> {
+        Local::from_future(<Self as Storage<Sendable>>::save_records(
+            self,
+            sedimentree_id,
+            commits,
+            fragments,
+        ))
+    }
+
+    fn load_records(
+        &self,
+        sedimentree_id: SedimentreeId,
+        commits: Set<CommitId>,
+        fragments: Set<CommitId>,
+    ) -> <Local as FutureForm>::Future<'_, Result<Records, Self::Error>> {
+        Local::from_future(<Self as Storage<Sendable>>::load_records(
+            self,
+            sedimentree_id,
+            commits,
+            fragments,
+        ))
+    }
+
+    fn load_all_records(
+        &self,
+        sedimentree_id: SedimentreeId,
+    ) -> <Local as FutureForm>::Future<'_, Result<Records, Self::Error>> {
+        Local::from_future(<Self as Storage<Sendable>>::load_all_records(
             self,
             sedimentree_id,
         ))
     }
 
-    fn delete_sedimentree_id(
+    fn load_all_record_headers(
+        &self,
+        sedimentree_id: SedimentreeId,
+    ) -> <Local as FutureForm>::Future<'_, Result<RecordHeaders, Self::Error>> {
+        Local::from_future(<Self as Storage<Sendable>>::load_all_record_headers(
+            self,
+            sedimentree_id,
+        ))
+    }
+
+    fn delete_records(
+        &self,
+        sedimentree_id: SedimentreeId,
+        commits: Set<CommitId>,
+        fragments: Set<CommitId>,
+    ) -> <Local as FutureForm>::Future<'_, Result<(), Self::Error>> {
+        Local::from_future(<Self as Storage<Sendable>>::delete_records(
+            self,
+            sedimentree_id,
+            commits,
+            fragments,
+        ))
+    }
+
+    fn delete_sedimentree(
         &self,
         sedimentree_id: SedimentreeId,
     ) -> <Local as FutureForm>::Future<'_, Result<(), Self::Error>> {
-        Local::from_future(<Self as Storage<Sendable>>::delete_sedimentree_id(
+        Local::from_future(<Self as Storage<Sendable>>::delete_sedimentree(
             self,
             sedimentree_id,
         ))
@@ -1485,175 +1310,6 @@ impl Storage<Local> for FsStorage {
         Local::from_future(<Self as Storage<Sendable>>::contains_sedimentree_id(
             self,
             sedimentree_id,
-        ))
-    }
-
-    fn save_loose_commit(
-        &self,
-        sedimentree_id: SedimentreeId,
-        verified: VerifiedMeta<LooseCommit>,
-    ) -> <Local as FutureForm>::Future<'_, Result<(), Self::Error>> {
-        Local::from_future(<Self as Storage<Sendable>>::save_loose_commit(
-            self,
-            sedimentree_id,
-            verified,
-        ))
-    }
-
-    fn list_commit_ids(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> <Local as FutureForm>::Future<'_, Result<Set<CommitId>, Self::Error>> {
-        Local::from_future(<Self as Storage<Sendable>>::list_commit_ids(
-            self,
-            sedimentree_id,
-        ))
-    }
-
-    fn load_loose_commit(
-        &self,
-        sedimentree_id: SedimentreeId,
-        commit_id: CommitId,
-    ) -> <Local as FutureForm>::Future<'_, Result<Option<VerifiedMeta<LooseCommit>>, Self::Error>>
-    {
-        Local::from_future(<Self as Storage<Sendable>>::load_loose_commit(
-            self,
-            sedimentree_id,
-            commit_id,
-        ))
-    }
-
-    fn delete_loose_commit(
-        &self,
-        sedimentree_id: SedimentreeId,
-        commit_id: CommitId,
-    ) -> <Local as FutureForm>::Future<'_, Result<(), Self::Error>> {
-        Local::from_future(<Self as Storage<Sendable>>::delete_loose_commit(
-            self,
-            sedimentree_id,
-            commit_id,
-        ))
-    }
-
-    fn load_loose_commits(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> <Local as FutureForm>::Future<'_, Result<Vec<VerifiedMeta<LooseCommit>>, Self::Error>>
-    {
-        Local::from_future(<Self as Storage<Sendable>>::load_loose_commits(
-            self,
-            sedimentree_id,
-        ))
-    }
-
-    fn load_loose_commit_metas(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> <Local as FutureForm>::Future<'_, Result<Vec<LooseCommit>, Self::Error>> {
-        Local::from_future(<Self as Storage<Sendable>>::load_loose_commit_metas(
-            self,
-            sedimentree_id,
-        ))
-    }
-
-    fn delete_loose_commits(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> <Local as FutureForm>::Future<'_, Result<(), Self::Error>> {
-        Local::from_future(<Self as Storage<Sendable>>::delete_loose_commits(
-            self,
-            sedimentree_id,
-        ))
-    }
-
-    fn save_fragment(
-        &self,
-        sedimentree_id: SedimentreeId,
-        verified: VerifiedMeta<Fragment>,
-    ) -> <Local as FutureForm>::Future<'_, Result<(), Self::Error>> {
-        Local::from_future(<Self as Storage<Sendable>>::save_fragment(
-            self,
-            sedimentree_id,
-            verified,
-        ))
-    }
-
-    fn load_fragment(
-        &self,
-        sedimentree_id: SedimentreeId,
-        fragment_head: CommitId,
-    ) -> <Local as FutureForm>::Future<'_, Result<Option<VerifiedMeta<Fragment>>, Self::Error>>
-    {
-        Local::from_future(<Self as Storage<Sendable>>::load_fragment(
-            self,
-            sedimentree_id,
-            fragment_head,
-        ))
-    }
-
-    fn list_fragment_ids(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> <Local as FutureForm>::Future<'_, Result<Set<CommitId>, Self::Error>> {
-        Local::from_future(<Self as Storage<Sendable>>::list_fragment_ids(
-            self,
-            sedimentree_id,
-        ))
-    }
-
-    fn load_fragments(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> <Local as FutureForm>::Future<'_, Result<Vec<VerifiedMeta<Fragment>>, Self::Error>> {
-        Local::from_future(<Self as Storage<Sendable>>::load_fragments(
-            self,
-            sedimentree_id,
-        ))
-    }
-
-    fn load_fragment_metas(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> <Local as FutureForm>::Future<'_, Result<Vec<Fragment>, Self::Error>> {
-        Local::from_future(<Self as Storage<Sendable>>::load_fragment_metas(
-            self,
-            sedimentree_id,
-        ))
-    }
-
-    fn delete_fragment(
-        &self,
-        sedimentree_id: SedimentreeId,
-        fragment_head: CommitId,
-    ) -> <Local as FutureForm>::Future<'_, Result<(), Self::Error>> {
-        Local::from_future(<Self as Storage<Sendable>>::delete_fragment(
-            self,
-            sedimentree_id,
-            fragment_head,
-        ))
-    }
-
-    fn delete_fragments(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> <Local as FutureForm>::Future<'_, Result<(), Self::Error>> {
-        Local::from_future(<Self as Storage<Sendable>>::delete_fragments(
-            self,
-            sedimentree_id,
-        ))
-    }
-
-    fn save_batch(
-        &self,
-        sedimentree_id: SedimentreeId,
-        commits: Vec<VerifiedMeta<LooseCommit>>,
-        fragments: Vec<VerifiedMeta<Fragment>>,
-    ) -> <Local as FutureForm>::Future<'_, Result<usize, Self::Error>> {
-        Local::from_future(<Self as Storage<Sendable>>::save_batch(
-            self,
-            sedimentree_id,
-            commits,
-            fragments,
         ))
     }
 }

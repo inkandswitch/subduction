@@ -48,9 +48,15 @@
 //!
 //! # Durability & crash consistency
 //!
-//! redb's default durability fsyncs on every transaction commit, so each
-//! `save_*` call is durable when it returns and `save_batch` amortizes one
-//! fsync across the whole batch. External blob files are written durably
+//! redb's default durability ([`redb::Durability::Immediate`]) fsyncs on
+//! every transaction commit, so each `save_records` call is durable when it
+//! returns. A single-record save rides the group-commit writer, which
+//! coalesces concurrent single-record saves into one fsync'd transaction; an
+//! empty or multi-record save is its own transaction, amortizing one fsync
+//! across the whole batch. Either way, the tree id is registered in the same
+//! transaction as the records, so a failed save never registers it, and a
+//! save's transaction commits before the call returns, so later saves can
+//! never persist without it. External blob files are written durably
 //! (temp file fsynced before rename, bucket directory fsynced after)
 //! **before** the referencing database transaction commits: a record in the
 //! database always points at a complete blob file. A crash in between leaves

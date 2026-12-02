@@ -1141,16 +1141,17 @@ where
         // truth, so we do not gate on minimized tree store residency (an evicted tree
         // must still return its blobs). `None` ⇔ storage holds nothing.
         let local_access = self.storage.local_fetcher(id);
-        let mut results = Vec::new();
-
-        // With compound storage, blobs are stored with their commits/fragments
-        for verified in local_access.load_loose_commits().await? {
-            results.push(verified.blob().clone());
-        }
-
-        for verified in local_access.load_fragments().await? {
-            results.push(verified.blob().clone());
-        }
+        // Blobs are stored with their commits and fragments.
+        let (commits, fragments) = local_access.load_all_records().await?.into_parts();
+        let results = commits
+            .into_iter()
+            .map(|verified| verified.into_parts().1)
+            .chain(
+                fragments
+                    .into_iter()
+                    .map(|verified| verified.into_parts().1),
+            )
+            .collect();
 
         Ok(NonEmpty::from_vec(results))
     }
@@ -1223,7 +1224,7 @@ where
         // removal belong to the owned mutation, not its cancellable waiter.
         self.storage
             .local_destroyer(id)
-            .delete_tree()
+            .delete_sedimentree()
             .await
             .map_err(IoError::from)?;
 
@@ -1520,7 +1521,7 @@ where
     ///
     /// * [`WriteError::Io`] (`IoError::Storage`) if a storage error occurs.
     ///   On non-transactional [`Storage`](crate::storage::traits::Storage)
-    ///   backends `save_batch` may have persisted some commits before
+    ///   backends `save_records` may have persisted some commits before
     ///   surfacing an error. The cached tree is invalidated so its next read
     ///   rehydrates the actual stored contents; the error does not imply rollback.
     ///
@@ -1557,7 +1558,7 @@ where
     ///
     /// * [`WriteError::Io`] (`IoError::Storage`) if a storage error occurs.
     ///   On non-transactional [`Storage`](crate::storage::traits::Storage)
-    ///   backends `save_batch` may have persisted some fragments before
+    ///   backends `save_records` may have persisted some fragments before
     ///   surfacing an error. The cached tree is invalidated so its next read
     ///   rehydrates the actual stored contents; the error does not imply rollback.
     ///
@@ -1593,7 +1594,7 @@ where
     /// **no network**.
     ///
     /// The persistence half of [`add_built_batch`](Self::add_built_batch):
-    /// it signs each payload, flushes to storage in a single `save_batch`
+    /// it signs each payload, flushes to storage in a single `save_records`
     /// call, merges the updates into the minimized tree store, and
     /// minimizes once. It never contacts peers, so it returns the instant
     /// the write is durable — a wedged peer cannot stall it. Pair with
@@ -1607,7 +1608,7 @@ where
     ///
     /// * [`WriteError::Io`] (`IoError::Storage`) if a storage error occurs.
     ///   On non-transactional [`Storage`](crate::storage::traits::Storage)
-    ///   backends `save_batch` may have persisted some items before
+    ///   backends `save_records` may have persisted some items before
     ///   surfacing an error. The cached tree is invalidated so its next read
     ///   rehydrates the actual stored contents; the error does not imply rollback.
     /// * [`WriteError::Io`] (`IoError::BlobMismatch`) if any provided blob's
@@ -1637,7 +1638,7 @@ where
         );
 
         // Sign every commit and fragment first; defer all storage I/O so we
-        // can hit the adapter exactly once via `save_batch`.
+        // can hit the adapter exactly once via `save_records`.
         let mut verified_commits: Vec<VerifiedMeta<LooseCommit>> = Vec::with_capacity(commit_count);
         for (commit, blob) in commits {
             let verified_sig = Signed::seal::<Async, _>(&self.signer, commit).await;
@@ -1828,7 +1829,7 @@ where
     ///   occurs while persisting the batch, or if ingestion of inbound data
     ///   during the trailing [`sync_with_all_peers`](Self::sync_with_all_peers)
     ///   call hits a storage error. On non-transactional
-    ///   [`Storage`](crate::storage::traits::Storage) backends `save_batch`
+    ///   [`Storage`](crate::storage::traits::Storage) backends `save_records`
     ///   may have persisted some items before surfacing an error; in that
     ///   case the cached tree is invalidated so its next read rehydrates actual
     ///   storage contents. The error does not imply rollback.
@@ -1872,7 +1873,7 @@ where
     /// [`sync_with_all_peers`](Self::sync_with_all_peers).
     ///
     /// Prefer this over looping [`add_commit`](Self::add_commit): the batch
-    /// path runs a single `save_batch` and one `minimize`, then a single
+    /// path runs a single `save_records` and one `minimize`, then a single
     /// broadcast, instead of re-minimizing and pushing per commit.
     ///
     /// This **awaits the broadcast** and returns its per-peer outcome
@@ -1921,7 +1922,7 @@ where
     /// [`sync_with_all_peers`](Self::sync_with_all_peers).
     ///
     /// Prefer this over looping [`add_fragment`](Self::add_fragment): the
-    /// batch path runs a single `save_batch` and one `minimize`, then a single
+    /// batch path runs a single `save_records` and one `minimize`, then a single
     /// broadcast, instead of re-minimizing and pushing per fragment.
     ///
     /// This **awaits the broadcast** and returns its per-peer outcome
@@ -2707,12 +2708,10 @@ where
         let id = putter.sedimentree_id();
         tracing::debug!(tree = ?id, "adding sedimentree");
 
-        // ID registration happens inside `save_batch` per the
-        // `Storage::save_batch` contract — no explicit
-        // `save_sedimentree_id` call needed here.
-
+        // `save_records` registers the tree, per the `Storage::save_records`
+        // contract.
         putter
-            .save_batch(verified_commits, verified_fragments)
+            .save_records(verified_commits, verified_fragments)
             .await?;
 
         Ok(())
@@ -2821,34 +2820,28 @@ where
 
         // Load commits and fragments from storage (compound with blobs), build wire messages
         let (commit_messages, fragment_messages) = {
-            // With compound storage, load_loose_commits returns VerifiedMeta which contains both signed data and blob
-            let commit_by_id: Map<CommitId, VerifiedMeta<LooseCommit>> =
-                if requested_commit_ids.is_empty() {
-                    Map::default()
-                } else {
-                    let mut map = Map::new();
-                    for vm in fetcher
-                        .load_loose_commits()
-                        .await
-                        .map_err(IoError::Storage)?
-                    {
-                        map.entry(vm.payload().head()).or_insert(vm);
-                    }
-                    map
-                };
-
-            let fragment_by_id: Map<CommitId, VerifiedMeta<Fragment>> =
-                if requested_fragment_ids.is_empty() {
-                    Map::default()
+            // Records carry both the signed payload and the blob.
+            let (loaded_commits, loaded_fragments) =
+                if requested_commit_ids.is_empty() && requested_fragment_ids.is_empty() {
+                    (Vec::new(), Vec::new())
                 } else {
                     fetcher
-                        .load_fragments()
+                        .load_records(
+                            requested_commit_ids.iter().copied().collect(),
+                            requested_fragment_ids.iter().copied().collect(),
+                        )
                         .await
                         .map_err(IoError::Storage)?
-                        .into_iter()
-                        .map(|vm| (vm.payload().head(), vm))
-                        .collect()
+                        .into_parts()
                 };
+            let mut commit_by_id: Map<CommitId, VerifiedMeta<LooseCommit>> = Map::new();
+            for vm in loaded_commits {
+                commit_by_id.entry(vm.payload().head()).or_insert(vm);
+            }
+            let mut fragment_by_id: Map<CommitId, VerifiedMeta<Fragment>> = Map::new();
+            for vm in loaded_fragments {
+                fragment_by_id.entry(vm.payload().head()).or_insert(vm);
+            }
 
             let mut commit_msgs = Vec::new();
             for commit_id in &requested_commit_ids {
@@ -4357,18 +4350,9 @@ mod tests {
 
         // Reconstruct purely from storage, exactly as hydration does.
         let access = storage.local_fetcher(id);
-        let loaded_commits: Vec<LooseCommit> = access
-            .load_loose_commits()
-            .await?
-            .into_iter()
-            .map(|vm| vm.payload().clone())
-            .collect();
-        let loaded_fragments: Vec<Fragment> = access
-            .load_fragments()
-            .await?
-            .into_iter()
-            .map(|vm| vm.payload().clone())
-            .collect();
+        let (loaded_commits, loaded_fragments): (Vec<LooseCommit>, Vec<Fragment>) =
+            crate::storage::traits::RecordHeaders::from(access.load_all_records().await?)
+                .into_parts();
 
         assert!(
             !loaded_commits.is_empty() || !loaded_fragments.is_empty(),

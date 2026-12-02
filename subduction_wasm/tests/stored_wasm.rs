@@ -55,25 +55,25 @@ export function reentrantNext(iterator) {
 export async function breakIterator(iterator) { for await (const item of iterator) { return item.type; } }
 export async function tick() { await new Promise(resolve => setTimeout(resolve, 0)); }
 export function gateWrite(storage) {
-    const save = storage.saveCommit.bind(storage);
-    storage.saveCommit = (...args) => {
+    const save = storage.saveRecords.bind(storage);
+    storage.saveRecords = (...args) => {
         storage.entered = true;
         return new Promise((resolve, reject) => {
-            storage.release = async () => { try { await save(...args); resolve(); } catch(e) { reject(e); } };
+            storage.release = async () => { try { resolve(await save(...args)); } catch(e) { reject(e); } };
         });
     };
 }
 export function partialBatch(storage) {
-    storage.saveBatchAll = async (id, commits, fragments) => {
-        const commit = commits[0];
-        await storage.saveCommit(id, commit.commitId, commit.signedCommit, commit.blob);
+    const save = storage.saveRecords.bind(storage);
+    storage.saveRecords = async (id, commits, fragments) => {
+        await save(id, commits.slice(0, 1), []);
         throw new Error('failed after first item persisted');
     };
 }
 export function gateScan(storage) {
-    const load = storage.loadAllCommits.bind(storage);
+    const load = storage.loadAllRecords.bind(storage);
     let first = true;
-    storage.loadAllCommits = async (...args) => {
+    storage.loadAllRecords = async (...args) => {
         const snapshot = await load(...args);
         if (first) {
             first = false;

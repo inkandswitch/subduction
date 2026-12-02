@@ -63,21 +63,20 @@ pub(super) async fn snapshot<Async: FutureForm, Store: Storage<Async>>(
     loop {
         yield_once().await;
         let attempt = watch.prepare_read().await;
-        let mut items: Vec<StoredItem> = fetcher
-            .load_loose_commits()
+        let (commits, fragments) = fetcher
+            .load_all_records()
             .await
             .map_err(|e| LoadError::Operation(e.to_string()))?
+            .into_parts();
+        let items: Vec<StoredItem> = commits
             .into_iter()
             .map(|item| StoredItem::Commit(Arc::new(item)))
+            .chain(
+                fragments
+                    .into_iter()
+                    .map(|item| StoredItem::Fragment(Arc::new(item))),
+            )
             .collect();
-        items.extend(
-            fetcher
-                .load_fragments()
-                .await
-                .map_err(|e| LoadError::Operation(e.to_string()))?
-                .into_iter()
-                .map(|item| StoredItem::Fragment(Arc::new(item))),
-        );
         // Validate and clear only notifications covered by this stable read.
         // An overlapping mutation makes the scan retry, never certify a gap.
         if !watch.finish_read(&attempt) {

@@ -13,8 +13,6 @@ use redb::ReadableTable;
 use sedimentree_core::{
     blob::{Blob, has_meta::HasBlobMeta},
     codec::{decode::DecodeFields, encode::EncodeFields, schema::Schema},
-    collections::Set,
-    loose_commit::id::CommitId,
 };
 use subduction_crypto::{signed::Signed, verified_meta::VerifiedMeta};
 
@@ -22,7 +20,7 @@ use crate::{
     blob_store::{blob_file_path, hex_encode, read_blob_file_sync},
     codec::{DecodedCompound, decode_compound, split_meta},
     error::{FileError, FileOp, RedbStorageError},
-    key::{Key96, item_id_of},
+    key::Key96,
 };
 
 /// Undecoded `meta` + `blob` byte pair from one stored compound value
@@ -286,20 +284,6 @@ where
     }
 
     Ok(slots.into_iter().flatten().collect())
-}
-
-/// Collect the item ids present in `range` (deduplicated).
-pub(crate) fn scan_ids(
-    table: &impl ReadableTable<&'static [u8; 96], &'static [u8]>,
-    lo: &Key96,
-    hi: &Key96,
-) -> Result<Set<CommitId>, RedbStorageError> {
-    let mut out = Set::new();
-    for entry in table.range::<&[u8; 96]>(lo..=hi)? {
-        let (key, _) = entry?;
-        out.insert(item_id_of(key.value()));
-    }
-    Ok(out)
 }
 
 /// Delete every key in `range` from `table` within an open write transaction.

@@ -6,7 +6,7 @@ use core::hash::{Hash, Hasher};
 use async_lock::{Mutex, RwLock};
 use future_form::{FutureForm, Local, Sendable, future_form};
 use sedimentree_core::{
-    blob::Blob,
+    blob::{Blob, has_meta::HasBlobMeta},
     codec::{decode::DecodeFields, encode::EncodeFields, schema::Schema},
     collections::{Map, Set},
     crypto::digest::Digest,
@@ -18,7 +18,7 @@ use siphasher::sip::SipHasher24;
 use subduction_crypto::{signed::Signed, verified_meta::VerifiedMeta};
 use thiserror::Error;
 
-use super::traits::Storage;
+use super::traits::{RecordHeaders, Records, Storage};
 
 /// Number of lock shards for the commit and fragment stores.
 ///
@@ -165,25 +165,115 @@ pub struct MemoryStorageError(#[from] sedimentree_core::codec::error::DecodeErro
 impl<Async: FutureForm> Storage<Async> for MemoryStorage {
     type Error = MemoryStorageError;
 
-    // ==================== Sedimentree IDs ====================
-
-    fn save_sedimentree_id(
+    fn save_records(
         &self,
         sedimentree_id: SedimentreeId,
+        commits: Vec<VerifiedMeta<LooseCommit>>,
+        fragments: Vec<VerifiedMeta<Fragment>>,
+    ) -> Async::Future<'_, Result<usize, Self::Error>> {
+        Async::from_future(async move {
+            let saved = commits.len().saturating_add(fragments.len());
+            tracing::trace!(
+                ?sedimentree_id,
+                num_commits = commits.len(),
+                num_fragments = fragments.len(),
+                "MemoryStorage::save_records"
+            );
+
+            // Contract: a save registers its sedimentree, even when empty.
+            self.ids.lock().await.insert(sedimentree_id);
+
+            let has_commits = !commits.is_empty();
+            self.commits.insert_all(sedimentree_id, commits).await;
+            self.fragments.insert_all(sedimentree_id, fragments).await;
+            #[cfg(test)]
+            if has_commits {
+                Self::settle_test_gate(&self.commit_settlement).await?;
+            }
+            #[cfg(not(test))]
+            let _ = has_commits;
+            Ok(saved)
+        })
+    }
+
+    fn load_records(
+        &self,
+        sedimentree_id: SedimentreeId,
+        commits: Set<CommitId>,
+        fragments: Set<CommitId>,
+    ) -> Async::Future<'_, Result<Records, Self::Error>> {
+        Async::from_future(async move {
+            tracing::trace!(
+                ?sedimentree_id,
+                num_commits = commits.len(),
+                num_fragments = fragments.len(),
+                "MemoryStorage::load_records"
+            );
+            Ok(Records::new(
+                self.commits.load(sedimentree_id, Some(&commits)).await?,
+                self.fragments
+                    .load(sedimentree_id, Some(&fragments))
+                    .await?,
+            ))
+        })
+    }
+
+    fn load_all_records(
+        &self,
+        sedimentree_id: SedimentreeId,
+    ) -> Async::Future<'_, Result<Records, Self::Error>> {
+        Async::from_future(async move {
+            tracing::trace!(?sedimentree_id, "MemoryStorage::load_all_records");
+            let commits = self.commits.load(sedimentree_id, None).await?;
+            #[cfg(test)]
+            Self::settle_test_gate(&self.scan_settlement).await?;
+            Ok(Records::new(
+                commits,
+                self.fragments.load(sedimentree_id, None).await?,
+            ))
+        })
+    }
+
+    fn load_all_record_headers(
+        &self,
+        sedimentree_id: SedimentreeId,
+    ) -> Async::Future<'_, Result<RecordHeaders, Self::Error>> {
+        Async::from_future(async move {
+            tracing::trace!(?sedimentree_id, "MemoryStorage::load_all_record_headers");
+            Ok(RecordHeaders::new(
+                self.commits.load_headers(sedimentree_id).await?,
+                self.fragments.load_headers(sedimentree_id).await?,
+            ))
+        })
+    }
+
+    fn delete_records(
+        &self,
+        sedimentree_id: SedimentreeId,
+        commits: Set<CommitId>,
+        fragments: Set<CommitId>,
     ) -> Async::Future<'_, Result<(), Self::Error>> {
         Async::from_future(async move {
-            tracing::trace!(?sedimentree_id, "MemoryStorage::save_sedimentree_id");
-            self.ids.lock().await.insert(sedimentree_id);
+            tracing::trace!(
+                ?sedimentree_id,
+                num_commits = commits.len(),
+                num_fragments = fragments.len(),
+                "MemoryStorage::delete_records"
+            );
+            self.commits.delete(sedimentree_id, &commits).await;
+            self.fragments.delete(sedimentree_id, &fragments).await;
             Ok(())
         })
     }
 
-    fn delete_sedimentree_id(
+    fn delete_sedimentree(
         &self,
         sedimentree_id: SedimentreeId,
     ) -> Async::Future<'_, Result<(), Self::Error>> {
         Async::from_future(async move {
-            tracing::trace!(?sedimentree_id, "MemoryStorage::delete_sedimentree_id");
+            tracing::trace!(?sedimentree_id, "MemoryStorage::delete_sedimentree");
+            self.commits.remove(sedimentree_id).await;
+            self.fragments.remove(sedimentree_id).await;
             self.ids.lock().await.remove(&sedimentree_id);
             Ok(())
         })
@@ -207,357 +297,109 @@ impl<Async: FutureForm> Storage<Async> for MemoryStorage {
             Ok(self.ids.lock().await.contains(&sedimentree_id))
         })
     }
+}
 
-    // ==================== Loose Commits (compound with blob) ====================
-
-    fn save_loose_commit(
-        &self,
-        sedimentree_id: SedimentreeId,
-        verified: VerifiedMeta<LooseCommit>,
-    ) -> Async::Future<'_, Result<(), Self::Error>> {
-        Async::from_future(async move {
-            let commit_id = verified.payload().head();
+impl<T: Schema + EncodeFields + DecodeFields + HasBlobMeta + Headed> Sharded<Digest<T>, T> {
+    /// Store each record under its content digest, keeping the first copy.
+    async fn insert_all(&self, sedimentree_id: SedimentreeId, records: Vec<VerifiedMeta<T>>) {
+        if records.is_empty() {
+            return;
+        }
+        // Lock the shard once for the whole batch, not per record.
+        let mut shard = self.shard(&sedimentree_id).write().await;
+        let tree = shard.entry(sedimentree_id).or_default();
+        for verified in records {
+            let head = verified.payload().head();
             let digest = Digest::hash(verified.payload());
-            tracing::trace!(?sedimentree_id, ?digest, "MemoryStorage::save_loose_commit");
-
-            // Contract: persisting an item registers its sedimentree id.
-            self.ids.lock().await.insert(sedimentree_id);
-
             let (signed, _payload, blob) = verified.into_full_parts();
-            self.commits
-                .shard(&sedimentree_id)
-                .write()
-                .await
-                .entry(sedimentree_id)
-                .or_default()
-                .entry(digest)
-                .or_insert((commit_id, signed, blob));
-            #[cfg(test)]
-            Self::settle_test_gate(&self.commit_settlement).await?;
-            Ok(())
-        })
+            tree.entry(digest).or_insert((head, signed, blob));
+        }
     }
 
-    fn list_commit_ids(
+    /// Load records, all of them or only those whose head is in `heads`.
+    ///
+    /// Snapshots the raw entries under the read lock, then decodes after
+    /// releasing it, so decoding never serializes other readers.
+    async fn load(
         &self,
         sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Set<CommitId>, Self::Error>> {
-        Async::from_future(async move {
-            tracing::trace!(?sedimentree_id, "MemoryStorage::list_commit_ids");
-            let shard = self.commits.shard(&sedimentree_id).read().await;
-            Ok(shard
-                .get(&sedimentree_id)
-                .map(|map| map.values().map(|(id, _, _)| *id).collect())
-                .unwrap_or_default())
-        })
+        heads: Option<&Set<CommitId>>,
+    ) -> Result<Vec<VerifiedMeta<T>>, MemoryStorageError> {
+        if heads.is_some_and(Set::is_empty) {
+            return Ok(Vec::new());
+        }
+        let raw: Vec<(Signed<T>, Blob)> = {
+            let shard = self.shard(&sedimentree_id).read().await;
+            shard.get(&sedimentree_id).map_or_else(Vec::new, |tree| {
+                tree.values()
+                    .filter(|(head, _, _)| heads.is_none_or(|heads| heads.contains(head)))
+                    .map(|(_, signed, blob)| (signed.clone(), blob.clone()))
+                    .collect()
+            })
+        };
+        raw.into_iter()
+            .map(|(signed, blob)| VerifiedMeta::try_from_trusted(signed, blob))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(MemoryStorageError::from)
     }
 
-    fn load_loose_commits(
+    /// Load every header: clone only the signed bytes under the read lock,
+    /// never the (potentially large) blobs, then decode after releasing it.
+    async fn load_headers(
         &self,
         sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Vec<VerifiedMeta<LooseCommit>>, Self::Error>> {
-        Async::from_future(async move {
-            tracing::trace!(?sedimentree_id, "MemoryStorage::load_loose_commits");
-            // Snapshot the raw stored entries under the read lock, then release
-            // it before decoding — decode never serializes other readers.
-            let raw: Vec<(Signed<LooseCommit>, Blob)> = {
-                let shard = self.commits.shard(&sedimentree_id).read().await;
-                shard.get(&sedimentree_id).map_or_else(Vec::new, |map| {
-                    map.values()
-                        .map(|(_, signed, blob)| (signed.clone(), blob.clone()))
-                        .collect()
-                })
-            };
-            #[cfg(test)]
-            Self::settle_test_gate(&self.scan_settlement).await?;
-            raw.into_iter()
-                .map(|(signed, blob)| VerifiedMeta::try_from_trusted(signed, blob))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(MemoryStorageError::from)
-        })
+    ) -> Result<Vec<T>, MemoryStorageError> {
+        let signed: Vec<Signed<T>> = {
+            let shard = self.shard(&sedimentree_id).read().await;
+            shard.get(&sedimentree_id).map_or_else(Vec::new, |tree| {
+                tree.values().map(|(_, signed, _)| signed.clone()).collect()
+            })
+        };
+        signed
+            .iter()
+            .map(Signed::try_decode_trusted_payload)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(MemoryStorageError::from)
     }
 
-    fn load_loose_commit_metas(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Vec<LooseCommit>, Self::Error>> {
-        Async::from_future(async move {
-            tracing::trace!(?sedimentree_id, "MemoryStorage::load_loose_commit_metas");
-            // Clone only the signed metas under the read lock — never the
-            // (potentially large) blobs — then decode payloads after release.
-            let signed: Vec<Signed<LooseCommit>> = {
-                let shard = self.commits.shard(&sedimentree_id).read().await;
-                shard.get(&sedimentree_id).map_or_else(Vec::new, |map| {
-                    map.values().map(|(_, signed, _)| signed.clone()).collect()
-                })
-            };
-            signed
-                .iter()
-                .map(Signed::try_decode_trusted_payload)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(MemoryStorageError::from)
-        })
+    /// Delete every stored payload whose head is in `heads`.
+    async fn delete(&self, sedimentree_id: SedimentreeId, heads: &Set<CommitId>) {
+        if heads.is_empty() {
+            return;
+        }
+        if let Some(tree) = self
+            .shard(&sedimentree_id)
+            .write()
+            .await
+            .get_mut(&sedimentree_id)
+        {
+            tree.retain(|_, (head, _, _)| !heads.contains(head));
+        }
     }
 
-    fn load_loose_commit(
-        &self,
-        sedimentree_id: SedimentreeId,
-        commit_id: CommitId,
-    ) -> Async::Future<'_, Result<Option<VerifiedMeta<LooseCommit>>, Self::Error>> {
-        Async::from_future(async move {
-            tracing::trace!(
-                ?sedimentree_id,
-                ?commit_id,
-                "MemoryStorage::load_loose_commit"
-            );
-            // Snapshot the matching raw entry under the lock; decode after.
-            let raw = {
-                let shard = self.commits.shard(&sedimentree_id).read().await;
-                shard.get(&sedimentree_id).and_then(|map| {
-                    map.values().find_map(|(id, signed, blob)| {
-                        (*id == commit_id).then(|| (signed.clone(), blob.clone()))
-                    })
-                })
-            };
-            raw.map(|(signed, blob)| VerifiedMeta::try_from_trusted(signed, blob))
-                .transpose()
-                .map_err(MemoryStorageError::from)
-        })
+    /// Delete every record of a sedimentree.
+    async fn remove(&self, sedimentree_id: SedimentreeId) {
+        self.shard(&sedimentree_id)
+            .write()
+            .await
+            .remove(&sedimentree_id);
     }
+}
 
-    fn delete_loose_commit(
-        &self,
-        sedimentree_id: SedimentreeId,
-        commit_id: CommitId,
-    ) -> Async::Future<'_, Result<(), Self::Error>> {
-        Async::from_future(async move {
-            tracing::trace!(
-                ?sedimentree_id,
-                ?commit_id,
-                "MemoryStorage::delete_loose_commit"
-            );
-            if let Some(map) = self
-                .commits
-                .shard(&sedimentree_id)
-                .write()
-                .await
-                .get_mut(&sedimentree_id)
-            {
-                map.retain(|_, (id, _, _)| *id != commit_id);
-            }
-            Ok(())
-        })
+/// A record's causal identity: a commit's id, or a fragment's head.
+trait Headed {
+    fn head(&self) -> CommitId;
+}
+
+impl Headed for LooseCommit {
+    fn head(&self) -> CommitId {
+        LooseCommit::head(self)
     }
+}
 
-    fn delete_loose_commits(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<(), Self::Error>> {
-        Async::from_future(async move {
-            tracing::trace!(?sedimentree_id, "MemoryStorage::delete_loose_commits");
-            self.commits
-                .shard(&sedimentree_id)
-                .write()
-                .await
-                .remove(&sedimentree_id);
-            Ok(())
-        })
-    }
-
-    // ==================== Fragments (compound with blob) ====================
-
-    fn save_fragment(
-        &self,
-        sedimentree_id: SedimentreeId,
-        verified: VerifiedMeta<Fragment>,
-    ) -> Async::Future<'_, Result<(), Self::Error>> {
-        Async::from_future(async move {
-            let fragment_head = verified.payload().head();
-            let digest = Digest::hash(verified.payload());
-            tracing::trace!(?sedimentree_id, ?digest, "MemoryStorage::save_fragment");
-
-            // Contract: persisting an item registers its sedimentree id.
-            self.ids.lock().await.insert(sedimentree_id);
-
-            let (signed, _payload, blob) = verified.into_full_parts();
-            self.fragments
-                .shard(&sedimentree_id)
-                .write()
-                .await
-                .entry(sedimentree_id)
-                .or_default()
-                .entry(digest)
-                .or_insert((fragment_head, signed, blob));
-            Ok(())
-        })
-    }
-
-    fn load_fragment(
-        &self,
-        sedimentree_id: SedimentreeId,
-        fragment_head: CommitId,
-    ) -> Async::Future<'_, Result<Option<VerifiedMeta<Fragment>>, Self::Error>> {
-        Async::from_future(async move {
-            tracing::trace!(
-                ?sedimentree_id,
-                ?fragment_head,
-                "MemoryStorage::load_fragment"
-            );
-            let raw = {
-                let shard = self.fragments.shard(&sedimentree_id).read().await;
-                shard.get(&sedimentree_id).and_then(|map| {
-                    map.values().find_map(|(id, signed, blob)| {
-                        (*id == fragment_head).then(|| (signed.clone(), blob.clone()))
-                    })
-                })
-            };
-            raw.map(|(signed, blob)| VerifiedMeta::try_from_trusted(signed, blob))
-                .transpose()
-                .map_err(MemoryStorageError::from)
-        })
-    }
-
-    fn list_fragment_ids(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Set<CommitId>, Self::Error>> {
-        Async::from_future(async move {
-            tracing::trace!(?sedimentree_id, "MemoryStorage::list_fragment_ids");
-            let shard = self.fragments.shard(&sedimentree_id).read().await;
-            Ok(shard
-                .get(&sedimentree_id)
-                .map(|map| map.values().map(|(id, _, _)| *id).collect())
-                .unwrap_or_default())
-        })
-    }
-
-    fn load_fragments(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Vec<VerifiedMeta<Fragment>>, Self::Error>> {
-        Async::from_future(async move {
-            tracing::trace!(?sedimentree_id, "MemoryStorage::load_fragments");
-            // Snapshot under the read lock; decode after releasing it.
-            let raw: Vec<(Signed<Fragment>, Blob)> = {
-                let shard = self.fragments.shard(&sedimentree_id).read().await;
-                shard.get(&sedimentree_id).map_or_else(Vec::new, |map| {
-                    map.values()
-                        .map(|(_, signed, blob)| (signed.clone(), blob.clone()))
-                        .collect()
-                })
-            };
-            raw.into_iter()
-                .map(|(signed, blob)| VerifiedMeta::try_from_trusted(signed, blob))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(MemoryStorageError::from)
-        })
-    }
-
-    fn load_fragment_metas(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Vec<Fragment>, Self::Error>> {
-        Async::from_future(async move {
-            tracing::trace!(?sedimentree_id, "MemoryStorage::load_fragment_metas");
-            // Clone only the signed metas under the read lock — never blobs.
-            let signed: Vec<Signed<Fragment>> = {
-                let shard = self.fragments.shard(&sedimentree_id).read().await;
-                shard.get(&sedimentree_id).map_or_else(Vec::new, |map| {
-                    map.values().map(|(_, signed, _)| signed.clone()).collect()
-                })
-            };
-            signed
-                .iter()
-                .map(Signed::try_decode_trusted_payload)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(MemoryStorageError::from)
-        })
-    }
-
-    fn delete_fragment(
-        &self,
-        sedimentree_id: SedimentreeId,
-        fragment_head: CommitId,
-    ) -> Async::Future<'_, Result<(), Self::Error>> {
-        Async::from_future(async move {
-            tracing::trace!(
-                ?sedimentree_id,
-                ?fragment_head,
-                "MemoryStorage::delete_fragment"
-            );
-            if let Some(map) = self
-                .fragments
-                .shard(&sedimentree_id)
-                .write()
-                .await
-                .get_mut(&sedimentree_id)
-            {
-                map.retain(|_, (id, _, _)| *id != fragment_head);
-            }
-            Ok(())
-        })
-    }
-
-    fn delete_fragments(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<(), Self::Error>> {
-        Async::from_future(async move {
-            tracing::trace!(?sedimentree_id, "MemoryStorage::delete_fragments");
-            self.fragments
-                .shard(&sedimentree_id)
-                .write()
-                .await
-                .remove(&sedimentree_id);
-            Ok(())
-        })
-    }
-
-    // ==================== Batch Operations ====================
-
-    fn save_batch(
-        &self,
-        sedimentree_id: SedimentreeId,
-        commits: Vec<VerifiedMeta<LooseCommit>>,
-        fragments: Vec<VerifiedMeta<Fragment>>,
-    ) -> Async::Future<'_, Result<usize, Self::Error>> {
-        Async::from_future(async move {
-            let num_commits = commits.len();
-            let num_fragments = fragments.len();
-            tracing::trace!(
-                ?sedimentree_id,
-                num_commits,
-                num_fragments,
-                "MemoryStorage::save_batch"
-            );
-
-            self.ids.lock().await.insert(sedimentree_id);
-
-            // Lock each shard once for the whole batch (not per item).
-            {
-                let mut shard = self.commits.shard(&sedimentree_id).write().await;
-                let entry = shard.entry(sedimentree_id).or_default();
-                for verified in commits {
-                    let commit_id = verified.payload().head();
-                    let digest = Digest::hash(verified.payload());
-                    let (signed, _payload, blob) = verified.into_full_parts();
-                    entry.entry(digest).or_insert((commit_id, signed, blob));
-                }
-            }
-
-            {
-                let mut shard = self.fragments.shard(&sedimentree_id).write().await;
-                let entry = shard.entry(sedimentree_id).or_default();
-                for verified in fragments {
-                    let fragment_head = verified.payload().head();
-                    let digest = Digest::hash(verified.payload());
-                    let (signed, _payload, blob) = verified.into_full_parts();
-                    entry.entry(digest).or_insert((fragment_head, signed, blob));
-                }
-            }
-
-            Ok(num_commits + num_fragments)
-        })
+impl Headed for Fragment {
+    fn head(&self) -> CommitId {
+        Fragment::head(self)
     }
 }
 
@@ -571,7 +413,7 @@ mod tests {
     }
 
     /// `contains_sedimentree_id` reflects registration: false before, true
-    /// after `save_sedimentree_id`, false again after `delete_sedimentree_id`,
+    /// after an empty `save_records`, false again after `delete_sedimentree`,
     /// and always agrees with `load_all_sedimentree_ids` membership.
     #[tokio::test]
     async fn contains_tracks_registration_and_agrees_with_load_all() {
@@ -587,7 +429,7 @@ mod tests {
             "unregistered id must not be contained"
         );
 
-        Storage::<Sendable>::save_sedimentree_id(&store, id)
+        Storage::<Sendable>::save_records(&store, id, Vec::new(), Vec::new())
             .await
             .expect("save");
 
@@ -614,7 +456,7 @@ mod tests {
         assert!(!all.contains(&other));
 
         // Absent again after deletion.
-        Storage::<Sendable>::delete_sedimentree_id(&store, id)
+        Storage::<Sendable>::delete_sedimentree(&store, id)
             .await
             .expect("delete");
         assert!(
@@ -625,8 +467,8 @@ mod tests {
         );
     }
 
-    /// Cross-backend `Storage` contract: persisting any item registers its
-    /// sedimentree id (see `storage::conformance`).
+    /// Cross-backend `Storage` contract: any save, including an empty one,
+    /// registers its sedimentree id (see `storage::conformance`).
     #[cfg(feature = "test_utils")]
     #[tokio::test]
     async fn saves_register_tree_id_conformance() {
@@ -647,7 +489,13 @@ mod tests {
         )
         .await
         .expect("valid metadata");
-        conformance::assert_commit_save_registers_tree_id::<Sendable, _>(&store, commit).await;
+        conformance::assert_save_registers_tree_id::<Sendable, _>(
+            &store,
+            sid(0x21),
+            vec![commit],
+            Vec::new(),
+        )
+        .await;
 
         let fragment = VerifiedMeta::<Fragment>::seal::<Sendable, _>(
             &signer,
@@ -661,7 +509,13 @@ mod tests {
         )
         .await
         .expect("valid metadata");
-        conformance::assert_fragment_save_registers_tree_id::<Sendable, _>(&store, fragment).await;
+        conformance::assert_save_registers_tree_id::<Sendable, _>(
+            &store,
+            sid(0x22),
+            Vec::new(),
+            vec![fragment],
+        )
+        .await;
 
         let batch_commit = VerifiedMeta::<LooseCommit>::seal::<Sendable, _>(
             &signer,
@@ -670,19 +524,28 @@ mod tests {
         )
         .await
         .expect("valid metadata");
-        conformance::assert_batch_save_registers_tree_id::<Sendable, _>(
+        conformance::assert_save_registers_tree_id::<Sendable, _>(
             &store,
             sid(0x23),
             vec![batch_commit],
             Vec::new(),
         )
         .await;
+
+        conformance::assert_save_registers_tree_id::<Sendable, _>(
+            &store,
+            sid(0x25),
+            Vec::new(),
+            Vec::new(),
+        )
+        .await;
     }
 
-    /// Metadata-only loads return the same payload set as the full loads.
+    /// Header loads describe the same records as full loads, and the by-id
+    /// load and delete contracts hold.
     #[cfg(feature = "test_utils")]
     #[tokio::test]
-    async fn metas_match_full_load_conformance() {
+    async fn records_conformance() {
         use alloc::{collections::BTreeSet, vec};
 
         use sedimentree_core::blob::{Blob, verified::VerifiedBlobMeta};
@@ -702,7 +565,7 @@ mod tests {
             )
             .await
             .expect("valid metadata");
-            Storage::<Sendable>::save_loose_commit(&store, id, commit)
+            Storage::<Sendable>::save_records(&store, id, vec![commit], Vec::new())
                 .await
                 .expect("save commit");
         }
@@ -718,17 +581,19 @@ mod tests {
         )
         .await
         .expect("valid metadata");
-        Storage::<Sendable>::save_fragment(&store, id, fragment)
+        Storage::<Sendable>::save_records(&store, id, Vec::new(), vec![fragment])
             .await
             .expect("save fragment");
 
-        conformance::assert_metas_match_full_load::<Sendable, _>(&store, id).await;
+        conformance::assert_headers_match_full_load::<Sendable, _>(&store, id).await;
+        conformance::assert_records_by_id::<Sendable, _>(&store, id, CommitId::new([0xEE; 32]))
+            .await;
     }
 
     /// Property tests for the `SedimentreeId`-sharded commit/fragment stores.
     ///
     /// These exercise shard selection (`Sharded::shard`), the
-    /// decode-outside-lock load path, and the single-lock `save_batch`. The
+    /// decode-outside-lock load path, and the single-lock `save_records`. The
     /// properties hold *regardless of how ids distribute across shards*, which
     /// is exactly the invariant a shard-keying or hashing bug would break.
     #[cfg(feature = "bolero")]
@@ -784,9 +649,10 @@ mod tests {
 
         /// The set of commit identities currently stored under `sed_id`.
         async fn loaded_ids(store: &MemoryStorage, sed_id: SedimentreeId) -> Set<CommitId> {
-            Storage::<Sendable>::load_loose_commits(store, sed_id)
+            Storage::<Sendable>::load_all_records(store, sed_id)
                 .await
                 .expect("load")
+                .commits()
                 .iter()
                 .map(|v| v.payload().head())
                 .collect()
@@ -821,9 +687,14 @@ mod tests {
                             let sed_id = sed_id_from(spec.id_seed);
                             let commit = make_commit(&signer, sed_id, spec.data_seed).await;
                             let head = commit.payload().head();
-                            Storage::<Sendable>::save_loose_commit(&store, sed_id, commit)
-                                .await
-                                .expect("save");
+                            Storage::<Sendable>::save_records(
+                                &store,
+                                sed_id,
+                                vec![commit],
+                                Vec::new(),
+                            )
+                            .await
+                            .expect("save");
                             expected.entry(sed_id).or_default().insert(head);
                         }
 
@@ -859,7 +730,7 @@ mod tests {
                         let b = sed_id_from(*b_seed);
 
                         let commit = make_commit(&signer, a, *data_seed).await;
-                        Storage::<Sendable>::save_loose_commit(&store, a, commit)
+                        Storage::<Sendable>::save_records(&store, a, vec![commit], Vec::new())
                             .await
                             .expect("save");
 
@@ -871,9 +742,9 @@ mod tests {
                 });
         }
 
-        /// Oracle: `save_batch` and a sequence of `save_loose_commit` calls
+        /// Oracle: one `save_records` call and a sequence of one-commit calls
         /// produce the same observable per-document load state. This pins the
-        /// single-lock batch path to the per-item path it optimizes.
+        /// single-lock batch path to the per-record path.
         #[test]
         fn prop_save_batch_matches_sequential_saves() {
             let rt = runtime();
@@ -888,9 +759,14 @@ mod tests {
                         let sequential = MemoryStorage::new();
                         for &data_seed in data_seeds {
                             let commit = make_commit(&signer, sed_id, data_seed).await;
-                            Storage::<Sendable>::save_loose_commit(&sequential, sed_id, commit)
-                                .await
-                                .expect("save");
+                            Storage::<Sendable>::save_records(
+                                &sequential,
+                                sed_id,
+                                vec![commit],
+                                Vec::new(),
+                            )
+                            .await
+                            .expect("save");
                         }
 
                         let batched = MemoryStorage::new();
@@ -898,14 +774,19 @@ mod tests {
                         for &data_seed in data_seeds {
                             commits.push(make_commit(&signer, sed_id, data_seed).await);
                         }
-                        Storage::<Sendable>::save_batch(&batched, sed_id, commits, vec::Vec::new())
-                            .await
-                            .expect("batch");
+                        Storage::<Sendable>::save_records(
+                            &batched,
+                            sed_id,
+                            commits,
+                            vec::Vec::new(),
+                        )
+                        .await
+                        .expect("batch");
 
                         assert_eq!(
                             loaded_ids(&sequential, sed_id).await,
                             loaded_ids(&batched, sed_id).await,
-                            "save_batch must agree with sequential saves for {sed_id:?}"
+                            "one save_records must agree with sequential saves for {sed_id:?}"
                         );
                     });
                 });
@@ -927,9 +808,14 @@ mod tests {
 
                         for _ in 0..2 {
                             let commit = make_commit(&signer, sed_id, *data_seed).await;
-                            Storage::<Sendable>::save_loose_commit(&store, sed_id, commit)
-                                .await
-                                .expect("save");
+                            Storage::<Sendable>::save_records(
+                                &store,
+                                sed_id,
+                                vec![commit],
+                                Vec::new(),
+                            )
+                            .await
+                            .expect("save");
                         }
 
                         assert_eq!(

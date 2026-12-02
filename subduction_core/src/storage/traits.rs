@@ -75,10 +75,13 @@ pub trait Storage<Async: FutureForm + ?Sized> {
     ///
     /// # Contract
     ///
-    /// - _Durable on return._ Once this returns `Ok`, a crash does not lose
-    ///   the records, and no later save, to any sedimentree, is persisted
-    ///   before them. Callers order writes across sedimentrees on this (for
-    ///   example, dependencies before the document that pins them).
+    /// - _Ordered._ Once this returns `Ok`, no later save, to any
+    ///   sedimentree, is persisted without these records: a crash may lose a
+    ///   tail of recent saves, never an earlier save while keeping a later
+    ///   one. Callers order writes across sedimentrees on this (for example,
+    ///   dependencies before the document that pins them). Backends should
+    ///   also make the records durable before returning where the platform
+    ///   allows (`FsStorage` and `RedbStorage` do; browsers do not promise it).
     /// - _Registration._ A successful save registers `sedimentree_id`, even
     ///   when both lists are empty: afterwards
     ///   [`contains_sedimentree_id`](Self::contains_sedimentree_id) and

@@ -881,13 +881,12 @@ impl<
             // Slow path (cache miss): full storage scan, which also warms
             // the cache so subsequent requests for this tree take the
             // fast path.
-            // Cache miss warms the whole tree, so load both tables at once.
-            // redb allows concurrent readers (MVCC), so the two scans overlap
-            // on the blocking pool instead of running back-to-back.
-            let (verified_commits, verified_fragments) =
-                futures::future::try_join(fetcher.load_loose_commits(), fetcher.load_fragments())
-                    .await
-                    .map_err(IoError::Storage)?;
+            // Cache miss warms the whole tree, so load every record at once.
+            let (verified_commits, verified_fragments) = fetcher
+                .load_all_records()
+                .await
+                .map_err(IoError::Storage)?
+                .into_parts();
 
             // Byzantine duplicates (multiple payloads per id) resolve
             // first-loaded-wins — the same policy for commits and
@@ -987,30 +986,25 @@ impl<
                     let wanted_fragments: Set<CommitId> =
                         diff.local_fragment_ids.iter().copied().collect();
 
-                    // Each table is scanned only when the diff actually wants
-                    // something from it — a commit-only tree shouldn't pay a
-                    // fragments scan (a directory walk on the fs backend).
+                    let (all_commits, all_fragments) = fetcher
+                        .load_all_records()
+                        .await
+                        .map_err(IoError::Storage)?
+                        .into_parts();
+
                     let mut commit_by_id: Map<CommitId, VerifiedMeta<LooseCommit>> = Map::new();
-                    if !wanted_commits.is_empty() {
-                        for vm in fetcher
-                            .load_loose_commits()
-                            .await
-                            .map_err(IoError::Storage)?
-                        {
-                            let head = vm.payload().head();
-                            if wanted_commits.contains(&head) {
-                                commit_by_id.entry(head).or_insert(vm);
-                            }
+                    for vm in all_commits {
+                        let head = vm.payload().head();
+                        if wanted_commits.contains(&head) {
+                            commit_by_id.entry(head).or_insert(vm);
                         }
                     }
 
                     let mut fragment_by_id: Map<CommitId, VerifiedMeta<Fragment>> = Map::new();
-                    if !wanted_fragments.is_empty() {
-                        for vm in fetcher.load_fragments().await.map_err(IoError::Storage)? {
-                            let head = vm.payload().head();
-                            if wanted_fragments.contains(&head) {
-                                fragment_by_id.entry(head).or_insert(vm);
-                            }
+                    for vm in all_fragments {
+                        let head = vm.payload().head();
+                        if wanted_fragments.contains(&head) {
+                            fragment_by_id.entry(head).or_insert(vm);
                         }
                     }
 
@@ -1031,20 +1025,23 @@ impl<
 
                     (diff, commits, fragments)
                 } else {
-                    // Incremental sync: targeted point reads, run concurrently
-                    // in bounded chunks so a single request can't monopolize
-                    // the blocking pool.
+                    // Incremental sync: targeted reads of just the diff, in
+                    // bounded chunks so a single request can't monopolize the
+                    // blocking pool.
                     let mut commits = Vec::with_capacity(diff.local_commit_ids.len());
                     for chunk in diff.local_commit_ids.chunks(POINT_READ_CHUNK) {
-                        let results = futures::future::join_all(
-                            chunk
-                                .iter()
-                                .map(|commit_id| fetcher.load_loose_commit(*commit_id)),
-                        )
-                        .await;
-
-                        for (commit_id, result) in chunk.iter().zip(results) {
-                            if let Some(verified) = result.map_err(IoError::Storage)? {
+                        let wanted: Set<CommitId> = chunk.iter().copied().collect();
+                        let (loaded, _) = fetcher
+                            .load_records(wanted, Set::new())
+                            .await
+                            .map_err(IoError::Storage)?
+                            .into_parts();
+                        let mut found: Map<CommitId, VerifiedMeta<LooseCommit>> = Map::new();
+                        for vm in loaded {
+                            found.entry(vm.payload().head()).or_insert(vm);
+                        }
+                        for commit_id in chunk {
+                            if let Some(verified) = found.remove(commit_id) {
                                 let (signed, _, blob) = verified.into_full_parts();
                                 commits.push((signed, blob));
                             } else {
@@ -1064,15 +1061,18 @@ impl<
 
                     let mut fragments = Vec::with_capacity(diff.local_fragment_ids.len());
                     for chunk in diff.local_fragment_ids.chunks(POINT_READ_CHUNK) {
-                        let results = futures::future::join_all(
-                            chunk
-                                .iter()
-                                .map(|fragment_id| fetcher.load_fragment(*fragment_id)),
-                        )
-                        .await;
-
-                        for (fragment_id, result) in chunk.iter().zip(results) {
-                            if let Some(verified) = result.map_err(IoError::Storage)? {
+                        let wanted: Set<CommitId> = chunk.iter().copied().collect();
+                        let (_, loaded) = fetcher
+                            .load_records(Set::new(), wanted)
+                            .await
+                            .map_err(IoError::Storage)?
+                            .into_parts();
+                        let mut found: Map<CommitId, VerifiedMeta<Fragment>> = Map::new();
+                        for vm in loaded {
+                            found.entry(vm.payload().head()).or_insert(vm);
+                        }
+                        for fragment_id in chunk {
+                            if let Some(verified) = found.remove(fragment_id) {
                                 let (signed, _, blob) = verified.into_full_parts();
                                 fragments.push((signed, blob));
                             } else {

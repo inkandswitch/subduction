@@ -34,8 +34,6 @@ export interface BatchInput {
     readonly commits?: readonly CommitInput[];
     readonly fragments?: readonly FragmentInput[];
 }
-export interface StoredCommit { signed: Uint8Array; blob: Uint8Array }
-export interface StoredFragment { signed: Uint8Array; blob: Uint8Array }
 export interface BuiltCommitInput { readonly metadata: CommitMetadata; readonly blob: Uint8Array }
 export interface BuiltFragmentInput { readonly metadata: FragmentMetadata; readonly blob: Uint8Array }
 export interface BuiltBatchInput {
@@ -43,28 +41,50 @@ export interface BuiltBatchInput {
     readonly fragments?: readonly BuiltFragmentInput[];
 }
 export interface SedimentreeData { commits: CommitMetadata[]; fragments: FragmentMetadata[] }
-/** Trusted persistence of locally signed or previously verified envelopes.
- * Reloads check encoding and blob agreement, not signatures again. Never use
- * these callbacks to admit unverified externally supplied records. */
+/** A stored commit or fragment: its signed envelope and its blob. */
+export interface StoredRecord { signed: Uint8Array; blob: Uint8Array }
+export interface StoredRecords { commits: StoredRecord[]; fragments: StoredRecord[] }
+/** A record to save. `head` is the commit ID (or the fragment's head). */
+export interface RecordInput { head: CommitId; signed: Uint8Array; blob: Uint8Array }
+/** Signed envelopes only, without blobs. */
+export interface StoredSigned { commits: Uint8Array[]; fragments: Uint8Array[] }
+/** Trusted, record-level persistence of locally signed or previously verified
+ * envelopes. Reloads check encoding and blob agreement, not signatures again.
+ * Never use these callbacks to admit unverified externally supplied records.
+ *
+ * A record is a commit or fragment with its blob, keyed within a sedimentree by
+ * its head. Each record and its blob are stored together or not at all.
+ * Saving a record that is already stored is a no-op. */
 export interface SedimentreeStorage {
-    saveSedimentreeId(id: SedimentreeId): Promise<void>;
-    deleteSedimentreeId(id: SedimentreeId): Promise<void>;
+    /** Save records and return how many were given (commits + fragments).
+     *
+     * Registration: a successful save registers `id` in the same write, even
+     * when both lists are empty. A failed save must not register it.
+     *
+     * Ordering: once this resolves, no later save (to any sedimentree) is ever
+     * persisted without these records. A crash may lose recent saves, never an
+     * earlier save while it keeps a later one. One IndexedDB readwrite
+     * transaction per call satisfies this, because transactions on the same
+     * stores commit in order. Browsers do not promise fsync on resolve. */
+    saveRecords(id: SedimentreeId, commits: RecordInput[], fragments: RecordInput[]): Promise<number>;
+    /** Load the requested commits and fragments by head. Omit missing heads. */
+    loadRecords(id: SedimentreeId, commits: CommitId[], fragments: CommitId[]): Promise<StoredRecords>;
+    /** Load every record in a sedimentree. If several payloads share one head,
+     * return at least one of them. */
+    loadAllRecords(id: SedimentreeId): Promise<StoredRecords>;
+    /** Optional: the signed envelopes of every record, without blobs. Lets
+     * hydration skip blob reads. It must describe the same records as
+     * `loadAllRecords`, with the same representatives for duplicate heads.
+     * When absent, Subduction calls `loadAllRecords` and drops the blobs. */
+    loadAllSigned?(id: SedimentreeId): Promise<StoredSigned>;
+    /** Delete every stored payload for the given heads. Ignore missing heads.
+     * The sedimentree stays registered. */
+    deleteRecords(id: SedimentreeId, commits: CommitId[], fragments: CommitId[]): Promise<void>;
+    /** Delete every record in a sedimentree, and its registration. */
+    deleteSedimentree(id: SedimentreeId): Promise<void>;
+    /** Every registered sedimentree, including those with no records. */
     loadAllSedimentreeIds(): Promise<SedimentreeId[]>;
+    /** Optional single-key registration lookup. When absent, Subduction scans
+     * `loadAllSedimentreeIds`. */
     containsSedimentreeId?(id: SedimentreeId): Promise<boolean>;
-    saveCommit(id: SedimentreeId, head: CommitId, signed: Uint8Array, blob: Uint8Array): Promise<void>;
-    loadCommit(id: SedimentreeId, head: CommitId): Promise<StoredCommit | null>;
-    listCommitIds(id: SedimentreeId): Promise<CommitId[]>;
-    loadAllCommits(id: SedimentreeId): Promise<StoredCommit[]>;
-    deleteCommit(id: SedimentreeId, head: CommitId): Promise<void>;
-    deleteAllCommits(id: SedimentreeId): Promise<void>;
-    saveFragment(id: SedimentreeId, head: CommitId, signed: Uint8Array, blob: Uint8Array): Promise<void>;
-    loadFragment(id: SedimentreeId, head: CommitId): Promise<StoredFragment | null>;
-    listFragmentIds(id: SedimentreeId): Promise<CommitId[]>;
-    loadAllFragments(id: SedimentreeId): Promise<StoredFragment[]>;
-    deleteFragment(id: SedimentreeId, head: CommitId): Promise<void>;
-    deleteAllFragments(id: SedimentreeId): Promise<void>;
-    saveBatchAll(id: SedimentreeId,
-        commits: Array<{commitId: CommitId; signedCommit: Uint8Array; blob: Uint8Array}>,
-        fragments: Array<{fragmentHead: CommitId; signedFragment: Uint8Array; blob: Uint8Array}>
-    ): Promise<number>;
 }

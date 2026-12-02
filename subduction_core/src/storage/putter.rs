@@ -36,40 +36,33 @@ impl<Async: FutureForm, Store: Storage<Async>> Putter<Async, Store> {
     pub fn as_fetcher(&self) -> Fetcher<Async, Store> {
         self.fetcher.clone()
     }
-    /// Save verified metadata and its blob.
+    /// Save a verified commit and its blob.
     /// # Errors
     /// Returns a backend failure or interrupted mutation driver.
     pub async fn save_commit(
         &self,
         verified: VerifiedMeta<LooseCommit>,
     ) -> Result<(), MutationError<Store::Error>> {
-        mutation::apply(
-            &self.submission,
-            self.as_fetcher(),
-            Operation::Commit(verified),
-        )
-        .await
-        .map(|_| ())
+        self.save_records(alloc::vec![verified], Vec::new())
+            .await
+            .map(|_| ())
     }
-    /// Save a verified fragment and blob.
+    /// Save a verified fragment and its blob.
     /// # Errors
     /// Returns a backend failure or interrupted mutation driver.
     pub async fn save_fragment(
         &self,
         verified: VerifiedMeta<Fragment>,
     ) -> Result<(), MutationError<Store::Error>> {
-        mutation::apply(
-            &self.submission,
-            self.as_fetcher(),
-            Operation::Fragment(verified),
-        )
-        .await
-        .map(|_| ())
+        self.save_records(Vec::new(), alloc::vec![verified])
+            .await
+            .map(|_| ())
     }
-    /// Save one backend batch, returning its stored item count.
+    /// Save commits and fragments in one backend call, returning the number
+    /// of records saved. See [`Storage::save_records`].
     /// # Errors
     /// Returns a backend failure or interrupted mutation driver; effects may be partial.
-    pub async fn save_batch(
+    pub async fn save_records(
         &self,
         commits: Vec<VerifiedMeta<LooseCommit>>,
         fragments: Vec<VerifiedMeta<Fragment>>,
@@ -77,17 +70,15 @@ impl<Async: FutureForm, Store: Storage<Async>> Putter<Async, Store> {
         mutation::apply(
             &self.submission,
             self.as_fetcher(),
-            Operation::Batch(commits, fragments),
+            Operation::Save(commits, fragments),
         )
         .await
     }
-    /// Register an empty tree in the ID index.
+    /// Register the tree with no records.
     /// # Errors
     /// Returns a backend failure or interrupted mutation driver.
     pub async fn save_sedimentree_id(&self) -> Result<(), MutationError<Store::Error>> {
-        mutation::apply(&self.submission, self.as_fetcher(), Operation::Register)
-            .await
-            .map(|_| ())
+        self.save_records(Vec::new(), Vec::new()).await.map(|_| ())
     }
 }
 impl<Async: FutureForm, Store: Storage<Async>> Clone for Putter<Async, Store> {

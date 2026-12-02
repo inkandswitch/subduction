@@ -1,4 +1,4 @@
-//! Benchmark: `FsStorage::load_loose_commits` throughput.
+//! Benchmark: `FsStorage` loose-commit load throughput (`load_all_records`).
 //!
 //! Run with:
 //!
@@ -6,9 +6,10 @@
 //! cargo bench -p sedimentree_fs_storage --bench load_loose_commits
 //! ```
 //!
-//! This method is on the server's hot path: `recv_batch_sync_request`
+//! `load_all_records` is on the server's hot path: `recv_batch_sync_request`
 //! reloads every commit (and fragment) for a tree from disk on each sync
-//! request, and hydration does a full scan per tree. The current layout
+//! request. The group names keep their historical `load_loose_commits`
+//! prefix so saved criterion baselines stay comparable. The current layout
 //! costs ~`3N + 1` sequential filesystem ops to load `N` commits:
 //!
 //! ```text
@@ -29,7 +30,7 @@
 //!   across blocking tasks, so it may beat the sequential baseline).
 //! - `save/*`: write-path cost with full durability (temp files fsynced
 //!   before rename, directories fsynced after) — single saves pay the
-//!   fsyncs per item; `save_batch` amortizes the directory fsyncs.
+//!   fsyncs per item; a 1,000-record `save_records` amortizes them.
 //!
 //! # Caveat: warm page cache
 //!
@@ -88,10 +89,7 @@ fn populate(rt: &Runtime, n: usize, blob_size: usize) -> Populated {
     let id = SedimentreeId::new([0xAB; 32]);
 
     rt.block_on(async {
-        Storage::<Sendable>::save_sedimentree_id(&storage, id)
-            .await
-            .expect("save sedimentree id");
-
+        let mut commits = Vec::with_capacity(n);
         for i in 0..n {
             let mut head_bytes = [0u8; 32];
             head_bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
@@ -110,10 +108,12 @@ fn populate(rt: &Runtime, n: usize, blob_size: usize) -> Populated {
             .await
             .expect("valid metadata");
 
-            Storage::<Sendable>::save_loose_commit(&storage, id, verified)
-                .await
-                .expect("save loose commit");
+            commits.push(verified);
         }
+
+        Storage::<Sendable>::save_records(&storage, id, commits, Vec::new())
+            .await
+            .expect("save records");
     });
 
     Populated {
@@ -167,8 +167,17 @@ fn read_all_pairs_sync(commits_dir: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
     out
 }
 
+/// Load every loose commit in `id` (the commit half of `load_all_records`).
+async fn load_commits(storage: &FsStorage, id: SedimentreeId) -> Vec<VerifiedMeta<LooseCommit>> {
+    Storage::<Sendable>::load_all_records(storage, id)
+        .await
+        .expect("load all records")
+        .into_parts()
+        .0
+}
+
 /// Decode a pre-read `.meta` + `.blob` pair, mirroring the decode phase of
-/// `load_loose_commits`.
+/// `load_all_records`.
 fn decode_pair(meta: &[u8], blob: Vec<u8>) -> VerifiedMeta<LooseCommit> {
     let signed = Signed::try_decode(meta).expect("decode Signed<LooseCommit>");
     VerifiedMeta::try_from_trusted(signed, Blob::new(blob)).expect("reconstruct VerifiedMeta")
@@ -186,9 +195,7 @@ fn bench_count(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::from_parameter(n), &populated, |b, p| {
             b.iter(|| {
-                let commits = rt
-                    .block_on(Storage::<Sendable>::load_loose_commits(&p.storage, p.id))
-                    .expect("load loose commits");
+                let commits = rt.block_on(load_commits(&p.storage, p.id));
                 assert_eq!(commits.len(), n);
                 commits
             });
@@ -215,9 +222,7 @@ fn bench_blob_size(c: &mut Criterion) {
             &populated,
             |b, p| {
                 b.iter(|| {
-                    let commits = rt
-                        .block_on(Storage::<Sendable>::load_loose_commits(&p.storage, p.id))
-                        .expect("load loose commits");
+                    let commits = rt.block_on(load_commits(&p.storage, p.id));
                     assert_eq!(commits.len(), N);
                     commits
                 });
@@ -266,12 +271,7 @@ fn bench_phases(c: &mut Criterion) {
 
     group.bench_function(BenchmarkId::new("end_to_end", N), |b| {
         b.iter(|| {
-            let commits = rt
-                .block_on(Storage::<Sendable>::load_loose_commits(
-                    &populated.storage,
-                    populated.id,
-                ))
-                .expect("load loose commits");
+            let commits = rt.block_on(load_commits(&populated.storage, populated.id));
             assert_eq!(commits.len(), N);
             commits
         });
@@ -318,8 +318,13 @@ fn bench_save(c: &mut Criterion) {
     let storage = FsStorage::new(dir.path().to_path_buf()).expect("create FsStorage");
     let signer = MemorySigner::from_bytes(&[42u8; 32]);
     let id = SedimentreeId::new([0xCD; 32]);
-    rt.block_on(Storage::<Sendable>::save_sedimentree_id(&storage, id))
-        .expect("save sedimentree id");
+    rt.block_on(Storage::<Sendable>::save_records(
+        &storage,
+        id,
+        Vec::new(),
+        Vec::new(),
+    ))
+    .expect("register sedimentree");
 
     let seq = std::sync::atomic::AtomicU64::new(0);
     let next = || seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -329,10 +334,13 @@ fn bench_save(c: &mut Criterion) {
         b.iter_batched(
             || seal_unique_commit(&rt, &signer, id, next(), 256),
             |verified| {
-                rt.block_on(Storage::<Sendable>::save_loose_commit(
-                    &storage, id, verified,
+                rt.block_on(Storage::<Sendable>::save_records(
+                    &storage,
+                    id,
+                    vec![verified],
+                    Vec::new(),
                 ))
-                .expect("save loose commit");
+                .expect("save single record");
             },
             BatchSize::PerIteration,
         );
@@ -347,13 +355,13 @@ fn bench_save(c: &mut Criterion) {
                     .collect::<Vec<_>>()
             },
             |commits| {
-                rt.block_on(Storage::<Sendable>::save_batch(
+                rt.block_on(Storage::<Sendable>::save_records(
                     &storage,
                     id,
                     commits,
                     Vec::new(),
                 ))
-                .expect("save batch");
+                .expect("save records");
             },
             BatchSize::PerIteration,
         );

@@ -21,10 +21,10 @@
 //!
 //! # Groups
 //!
-//! - `load/count/{backend}/N`: bulk `load_loose_commits` scaling, 256 B blobs.
+//! - `load/count/{backend}/N`: bulk `load_all_records` scaling, 256 B blobs.
 //! - `load/blob_size/{backend}/S`: byte-volume sensitivity at 1k commits.
-//! - `save/single/{backend}`: one durable `save_loose_commit`.
-//! - `save/batch/{backend}/1000`: one durable 1k-commit `save_batch`.
+//! - `save/single/{backend}`: one durable single-commit `save_records`.
+//! - `save/batch/{backend}/1000`: one durable 1k-commit `save_records`.
 //!
 //! A size-on-disk table (apparent + allocated bytes, plus the compacted
 //! floor for the redb variants) is printed to stderr before the timing runs
@@ -77,6 +77,7 @@ use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, 
 use future_form::Sendable;
 use sedimentree_core::{
     blob::{Blob, verified::VerifiedBlobMeta},
+    collections::Set,
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
 };
@@ -199,12 +200,12 @@ fn populate<S: Storage<Sendable>>(
     blob_size: usize,
 ) -> Vec<CommitId> {
     let id = SedimentreeId::new(TREE);
-    rt.block_on(storage.save_sedimentree_id(id))
-        .unwrap_or_else(|e| panic!("save sedimentree id: {e}"));
+    rt.block_on(storage.save_records(id, Vec::new(), Vec::new()))
+        .unwrap_or_else(|e| panic!("register sedimentree id: {e}"));
 
     let mut ids = Vec::with_capacity(n);
 
-    // Populate through save_batch in chunks: orders of magnitude faster for
+    // Populate through multi-record saves in chunks: orders of magnitude faster for
     // the durable FS backend, and identical end-state for all backends.
     for chunk in (0..n).collect::<Vec<_>>().chunks(500) {
         let commits: Vec<_> = chunk
@@ -212,7 +213,7 @@ fn populate<S: Storage<Sendable>>(
             .map(|_| seal_commit(rt, id, blob_size))
             .collect();
         ids.extend(commits.iter().map(|vm| vm.payload().head()));
-        rt.block_on(storage.save_batch(id, commits, Vec::new()))
+        rt.block_on(storage.save_records(id, commits, Vec::new()))
             .unwrap_or_else(|e| panic!("save batch: {e}"));
     }
 
@@ -426,8 +427,8 @@ fn bench_load_count<S: Storage<Sendable> + 'static>(
         group.bench_function(BenchmarkId::new(backend.name, n), |b| {
             b.iter(|| {
                 let commits = rt
-                    .block_on(storage.load_loose_commits(id))
-                    .unwrap_or_else(|e| panic!("load loose commits: {e}"));
+                    .block_on(storage.load_all_records(id))
+                    .unwrap_or_else(|e| panic!("load all records: {e}"));
                 assert_eq!(commits.len(), n);
                 commits
             });
@@ -458,8 +459,8 @@ fn bench_load_blob_size<S: Storage<Sendable> + 'static>(
         group.bench_function(BenchmarkId::new(backend.name, blob_size), |b| {
             b.iter(|| {
                 let commits = rt
-                    .block_on(storage.load_loose_commits(id))
-                    .unwrap_or_else(|e| panic!("load loose commits: {e}"));
+                    .block_on(storage.load_all_records(id))
+                    .unwrap_or_else(|e| panic!("load all records: {e}"));
                 assert_eq!(commits.len(), N);
                 commits
             });
@@ -472,12 +473,12 @@ fn bench_load_blob_size<S: Storage<Sendable> + 'static>(
 /// Missing-set sizes for the point-read sweep.
 const POINT_READ_SWEEP: &[usize] = &[32, 128, 256, 512, 1024];
 
-/// Concurrent point reads per chunk — mirrors the sync responder's
+/// Ids per `load_records` call — mirrors the sync responder's
 /// `POINT_READ_CHUNK` so the measured cost matches the handler's access
 /// pattern.
 const POINT_READ_CHUNK: usize = 32;
 
-/// Chunked-concurrent point reads of `m` items from an `n`-item tree.
+/// Chunked by-id reads (`load_records`) of `m` items from an `n`-item tree.
 ///
 /// This is the *other half* of the responder's crossover trade-off: the
 /// `load/count` group measures the bulk scan (cost ∝ tree size `n`), this
@@ -519,20 +520,13 @@ fn bench_point_reads<S: Storage<Sendable> + 'static>(
                     rt.block_on(async {
                         let mut out = Vec::with_capacity(m);
                         for chunk in wanted.chunks(POINT_READ_CHUNK) {
-                            let results = futures::future::join_all(
-                                chunk
-                                    .iter()
-                                    .map(|commit_id| storage.load_loose_commit(id, *commit_id)),
-                            )
-                            .await;
-
-                            for result in results {
-                                out.push(
-                                    result
-                                        .unwrap_or_else(|e| panic!("point read: {e}"))
-                                        .expect("populated commit must exist"),
-                                );
-                            }
+                            let (loaded, _) = storage
+                                .load_records(id, chunk.iter().copied().collect(), Set::new())
+                                .await
+                                .unwrap_or_else(|e| panic!("point read: {e}"))
+                                .into_parts();
+                            assert_eq!(loaded.len(), chunk.len(), "populated commits must exist");
+                            out.extend(loaded);
                         }
                         assert_eq!(out.len(), m);
                         out
@@ -546,7 +540,7 @@ fn bench_point_reads<S: Storage<Sendable> + 'static>(
 }
 
 /// Fetch `wanted` items as the responder's point-read branch does:
-/// concurrent `load_loose_commit` calls in chunks of 32.
+/// one `load_records` call per chunk of 32 ids.
 async fn fetch_via_point_reads<S: Storage<Sendable>>(
     storage: &S,
     id: SedimentreeId,
@@ -554,17 +548,13 @@ async fn fetch_via_point_reads<S: Storage<Sendable>>(
 ) -> usize {
     let mut fetched = 0;
     for chunk in wanted.chunks(POINT_READ_CHUNK) {
-        let results = futures::future::join_all(
-            chunk
-                .iter()
-                .map(|commit_id| storage.load_loose_commit(id, *commit_id)),
-        )
-        .await;
-
-        for result in results {
-            let verified = result
-                .unwrap_or_else(|e| panic!("point read: {e}"))
-                .expect("populated commit must exist");
+        let (loaded, _) = storage
+            .load_records(id, chunk.iter().copied().collect(), Set::new())
+            .await
+            .unwrap_or_else(|e| panic!("point read: {e}"))
+            .into_parts();
+        assert_eq!(loaded.len(), chunk.len(), "populated commits must exist");
+        for verified in loaded {
             let (_signed, _, _blob) = verified.into_full_parts();
             fetched += 1;
         }
@@ -573,18 +563,19 @@ async fn fetch_via_point_reads<S: Storage<Sendable>>(
 }
 
 /// Fetch `wanted` items as the responder's bulk-scan branch does:
-/// one `load_loose_commits` scan filtered to the wanted set.
+/// one `load_all_records` scan filtered to the wanted set.
 async fn fetch_via_scan<S: Storage<Sendable>>(
     storage: &S,
     id: SedimentreeId,
     wanted: &std::collections::BTreeSet<CommitId>,
 ) -> usize {
     let mut fetched = 0;
-    for vm in storage
-        .load_loose_commits(id)
+    let (commits, _) = storage
+        .load_all_records(id)
         .await
         .unwrap_or_else(|e| panic!("bulk scan: {e}"))
-    {
+        .into_parts();
+    for vm in commits {
         if wanted.contains(&vm.payload().head()) {
             let (_signed, _, _blob) = vm.into_full_parts();
             fetched += 1;
@@ -685,16 +676,16 @@ fn bench_save<S: Storage<Sendable> + 'static>(
 
     let dir = tempfile::tempdir().expect("tempdir");
     let storage = (backend.make)(dir.path());
-    rt.block_on(storage.save_sedimentree_id(id))
-        .unwrap_or_else(|e| panic!("save sedimentree id: {e}"));
+    rt.block_on(storage.save_records(id, Vec::new(), Vec::new()))
+        .unwrap_or_else(|e| panic!("register sedimentree id: {e}"));
 
     group.throughput(Throughput::Elements(1));
     group.bench_function(BenchmarkId::new("single", backend.name), |b| {
         b.iter_batched(
             || seal_commit(rt, id, 256),
             |verified| {
-                rt.block_on(storage.save_loose_commit(id, verified))
-                    .unwrap_or_else(|e| panic!("save loose commit: {e}"));
+                rt.block_on(storage.save_records(id, vec![verified], Vec::new()))
+                    .unwrap_or_else(|e| panic!("save single commit: {e}"));
             },
             BatchSize::PerIteration,
         );
@@ -711,7 +702,7 @@ fn bench_save<S: Storage<Sendable> + 'static>(
                         .collect::<Vec<_>>()
                 },
                 |commits| {
-                    rt.block_on(storage.save_batch(id, commits, Vec::new()))
+                    rt.block_on(storage.save_records(id, commits, Vec::new()))
                         .unwrap_or_else(|e| panic!("save batch: {e}"));
                 },
                 BatchSize::PerIteration,
@@ -734,7 +725,7 @@ fn bench_save<S: Storage<Sendable> + 'static>(
                             .collect::<Vec<_>>()
                     },
                     |commits| {
-                        rt.block_on(storage.save_batch(id, commits, Vec::new()))
+                        rt.block_on(storage.save_records(id, commits, Vec::new()))
                             .unwrap_or_else(|e| panic!("small batch save: {e}"));
                     },
                     BatchSize::PerIteration,
@@ -746,14 +737,14 @@ fn bench_save<S: Storage<Sendable> + 'static>(
     group.finish();
 }
 
-/// Hydration read cost: the full `load_loose_commits` (reads every blob)
-/// vs the metadata-only `load_loose_commit_metas` (skips blob bytes — no
+/// Hydration read cost: the full `load_all_records` (reads every blob)
+/// vs the header-only `load_all_record_headers` (skips blob bytes — no
 /// inline copy on redb, no external/`.blob` file read on either backend).
 ///
 /// Hydration rebuilds the in-memory tree from payloads and discards the
 /// blobs, so the delta here is pure wasted I/O avoided. The win is
 /// negligible for tiny blobs and large for production-sized external blobs.
-fn bench_hydrate_metas<S: Storage<Sendable> + 'static>(
+fn bench_hydrate_headers<S: Storage<Sendable> + 'static>(
     c: &mut Criterion,
     rt: &Runtime,
     backend: &Backend<S>,
@@ -779,8 +770,10 @@ fn bench_hydrate_metas<S: Storage<Sendable> + 'static>(
                     // Match the hydration path: full load, then extract
                     // payloads and drop blobs (what `load_tree` does today).
                     let payloads: Vec<LooseCommit> = rt
-                        .block_on(storage.load_loose_commits(id))
+                        .block_on(storage.load_all_records(id))
                         .unwrap_or_else(|e| panic!("full load: {e}"))
+                        .into_parts()
+                        .0
                         .into_iter()
                         .map(|vm| vm.into_full_parts().1)
                         .collect();
@@ -789,13 +782,13 @@ fn bench_hydrate_metas<S: Storage<Sendable> + 'static>(
             },
         );
         group.bench_function(
-            BenchmarkId::new(format!("metas/{}", backend.name), blob_size),
+            BenchmarkId::new(format!("headers/{}", backend.name), blob_size),
             |b| {
                 b.iter(|| {
-                    let metas = rt
-                        .block_on(storage.load_loose_commit_metas(id))
-                        .unwrap_or_else(|e| panic!("metas load: {e}"));
-                    assert_eq!(metas.len(), N);
+                    let headers = rt
+                        .block_on(storage.load_all_record_headers(id))
+                        .unwrap_or_else(|e| panic!("headers load: {e}"));
+                    assert_eq!(headers.len(), N);
                 });
             },
         );
@@ -818,7 +811,7 @@ fn bench_hydrate_metas<S: Storage<Sendable> + 'static>(
 /// as `T` grows, while a fully serialized one pays one fsync per tree.
 ///
 /// Untimed setup seals all commits and builds a fresh store; the timed body
-/// spawns one `save_batch` task per tree and joins them on the multi-thread
+/// spawns one `save_records` task per tree and joins them on the multi-thread
 /// runtime.
 fn bench_concurrent_writes<S: Storage<Sendable> + Clone + Send + Sync + 'static>(
     c: &mut Criterion,
@@ -862,7 +855,7 @@ fn bench_concurrent_writes<S: Storage<Sendable> + Clone + Send + Sync + 'static>
                             let storage = storage.clone();
                             handles.push(tokio::spawn(async move {
                                 storage
-                                    .save_batch(id, commits, Vec::new())
+                                    .save_records(id, commits, Vec::new())
                                     .await
                                     .unwrap_or_else(|e| panic!("save batch: {e}"));
                             }));
@@ -979,8 +972,8 @@ fn populate_replica<S: Storage<Sendable>>(
         let commits: Vec<_> = (0..sample_tree_size(&mut rng))
             .map(|_| seal_commit(rt, id, sample_blob_size(&mut rng)))
             .collect();
-        rt.block_on(storage.save_batch(id, commits, Vec::new()))
-            .unwrap_or_else(|e| panic!("replica save_batch: {e}"));
+        rt.block_on(storage.save_records(id, commits, Vec::new()))
+            .unwrap_or_else(|e| panic!("replica save_records: {e}"));
         ids.push(id);
     }
 
@@ -1078,7 +1071,7 @@ fn bench_replica_reads<S: Storage<Sendable> + 'static>(
                 let mut total = 0;
                 for &id in &sample {
                     total += storage
-                        .load_loose_commits(id)
+                        .load_all_records(id)
                         .await
                         .unwrap_or_else(|e| panic!("replica load: {e}"))
                         .len();
@@ -1158,7 +1151,7 @@ fn bench_cold_reads<S: Storage<Sendable> + 'static>(
                 |()| {
                     let storage = (backend.make)(&path);
                     let commits = rt
-                        .block_on(storage.load_loose_commits(id))
+                        .block_on(storage.load_all_records(id))
                         .unwrap_or_else(|e| panic!("cold load: {e}"));
                     assert_eq!(commits.len(), n);
                     commits
@@ -1196,7 +1189,7 @@ fn bench_concurrent_reads<S: Storage<Sendable> + Clone + Send + Sync + 'static>(
                 id_bytes[..8].copy_from_slice(&(ti as u64).to_be_bytes());
                 let id = SedimentreeId::new(id_bytes);
                 let commits = (0..PER_TREE).map(|_| seal_commit(rt, id, 256)).collect();
-                rt.block_on(storage.save_batch(id, commits, Vec::new()))
+                rt.block_on(storage.save_records(id, commits, Vec::new()))
                     .unwrap_or_else(|e| panic!("populate tree: {e}"));
                 id
             })
@@ -1211,7 +1204,7 @@ fn bench_concurrent_reads<S: Storage<Sendable> + Clone + Send + Sync + 'static>(
                         let storage = storage.clone();
                         handles.push(tokio::spawn(async move {
                             storage
-                                .load_loose_commits(id)
+                                .load_all_records(id)
                                 .await
                                 .unwrap_or_else(|e| panic!("concurrent read: {e}"))
                                 .len()
@@ -1261,13 +1254,13 @@ fn bench_large_external<S: Storage<Sendable> + 'static>(
                     || {
                         let dir = tempfile::tempdir().expect("tempdir");
                         let storage = (backend.make)(dir.path());
-                        rt.block_on(storage.save_sedimentree_id(id))
-                            .unwrap_or_else(|e| panic!("save id: {e}"));
+                        rt.block_on(storage.save_records(id, Vec::new(), Vec::new()))
+                            .unwrap_or_else(|e| panic!("register id: {e}"));
                         let commits: Vec<_> = (0..N).map(|_| seal_commit(rt, id, blob)).collect();
                         (dir, storage, commits)
                     },
                     |(dir, storage, commits)| {
-                        rt.block_on(storage.save_batch(id, commits, Vec::new()))
+                        rt.block_on(storage.save_records(id, commits, Vec::new()))
                             .unwrap_or_else(|e| panic!("save batch: {e}"));
                         (dir, storage)
                     },
@@ -1285,7 +1278,7 @@ fn bench_large_external<S: Storage<Sendable> + 'static>(
             |b| {
                 b.iter(|| {
                     let commits = rt
-                        .block_on(storage.load_loose_commits(id))
+                        .block_on(storage.load_all_records(id))
                         .unwrap_or_else(|e| panic!("load: {e}"));
                     assert_eq!(commits.len(), N);
                     commits
@@ -1323,8 +1316,8 @@ fn all_benches(c: &mut Criterion) {
 
     report_sizes(&rt);
 
-    bench_hydrate_metas(c, &rt, &FS);
-    bench_hydrate_metas(c, &rt, &REDB);
+    bench_hydrate_headers(c, &rt, &FS);
+    bench_hydrate_headers(c, &rt, &REDB);
 
     bench_load_count(c, &rt, &FS);
     bench_load_count(c, &rt, &REDB);

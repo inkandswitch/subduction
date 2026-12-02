@@ -417,7 +417,9 @@ async fn persist<Store: Storage<Sendable>>(
     fetcher: &Fetcher<Sendable, Store>,
     item: VerifiedMeta<LooseCommit>,
 ) -> Result<(), Store::Error> {
-    Store::save_loose_commit(fetcher.storage(), ID, item).await
+    Store::save_records(fetcher.storage(), ID, alloc::vec![item], Vec::new())
+        .await
+        .map(|_| ())
 }
 
 #[tokio::test]
@@ -463,8 +465,22 @@ async fn partial_deletion_does_not_leave_phantom_cached_items() {
             &cache,
             &fetcher,
             async {
-                <MemoryStorage as Storage<Sendable>>::delete_loose_commits(fetcher.storage(), ID)
-                    .await?;
+                let commits = <MemoryStorage as Storage<Sendable>>::load_all_record_headers(
+                    fetcher.storage(),
+                    ID,
+                )
+                .await?
+                .commits()
+                .iter()
+                .map(LooseCommit::head)
+                .collect();
+                <MemoryStorage as Storage<Sendable>>::delete_records(
+                    fetcher.storage(),
+                    ID,
+                    commits,
+                    sedimentree_core::collections::Set::new(),
+                )
+                .await?;
                 Err::<(), _>(failure())
             },
             None

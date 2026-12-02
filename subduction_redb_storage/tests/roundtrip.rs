@@ -10,12 +10,14 @@ use std::collections::BTreeSet;
 use future_form::Sendable;
 use sedimentree_core::{
     blob::{Blob, verified::VerifiedBlobMeta},
+    collections::Set,
+    fragment::Fragment,
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
 };
 use subduction_core::storage::traits::Storage;
 use subduction_crypto::{signer::memory::MemorySigner, verified_meta::VerifiedMeta};
-use subduction_redb_storage::RedbStorage;
+use subduction_redb_storage::{RedbStorage, RedbStorageError};
 
 fn test_signer() -> MemorySigner {
     MemorySigner::from_bytes(&[42u8; 32])
@@ -38,7 +40,7 @@ async fn seal_fragment(
     id: SedimentreeId,
     head: CommitId,
     blob: Vec<u8>,
-) -> VerifiedMeta<sedimentree_core::fragment::Fragment> {
+) -> VerifiedMeta<Fragment> {
     let verified_blob = VerifiedBlobMeta::new(Blob::new(blob));
     VerifiedMeta::seal::<Sendable, _>(
         signer,
@@ -52,6 +54,66 @@ async fn seal_fragment(
     )
     .await
     .expect("valid metadata")
+}
+
+async fn save_commit(
+    storage: &RedbStorage,
+    id: SedimentreeId,
+    commit: VerifiedMeta<LooseCommit>,
+) -> Result<usize, RedbStorageError> {
+    Storage::<Sendable>::save_records(storage, id, vec![commit], Vec::new()).await
+}
+
+async fn save_fragment(
+    storage: &RedbStorage,
+    id: SedimentreeId,
+    fragment: VerifiedMeta<Fragment>,
+) -> Result<usize, RedbStorageError> {
+    Storage::<Sendable>::save_records(storage, id, Vec::new(), vec![fragment]).await
+}
+
+async fn load_commits(
+    storage: &RedbStorage,
+    id: SedimentreeId,
+) -> Result<Vec<VerifiedMeta<LooseCommit>>, RedbStorageError> {
+    Ok(Storage::<Sendable>::load_all_records(storage, id)
+        .await?
+        .into_parts()
+        .0)
+}
+
+async fn load_commit(
+    storage: &RedbStorage,
+    id: SedimentreeId,
+    head: CommitId,
+) -> Result<Option<VerifiedMeta<LooseCommit>>, RedbStorageError> {
+    let (commits, _) =
+        Storage::<Sendable>::load_records(storage, id, Set::from_iter([head]), Set::new())
+            .await?
+            .into_parts();
+    Ok(commits.into_iter().next())
+}
+
+async fn load_fragments(
+    storage: &RedbStorage,
+    id: SedimentreeId,
+) -> Result<Vec<VerifiedMeta<Fragment>>, RedbStorageError> {
+    Ok(Storage::<Sendable>::load_all_records(storage, id)
+        .await?
+        .into_parts()
+        .1)
+}
+
+async fn load_fragment(
+    storage: &RedbStorage,
+    id: SedimentreeId,
+    head: CommitId,
+) -> Result<Option<VerifiedMeta<Fragment>>, RedbStorageError> {
+    let (_, fragments) =
+        Storage::<Sendable>::load_records(storage, id, Set::new(), Set::from_iter([head]))
+            .await?
+            .into_parts();
+    Ok(fragments.into_iter().next())
 }
 
 /// Many concurrent writes are coalesced by the group-commit writer into shared
@@ -73,7 +135,7 @@ async fn concurrent_writes_coalesce_and_stay_durable() -> testresult::TestResult
         .collect();
 
     // Pre-seal everything (signing is async), then fire all saves at once so
-    // many land in each writer drain. No explicit `save_sedimentree_id`: the
+    // many land in each writer drain. No explicit empty registering save: the
     // coalesced writes must register every tree id themselves.
     let mut set = tokio::task::JoinSet::new();
     for (t, &id) in (0u8..).zip(&ids) {
@@ -86,9 +148,7 @@ async fn concurrent_writes_coalesce_and_stay_durable() -> testresult::TestResult
             )
             .await;
             let storage = storage.clone();
-            set.spawn(async move {
-                Storage::<Sendable>::save_loose_commit(&storage, id, verified).await
-            });
+            set.spawn(async move { save_commit(&storage, id, verified).await });
         }
         for f in 0..FRAGMENTS_PER_TREE {
             let verified = seal_fragment(
@@ -99,9 +159,7 @@ async fn concurrent_writes_coalesce_and_stay_durable() -> testresult::TestResult
             )
             .await;
             let storage = storage.clone();
-            set.spawn(
-                async move { Storage::<Sendable>::save_fragment(&storage, id, verified).await },
-            );
+            set.spawn(async move { save_fragment(&storage, id, verified).await });
         }
     }
 
@@ -119,13 +177,13 @@ async fn concurrent_writes_coalesce_and_stay_durable() -> testresult::TestResult
     );
     for &id in &ids {
         assert!(all_ids.contains(&id), "missing tree {id:?}");
-        let commits = Storage::<Sendable>::load_loose_commits(&storage, id).await?;
+        let commits = load_commits(&storage, id).await?;
         assert_eq!(
             commits.len(),
             usize::from(COMMITS_PER_TREE),
             "tree {id:?} lost commits"
         );
-        let fragments = Storage::<Sendable>::load_fragments(&storage, id).await?;
+        let fragments = load_fragments(&storage, id).await?;
         assert_eq!(
             fragments.len(),
             usize::from(FRAGMENTS_PER_TREE),
@@ -149,15 +207,15 @@ async fn save_load_roundtrip() -> testresult::TestResult {
     let original_signed = verified.signed().as_bytes().to_vec();
     let original_blob = verified.blob().contents().clone();
 
-    Storage::<Sendable>::save_sedimentree_id(&storage, id).await?;
-    Storage::<Sendable>::save_loose_commit(&storage, id, verified).await?;
+    Storage::<Sendable>::save_records(&storage, id, Vec::new(), Vec::new()).await?;
+    save_commit(&storage, id, verified).await?;
 
-    let all = Storage::<Sendable>::load_loose_commits(&storage, id).await?;
+    let all = load_commits(&storage, id).await?;
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].signed().as_bytes(), &original_signed[..]);
     assert_eq!(all[0].blob().contents(), &original_blob);
 
-    let one = Storage::<Sendable>::load_loose_commit(&storage, id, head)
+    let one = load_commit(&storage, id, head)
         .await?
         .ok_or("commit must be loadable by id")?;
     assert_eq!(one.signed().as_bytes(), &original_signed[..]);
@@ -165,7 +223,8 @@ async fn save_load_roundtrip() -> testresult::TestResult {
     Ok(())
 }
 
-/// Multiple commits round-trip; ids listed; per-tree isolation holds.
+/// Multiple commits round-trip; headers enumerate them; per-tree isolation
+/// holds.
 #[tokio::test]
 async fn multiple_commits_and_isolation() -> testresult::TestResult {
     let dir = tempfile::tempdir()?;
@@ -179,14 +238,14 @@ async fn multiple_commits_and_isolation() -> testresult::TestResult {
         let head = CommitId::new([i; 32]);
         expected.insert(head);
         let verified = seal_commit(&signer, tree_a, head, vec![i; 64]).await;
-        Storage::<Sendable>::save_loose_commit(&storage, tree_a, verified).await?;
+        save_commit(&storage, tree_a, verified).await?;
     }
 
     // One commit in a different tree must not leak into tree_a's scans.
     let other = seal_commit(&signer, tree_b, CommitId::new([0xFE; 32]), vec![9; 16]).await;
-    Storage::<Sendable>::save_loose_commit(&storage, tree_b, other).await?;
+    save_commit(&storage, tree_b, other).await?;
 
-    let loaded: BTreeSet<_> = Storage::<Sendable>::load_loose_commits(&storage, tree_a)
+    let loaded: BTreeSet<_> = load_commits(&storage, tree_a)
         .await?
         .iter()
         .map(|v| v.payload().head())
@@ -196,13 +255,15 @@ async fn multiple_commits_and_isolation() -> testresult::TestResult {
         "tree_a scan must return exactly its own commits"
     );
 
-    let listed = Storage::<Sendable>::list_commit_ids(&storage, tree_a).await?;
-    assert_eq!(listed.len(), 5);
+    let headers = Storage::<Sendable>::load_all_record_headers(&storage, tree_a).await?;
+    assert_eq!(headers.commits().len(), 5);
+    assert!(headers.fragments().is_empty());
 
     Ok(())
 }
 
-/// `save_batch` registers the tree id and persists all items atomically.
+/// A multi-record `save_records` registers the tree id and persists all
+/// items atomically.
 #[tokio::test]
 async fn batch_save_registers_and_persists() -> testresult::TestResult {
     let dir = tempfile::tempdir()?;
@@ -218,15 +279,15 @@ async fn batch_save_registers_and_persists() -> testresult::TestResult {
         commits.push(seal_commit(&signer, id, head, vec![i; 32]).await);
     }
 
-    let saved = Storage::<Sendable>::save_batch(&storage, id, commits, Vec::new()).await?;
+    let saved = Storage::<Sendable>::save_records(&storage, id, commits, Vec::new()).await?;
     assert_eq!(saved, 10);
 
     assert!(
         Storage::<Sendable>::contains_sedimentree_id(&storage, id).await?,
-        "save_batch must register the sedimentree id"
+        "save_records must register the sedimentree id"
     );
 
-    let loaded: BTreeSet<_> = Storage::<Sendable>::load_loose_commits(&storage, id)
+    let loaded: BTreeSet<_> = load_commits(&storage, id)
         .await?
         .iter()
         .map(|v| v.payload().head())
@@ -255,15 +316,15 @@ async fn survives_reopen() -> testresult::TestResult {
         let verified = seal_commit(&signer, id, head, vec![7; 32]).await;
         original_signed = verified.signed().as_bytes().to_vec();
         original_blob = verified.blob().contents().clone();
-        Storage::<Sendable>::save_sedimentree_id(&storage, id).await?;
-        Storage::<Sendable>::save_loose_commit(&storage, id, verified).await?;
+        Storage::<Sendable>::save_records(&storage, id, Vec::new(), Vec::new()).await?;
+        save_commit(&storage, id, verified).await?;
     }
 
     let reopened = RedbStorage::new(path)?;
     let ids = Storage::<Sendable>::load_all_sedimentree_ids(&reopened).await?;
     assert!(ids.contains(&id), "tree id must survive reopen");
 
-    let loaded = Storage::<Sendable>::load_loose_commit(&reopened, id, head)
+    let loaded = load_commit(&reopened, id, head)
         .await?
         .ok_or("commit must survive reopen")?;
     assert_eq!(
@@ -280,7 +341,8 @@ async fn survives_reopen() -> testresult::TestResult {
     Ok(())
 }
 
-/// Deletes: single, per-tree, and whole-tree teardown.
+/// Deletes: by id (with a missing id ignored), every record, and whole-tree
+/// teardown.
 #[tokio::test]
 async fn delete_operations() -> testresult::TestResult {
     let dir = tempfile::tempdir()?;
@@ -290,12 +352,18 @@ async fn delete_operations() -> testresult::TestResult {
 
     for i in 0..3u8 {
         let verified = seal_commit(&signer, id, CommitId::new([i; 32]), vec![i; 16]).await;
-        Storage::<Sendable>::save_loose_commit(&storage, id, verified).await?;
+        save_commit(&storage, id, verified).await?;
     }
-    Storage::<Sendable>::save_sedimentree_id(&storage, id).await?;
+    Storage::<Sendable>::save_records(&storage, id, Vec::new(), Vec::new()).await?;
 
-    Storage::<Sendable>::delete_loose_commit(&storage, id, CommitId::new([0u8; 32])).await?;
-    let remaining: BTreeSet<_> = Storage::<Sendable>::load_loose_commits(&storage, id)
+    Storage::<Sendable>::delete_records(
+        &storage,
+        id,
+        Set::from_iter([CommitId::new([0u8; 32]), CommitId::new([0xEE; 32])]),
+        Set::new(),
+    )
+    .await?;
+    let remaining: BTreeSet<_> = load_commits(&storage, id)
         .await?
         .iter()
         .map(|v| v.payload().head())
@@ -306,14 +374,23 @@ async fn delete_operations() -> testresult::TestResult {
         "delete must remove exactly the targeted commit"
     );
 
-    Storage::<Sendable>::delete_loose_commits(&storage, id).await?;
+    Storage::<Sendable>::delete_records(
+        &storage,
+        id,
+        Set::from_iter([CommitId::new([1u8; 32]), CommitId::new([2u8; 32])]),
+        Set::new(),
+    )
+    .await?;
+    assert!(load_commits(&storage, id).await?.is_empty());
     assert!(
-        Storage::<Sendable>::load_loose_commits(&storage, id)
-            .await?
-            .is_empty()
+        Storage::<Sendable>::contains_sedimentree_id(&storage, id).await?,
+        "delete_records must leave the tree registered"
     );
 
-    Storage::<Sendable>::delete_sedimentree_id(&storage, id).await?;
+    let commit = seal_commit(&signer, id, CommitId::new([3u8; 32]), vec![3; 16]).await;
+    save_commit(&storage, id, commit).await?;
+    Storage::<Sendable>::delete_sedimentree(&storage, id).await?;
+    assert!(load_commits(&storage, id).await?.is_empty());
     assert!(!Storage::<Sendable>::contains_sedimentree_id(&storage, id).await?);
 
     Ok(())
@@ -360,7 +437,7 @@ async fn large_blob_externalized_and_roundtrips() -> testresult::TestResult {
     {
         let storage = RedbStorage::with_inline_threshold(dir.path(), 64)?;
         let verified = seal_commit(&signer, id, head, big_blob.clone()).await;
-        Storage::<Sendable>::save_loose_commit(&storage, id, verified).await?;
+        save_commit(&storage, id, verified).await?;
     }
 
     let files = blob_files(dir.path());
@@ -374,7 +451,7 @@ async fn large_blob_externalized_and_roundtrips() -> testresult::TestResult {
     // Reload through a fresh handle (and the *default* threshold: reads
     // dispatch on the stored tag, not the configured threshold).
     let reopened = RedbStorage::new(dir.path())?;
-    let loaded = Storage::<Sendable>::load_loose_commit(&reopened, id, head)
+    let loaded = load_commit(&reopened, id, head)
         .await?
         .ok_or("commit must be loadable")?;
     assert_eq!(
@@ -383,7 +460,7 @@ async fn large_blob_externalized_and_roundtrips() -> testresult::TestResult {
         "blob must round-trip byte-identically through the external file"
     );
 
-    let bulk = Storage::<Sendable>::load_loose_commits(&reopened, id).await?;
+    let bulk = load_commits(&reopened, id).await?;
     assert_eq!(bulk.len(), 1);
     assert_eq!(bulk[0].blob().contents(), &big_blob);
 
@@ -399,7 +476,7 @@ async fn small_blob_stays_inline() -> testresult::TestResult {
     let id = SedimentreeId::new([0x8A; 32]);
 
     let verified = seal_commit(&signer, id, CommitId::new([0x01; 32]), vec![7; 256]).await;
-    Storage::<Sendable>::save_loose_commit(&storage, id, verified).await?;
+    save_commit(&storage, id, verified).await?;
 
     assert!(
         blob_files(dir.path()).is_empty(),
@@ -421,7 +498,7 @@ async fn identical_large_blobs_deduplicate() -> testresult::TestResult {
     let shared_blob = vec![0xEE; 512];
     for i in 0..2u8 {
         let verified = seal_commit(&signer, id, CommitId::new([i; 32]), shared_blob.clone()).await;
-        Storage::<Sendable>::save_loose_commit(&storage, id, verified).await?;
+        save_commit(&storage, id, verified).await?;
     }
 
     assert_eq!(
@@ -430,7 +507,7 @@ async fn identical_large_blobs_deduplicate() -> testresult::TestResult {
         "identical blobs must share one content-addressed file"
     );
 
-    let loaded = Storage::<Sendable>::load_loose_commits(&storage, id).await?;
+    let loaded = load_commits(&storage, id).await?;
     assert_eq!(loaded.len(), 2, "both commits must load");
     for vm in &loaded {
         assert_eq!(vm.blob().contents(), &shared_blob);
@@ -455,16 +532,14 @@ async fn deleted_record_orphans_blob_file_and_resave_adopts_it() -> testresult::
 
     let make = || seal_commit(&signer, id, head, blob.clone());
 
-    Storage::<Sendable>::save_loose_commit(&storage, id, make().await).await?;
+    save_commit(&storage, id, make().await).await?;
     assert_eq!(blob_files(dir.path()).len(), 1);
 
     // Delete the record: the external file becomes an orphan (kept — it
     // could be shared by other records).
-    Storage::<Sendable>::delete_loose_commit(&storage, id, head).await?;
+    Storage::<Sendable>::delete_records(&storage, id, Set::from_iter([head]), Set::new()).await?;
     assert!(
-        Storage::<Sendable>::load_loose_commit(&storage, id, head)
-            .await?
-            .is_none(),
+        load_commit(&storage, id, head).await?.is_none(),
         "the record must be gone after delete"
     );
     assert_eq!(
@@ -474,14 +549,14 @@ async fn deleted_record_orphans_blob_file_and_resave_adopts_it() -> testresult::
     );
 
     // A later save of the same content adopts the orphan: no second file.
-    Storage::<Sendable>::save_loose_commit(&storage, id, make().await).await?;
+    save_commit(&storage, id, make().await).await?;
     assert_eq!(
         blob_files(dir.path()).len(),
         1,
         "re-saving identical content must adopt the orphaned file, not duplicate it"
     );
 
-    let restored = Storage::<Sendable>::load_loose_commit(&storage, id, head)
+    let restored = load_commit(&storage, id, head)
         .await?
         .ok_or("commit must be loadable after re-save")?;
     assert_eq!(
@@ -493,7 +568,7 @@ async fn deleted_record_orphans_blob_file_and_resave_adopts_it() -> testresult::
     Ok(())
 }
 
-/// Large blobs flow through `save_batch` too: files written before the
+/// Large blobs flow through multi-record saves too: files written before the
 /// transaction commits, and the batch loads back complete.
 #[tokio::test]
 async fn batch_with_large_blobs_roundtrips() -> testresult::TestResult {
@@ -509,7 +584,7 @@ async fn batch_with_large_blobs_roundtrips() -> testresult::TestResult {
         commits.push(seal_commit(&signer, id, CommitId::new([i; 32]), vec![i; size]).await);
     }
 
-    let saved = Storage::<Sendable>::save_batch(&storage, id, commits, Vec::new()).await?;
+    let saved = Storage::<Sendable>::save_records(&storage, id, commits, Vec::new()).await?;
     assert_eq!(saved, 5);
 
     assert_eq!(
@@ -518,14 +593,14 @@ async fn batch_with_large_blobs_roundtrips() -> testresult::TestResult {
         "the two over-threshold blobs must be external"
     );
 
-    let loaded = Storage::<Sendable>::load_loose_commits(&storage, id).await?;
+    let loaded = load_commits(&storage, id).await?;
     assert_eq!(loaded.len(), 5, "all batch items must load");
 
     Ok(())
 }
 
 /// Fragments round-trip with content through their own table: bulk load,
-/// point read, and id listing — byte-identical signed bytes and blob.
+/// point read, and header load — byte-identical signed bytes and blob.
 #[tokio::test]
 async fn save_load_fragment_roundtrip() -> testresult::TestResult {
     let dir = tempfile::tempdir()?;
@@ -538,21 +613,26 @@ async fn save_load_fragment_roundtrip() -> testresult::TestResult {
     let original_signed = verified.signed().as_bytes().to_vec();
     let original_blob = verified.blob().contents().clone();
 
-    Storage::<Sendable>::save_fragment(&storage, id, verified).await?;
+    save_fragment(&storage, id, verified).await?;
 
-    let all = Storage::<Sendable>::load_fragments(&storage, id).await?;
+    let all = load_fragments(&storage, id).await?;
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].signed().as_bytes(), &original_signed[..]);
     assert_eq!(all[0].blob().contents(), &original_blob);
 
-    let one = Storage::<Sendable>::load_fragment(&storage, id, head)
+    let one = load_fragment(&storage, id, head)
         .await?
         .ok_or("fragment must be loadable by head")?;
     assert_eq!(one.signed().as_bytes(), &original_signed[..]);
 
-    let listed = Storage::<Sendable>::list_fragment_ids(&storage, id).await?;
-    assert_eq!(listed.len(), 1);
-    assert!(listed.contains(&head), "listed ids must include the head");
+    let headers = Storage::<Sendable>::load_all_record_headers(&storage, id).await?;
+    assert!(headers.commits().is_empty());
+    assert_eq!(headers.fragments().len(), 1);
+    assert_eq!(
+        headers.fragments()[0].head(),
+        head,
+        "headers must include the head"
+    );
 
     Ok(())
 }
@@ -568,15 +648,21 @@ async fn fragment_deletes_remove_exactly_targets() -> testresult::TestResult {
 
     for i in 0..3u8 {
         let f = seal_fragment(&signer, id, CommitId::new([i; 32]), vec![i; 16]).await;
-        Storage::<Sendable>::save_fragment(&storage, id, f).await?;
+        save_fragment(&storage, id, f).await?;
     }
     // A commit under the same tree id must survive all fragment deletes.
     let commit_head = CommitId::new([0x0C; 32]);
     let commit = seal_commit(&signer, id, commit_head, vec![9; 16]).await;
-    Storage::<Sendable>::save_loose_commit(&storage, id, commit).await?;
+    save_commit(&storage, id, commit).await?;
 
-    Storage::<Sendable>::delete_fragment(&storage, id, CommitId::new([1u8; 32])).await?;
-    let remaining: BTreeSet<_> = Storage::<Sendable>::load_fragments(&storage, id)
+    Storage::<Sendable>::delete_records(
+        &storage,
+        id,
+        Set::new(),
+        Set::from_iter([CommitId::new([1u8; 32])]),
+    )
+    .await?;
+    let remaining: BTreeSet<_> = load_fragments(&storage, id)
         .await?
         .iter()
         .map(|v| v.payload().head())
@@ -584,18 +670,22 @@ async fn fragment_deletes_remove_exactly_targets() -> testresult::TestResult {
     assert_eq!(
         remaining,
         BTreeSet::from([CommitId::new([0u8; 32]), CommitId::new([2u8; 32])]),
-        "delete_fragment must remove exactly the targeted fragment"
+        "delete_records must remove exactly the targeted fragment"
     );
 
-    Storage::<Sendable>::delete_fragments(&storage, id).await?;
+    Storage::<Sendable>::delete_records(
+        &storage,
+        id,
+        Set::new(),
+        Set::from_iter([CommitId::new([0u8; 32]), CommitId::new([2u8; 32])]),
+    )
+    .await?;
     assert!(
-        Storage::<Sendable>::load_fragments(&storage, id)
-            .await?
-            .is_empty(),
-        "delete_fragments must clear the tree's fragments"
+        load_fragments(&storage, id).await?.is_empty(),
+        "delete_records must clear the targeted fragments"
     );
 
-    let commits = Storage::<Sendable>::load_loose_commits(&storage, id).await?;
+    let commits = load_commits(&storage, id).await?;
     assert_eq!(
         commits.len(),
         1,
@@ -620,7 +710,7 @@ async fn large_fragment_blob_externalized_and_roundtrips() -> testresult::TestRe
     {
         let storage = RedbStorage::with_inline_threshold(dir.path(), 64)?;
         let verified = seal_fragment(&signer, id, head, big_blob.clone()).await;
-        Storage::<Sendable>::save_fragment(&storage, id, verified).await?;
+        save_fragment(&storage, id, verified).await?;
     }
 
     let files = blob_files(dir.path());
@@ -632,7 +722,7 @@ async fn large_fragment_blob_externalized_and_roundtrips() -> testresult::TestRe
     );
 
     let reopened = RedbStorage::new(dir.path())?;
-    let loaded = Storage::<Sendable>::load_fragment(&reopened, id, head)
+    let loaded = load_fragment(&reopened, id, head)
         .await?
         .ok_or("fragment must be loadable")?;
     assert_eq!(
@@ -662,14 +752,14 @@ async fn concurrent_saves_through_cloned_handles_all_land() -> testresult::TestR
         let signer = signer.clone();
         handles.push(tokio::spawn(async move {
             let commit = seal_commit(&signer, id, CommitId::new([item; 32]), vec![item; 32]).await;
-            Storage::<Sendable>::save_loose_commit(&storage, id, commit).await
+            save_commit(&storage, id, commit).await
         }));
     }
     for handle in handles {
         handle.await??;
     }
 
-    let loaded = Storage::<Sendable>::load_loose_commits(&storage, id).await?;
+    let loaded = load_commits(&storage, id).await?;
     let heads: BTreeSet<_> = loaded.iter().map(|v| v.payload().head()).collect();
     let expected: BTreeSet<_> = (0..8u8).map(|i| CommitId::new([i; 32])).collect();
     assert_eq!(
@@ -719,10 +809,10 @@ async fn adjacent_tree_ids_do_not_leak() -> testresult::TestResult {
         (above, [0x00u8; 32], 4u8), // first key of `above`'s range
     ] {
         let commit = seal_commit(&signer, tree, CommitId::new(item), vec![fill; 8]).await;
-        Storage::<Sendable>::save_loose_commit(&storage, tree, commit).await?;
+        save_commit(&storage, tree, commit).await?;
     }
 
-    let mid_loaded: BTreeSet<_> = Storage::<Sendable>::load_loose_commits(&storage, mid)
+    let mid_loaded: BTreeSet<_> = load_commits(&storage, mid)
         .await?
         .iter()
         .map(|v| v.payload().head())
@@ -733,11 +823,11 @@ async fn adjacent_tree_ids_do_not_leak() -> testresult::TestResult {
         "mid tree must see exactly its own commits — no bleed from key-adjacent trees"
     );
 
-    let below_loaded = Storage::<Sendable>::load_loose_commits(&storage, below).await?;
+    let below_loaded = load_commits(&storage, below).await?;
     assert_eq!(below_loaded.len(), 1);
     assert_eq!(below_loaded[0].blob().contents(), &vec![1u8; 8]);
 
-    let above_loaded = Storage::<Sendable>::load_loose_commits(&storage, above).await?;
+    let above_loaded = load_commits(&storage, above).await?;
     assert_eq!(above_loaded.len(), 1);
     assert_eq!(above_loaded[0].blob().contents(), &vec![4u8; 8]);
 
@@ -765,14 +855,14 @@ async fn default_threshold_boundary_dispatch() -> testresult::TestResult {
     let external_head = CommitId::new([0x02; 32]);
 
     let inline_commit = seal_commit(&signer, id, inline_head, at_threshold.clone()).await;
-    Storage::<Sendable>::save_loose_commit(&storage, id, inline_commit).await?;
+    save_commit(&storage, id, inline_commit).await?;
     assert!(
         blob_files(dir.path()).is_empty(),
         "a blob of exactly the threshold size must stay inline"
     );
 
     let external_commit = seal_commit(&signer, id, external_head, over_threshold.clone()).await;
-    Storage::<Sendable>::save_loose_commit(&storage, id, external_commit).await?;
+    save_commit(&storage, id, external_commit).await?;
     assert_eq!(
         blob_files(dir.path()).len(),
         1,
@@ -780,12 +870,12 @@ async fn default_threshold_boundary_dispatch() -> testresult::TestResult {
     );
 
     // Both shapes round-trip byte-identically.
-    let inline_loaded = Storage::<Sendable>::load_loose_commit(&storage, id, inline_head)
+    let inline_loaded = load_commit(&storage, id, inline_head)
         .await?
         .ok_or("inline commit must load")?;
     assert_eq!(inline_loaded.blob().contents(), &at_threshold);
 
-    let external_loaded = Storage::<Sendable>::load_loose_commit(&storage, id, external_head)
+    let external_loaded = load_commit(&storage, id, external_head)
         .await?
         .ok_or("external commit must load")?;
     assert_eq!(external_loaded.blob().contents(), &over_threshold);
@@ -795,8 +885,8 @@ async fn default_threshold_boundary_dispatch() -> testresult::TestResult {
 
 /// Byzantine equivocation: two payloads sharing one `CommitId` (different
 /// parents/blob ⇒ different content digest) coexist as distinct keys —
-/// the digest suffix in the composite key keeps both. Bulk loads return
-/// both; a point read resolves to one of them.
+/// the digest suffix in the composite key keeps both. Bulk loads and
+/// by-id loads return both.
 ///
 /// Note this deliberately diverges from the filesystem backend, which
 /// returns a single (readdir-order) pair per commit id — see
@@ -814,10 +904,10 @@ async fn equivocating_commits_coexist() -> testresult::TestResult {
     let first = seal_commit(&signer, id, head, blob_a.clone()).await;
     let second = seal_commit(&signer, id, head, blob_b.clone()).await;
 
-    Storage::<Sendable>::save_loose_commit(&storage, id, first).await?;
-    Storage::<Sendable>::save_loose_commit(&storage, id, second).await?;
+    save_commit(&storage, id, first).await?;
+    save_commit(&storage, id, second).await?;
 
-    let loaded = Storage::<Sendable>::load_loose_commits(&storage, id).await?;
+    let loaded = load_commits(&storage, id).await?;
     assert_eq!(
         loaded.len(),
         2,
@@ -830,23 +920,27 @@ async fn equivocating_commits_coexist() -> testresult::TestResult {
         "both equivocating payloads must be retrievable"
     );
 
-    let point = Storage::<Sendable>::load_loose_commit(&storage, id, head)
-        .await?
-        .ok_or("point read must resolve to one of the equivocating payloads")?;
-    assert!(
-        point.blob().contents() == &blob_a || point.blob().contents() == &blob_b,
-        "point read must return one of the stored payloads"
+    let (by_id, _) =
+        Storage::<Sendable>::load_records(&storage, id, Set::from_iter([head]), Set::new())
+            .await?
+            .into_parts();
+    let by_id_blobs: BTreeSet<_> = by_id.iter().map(|v| v.blob().contents().clone()).collect();
+    assert_eq!(
+        by_id_blobs,
+        BTreeSet::from([blob_a, blob_b]),
+        "a by-id load must return every equivocating payload stored under the id"
     );
 
     Ok(())
 }
 
-/// Cross-backend `Storage` contract: persisting any item registers its
-/// sedimentree id — including across a reopen (the registration is part of
-/// the same transaction as the item).
+/// Cross-backend `Storage` contract: every `save_records` shape registers
+/// its sedimentree id — including across a reopen (the registration is part
+/// of the same transaction as the records). Covers both write paths: a lone
+/// commit or fragment rides the group-commit writer; empty and multi-record
+/// saves take their own transaction.
 #[tokio::test]
 async fn saves_register_tree_id_conformance() -> testresult::TestResult {
-    use sedimentree_core::fragment::Fragment;
     use subduction_core::storage::conformance;
 
     let dir = tempfile::tempdir()?;
@@ -855,7 +949,13 @@ async fn saves_register_tree_id_conformance() -> testresult::TestResult {
 
     let commit_tree = SedimentreeId::new([0x70; 32]);
     let commit = seal_commit(&signer, commit_tree, CommitId::new([0x10; 32]), vec![1; 16]).await;
-    conformance::assert_commit_save_registers_tree_id::<Sendable, _>(&storage, commit).await;
+    conformance::assert_save_registers_tree_id::<Sendable, _>(
+        &storage,
+        commit_tree,
+        vec![commit],
+        Vec::new(),
+    )
+    .await;
 
     let fragment_tree = SedimentreeId::new([0x71; 32]);
     let fragment: VerifiedMeta<Fragment> = VerifiedMeta::seal::<Sendable, _>(
@@ -869,15 +969,34 @@ async fn saves_register_tree_id_conformance() -> testresult::TestResult {
         VerifiedBlobMeta::new(Blob::new(vec![2; 16])),
     )
     .await?;
-    conformance::assert_fragment_save_registers_tree_id::<Sendable, _>(&storage, fragment).await;
+    conformance::assert_save_registers_tree_id::<Sendable, _>(
+        &storage,
+        fragment_tree,
+        Vec::new(),
+        vec![fragment],
+    )
+    .await;
 
     let batch_tree = SedimentreeId::new([0x72; 32]);
-    let batch_commit =
-        seal_commit(&signer, batch_tree, CommitId::new([0x14; 32]), vec![3; 16]).await;
-    conformance::assert_batch_save_registers_tree_id::<Sendable, _>(
+    let batch_commits = vec![
+        seal_commit(&signer, batch_tree, CommitId::new([0x14; 32]), vec![3; 16]).await,
+        seal_commit(&signer, batch_tree, CommitId::new([0x15; 32]), vec![4; 16]).await,
+    ];
+    let batch_fragment =
+        seal_fragment(&signer, batch_tree, CommitId::new([0x16; 32]), vec![5; 16]).await;
+    conformance::assert_save_registers_tree_id::<Sendable, _>(
         &storage,
         batch_tree,
-        vec![batch_commit],
+        batch_commits,
+        vec![batch_fragment],
+    )
+    .await;
+
+    let empty_tree = SedimentreeId::new([0x73; 32]);
+    conformance::assert_save_registers_tree_id::<Sendable, _>(
+        &storage,
+        empty_tree,
+        Vec::new(),
         Vec::new(),
     )
     .await;
@@ -888,6 +1007,7 @@ async fn saves_register_tree_id_conformance() -> testresult::TestResult {
     assert!(Storage::<Sendable>::contains_sedimentree_id(&reopened, commit_tree).await?);
     assert!(Storage::<Sendable>::contains_sedimentree_id(&reopened, fragment_tree).await?);
     assert!(Storage::<Sendable>::contains_sedimentree_id(&reopened, batch_tree).await?);
+    assert!(Storage::<Sendable>::contains_sedimentree_id(&reopened, empty_tree).await?);
 
     Ok(())
 }
@@ -926,9 +1046,7 @@ fn prop_inline_external_dispatch_at_threshold() {
                 let blob = vec![0xAB; blob_len];
 
                 let verified = seal_commit(&signer, id, head, blob.clone()).await;
-                Storage::<Sendable>::save_loose_commit(&storage, id, verified)
-                    .await
-                    .expect("save");
+                save_commit(&storage, id, verified).await.expect("save");
 
                 assert_eq!(
                     blob_files(dir.path()).len(),
@@ -936,7 +1054,7 @@ fn prop_inline_external_dispatch_at_threshold() {
                     "external file iff blob_len ({blob_len}) > threshold ({threshold})"
                 );
 
-                let loaded = Storage::<Sendable>::load_loose_commit(&storage, id, head)
+                let loaded = load_commit(&storage, id, head)
                     .await
                     .expect("load")
                     .expect("present");
@@ -949,11 +1067,11 @@ fn prop_inline_external_dispatch_at_threshold() {
         });
 }
 
-/// Metadata-only loads must return the same payload set as the full loads,
+/// Header loads must return the same payload set as the full loads,
 /// across a mix of inline (small) and external (large) blobs — the contract
 /// the hydration path relies on.
 #[tokio::test]
-async fn metas_match_full_load() -> testresult::TestResult {
+async fn headers_match_full_load() -> testresult::TestResult {
     use subduction_core::storage::conformance;
 
     let dir = tempfile::tempdir()?;
@@ -966,30 +1084,65 @@ async fn metas_match_full_load() -> testresult::TestResult {
     for i in 0..6u8 {
         let size = if i % 2 == 0 { 32 } else { 512 };
         let commit = seal_commit(&signer, id, CommitId::new([i; 32]), vec![i; size]).await;
-        Storage::<Sendable>::save_loose_commit(&storage, id, commit).await?;
+        save_commit(&storage, id, commit).await?;
     }
     // Mix of inline and external fragments.
     for i in 0..4u8 {
         let size = if i % 2 == 0 { 16 } else { 768 };
         let f = seal_fragment(&signer, id, CommitId::new([0xB0 + i; 32]), vec![i; size]).await;
-        Storage::<Sendable>::save_fragment(&storage, id, f).await?;
+        save_fragment(&storage, id, f).await?;
     }
 
-    conformance::assert_metas_match_full_load::<Sendable, _>(&storage, id).await;
+    conformance::assert_headers_match_full_load::<Sendable, _>(&storage, id).await;
+
+    Ok(())
+}
+
+/// Cross-backend `Storage` contract for by-id loads and deletes, over a mix
+/// of inline and external commits and fragments plus an equivocating commit
+/// id (so `delete_records` must remove every payload stored under it).
+#[tokio::test]
+async fn records_by_id_conformance() -> testresult::TestResult {
+    use subduction_core::storage::conformance;
+
+    let dir = tempfile::tempdir()?;
+    // 64 B threshold so the large items spill to external files.
+    let storage = RedbStorage::with_inline_threshold(dir.path(), 64)?;
+    let signer = test_signer();
+    let id = SedimentreeId::new([0x9B; 32]);
+
+    let mut commits = Vec::new();
+    for i in 0..4u8 {
+        let size = if i % 2 == 0 { 32 } else { 512 };
+        commits.push(seal_commit(&signer, id, CommitId::new([i; 32]), vec![i; size]).await);
+    }
+    // Equivocation: a second payload under commit id 0.
+    commits.push(seal_commit(&signer, id, CommitId::new([0; 32]), vec![0xEE; 300]).await);
+
+    let mut fragments = Vec::new();
+    for i in 0..2u8 {
+        let size = if i % 2 == 0 { 16 } else { 768 };
+        fragments
+            .push(seal_fragment(&signer, id, CommitId::new([0xC0 + i; 32]), vec![i; size]).await);
+    }
+
+    Storage::<Sendable>::save_records(&storage, id, commits, fragments).await?;
+
+    conformance::assert_records_by_id::<Sendable, _>(&storage, id, CommitId::new([0xDD; 32])).await;
 
     Ok(())
 }
 
 /// Representative parity for an equivocating id that *straddles* the inline
 /// threshold: two payloads share one `CommitId`, one blob inline and one
-/// external. The full load (`load_loose_commits`) and the metadata-only load
-/// (`load_loose_commit_metas`) must resolve to the *same* first-wins
+/// external. The full load (`load_all_records`) and the header load
+/// (`load_all_record_headers`) must resolve to the *same* first-wins
 /// representative — both in content-digest (composite-key) order — so a
 /// hydrating caller can't pick different winners from the two paths.
 ///
 /// The shared head is chosen so the inline payload has the *higher* content
 /// digest; an inline-before-external ordering in the full load would then
-/// pick the inline payload while the key-ordered metas load picks the
+/// pick the inline payload while the key-ordered header load picks the
 /// external one, diverging. Regression guard for that ordering bug (the full
 /// load now also returns in composite-key order).
 #[tokio::test]
@@ -1022,15 +1175,15 @@ async fn equivocating_straddle_resolves_same_representative() -> testresult::Tes
 
     let dir = tempfile::tempdir()?;
     let storage = RedbStorage::with_inline_threshold(dir.path(), 64)?;
-    Storage::<Sendable>::save_loose_commit(&storage, id, small).await?;
-    Storage::<Sendable>::save_loose_commit(&storage, id, large).await?;
+    save_commit(&storage, id, small).await?;
+    save_commit(&storage, id, large).await?;
 
-    let full = Storage::<Sendable>::load_loose_commits(&storage, id).await?;
+    let full = load_commits(&storage, id).await?;
     assert_eq!(full.len(), 2, "equivocating payloads must coexist");
 
     // Strengthened conformance compares first-wins representatives, so this
     // fails if the two load paths disagree on the straddling id.
-    conformance::assert_metas_match_full_load::<Sendable, _>(&storage, id).await;
+    conformance::assert_headers_match_full_load::<Sendable, _>(&storage, id).await;
 
     Ok(())
 }

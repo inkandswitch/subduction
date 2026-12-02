@@ -16,6 +16,7 @@ use future_form::Sendable;
 use redb::TableDefinition;
 use sedimentree_core::{
     blob::{Blob, verified::VerifiedBlobMeta},
+    collections::Set,
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
 };
@@ -39,6 +40,36 @@ async fn seal_commit(
     VerifiedMeta::seal::<Sendable, _>(signer, (id, head, BTreeSet::new()), verified_blob)
         .await
         .expect("valid metadata")
+}
+
+async fn save_commit(
+    storage: &RedbStorage,
+    id: SedimentreeId,
+    commit: VerifiedMeta<LooseCommit>,
+) -> Result<usize, RedbStorageError> {
+    Storage::<Sendable>::save_records(storage, id, vec![commit], Vec::new()).await
+}
+
+async fn load_commits(
+    storage: &RedbStorage,
+    id: SedimentreeId,
+) -> Result<Vec<VerifiedMeta<LooseCommit>>, RedbStorageError> {
+    Ok(Storage::<Sendable>::load_all_records(storage, id)
+        .await?
+        .into_parts()
+        .0)
+}
+
+async fn load_commit(
+    storage: &RedbStorage,
+    id: SedimentreeId,
+    head: CommitId,
+) -> Result<Option<VerifiedMeta<LooseCommit>>, RedbStorageError> {
+    let (commits, _) =
+        Storage::<Sendable>::load_records(storage, id, Set::from_iter([head]), Set::new())
+            .await?
+            .into_parts();
+    Ok(commits.into_iter().next())
 }
 
 /// Recursively collect every external blob file under the `blobs/` dir.
@@ -76,7 +107,7 @@ async fn malformed_compound_values_are_skipped() -> testresult::TestResult {
     {
         let storage = RedbStorage::new(dir.path())?;
         let good = seal_commit(&signer, id, good_head, vec![5; 32]).await;
-        Storage::<Sendable>::save_loose_commit(&storage, id, good).await?;
+        save_commit(&storage, id, good).await?;
     }
 
     // Inject garbage values directly into the commits table under the same
@@ -109,22 +140,22 @@ async fn malformed_compound_values_are_skipped() -> testresult::TestResult {
     let storage = RedbStorage::new(dir.path())?;
 
     // Bulk load: exactly the good commit survives, no error.
-    let loaded = Storage::<Sendable>::load_loose_commits(&storage, id).await?;
+    let loaded = load_commits(&storage, id).await?;
     assert_eq!(loaded.len(), 1, "only the intact record must load");
     assert_eq!(loaded[0].payload().head(), good_head);
 
-    // Point reads of the corrupt ids: None, not an error.
+    // By-id reads of the corrupt ids: absent, not an error.
     assert!(
-        Storage::<Sendable>::load_loose_commit(&storage, id, CommitId::new([0x02; 32]))
+        load_commit(&storage, id, CommitId::new([0x02; 32]))
             .await?
             .is_none(),
-        "a corrupt record must point-read as absent"
+        "a corrupt record must read by id as absent"
     );
     assert!(
-        Storage::<Sendable>::load_loose_commit(&storage, id, CommitId::new([0x03; 32]))
+        load_commit(&storage, id, CommitId::new([0x03; 32]))
             .await?
             .is_none(),
-        "a truncated record must point-read as absent"
+        "a truncated record must read by id as absent"
     );
 
     Ok(())
@@ -145,7 +176,7 @@ async fn missing_external_blob_skipped_then_healed_on_resave() -> testresult::Te
 
     let make = || seal_commit(&signer, id, head, blob.clone());
 
-    Storage::<Sendable>::save_loose_commit(&storage, id, make().await).await?;
+    save_commit(&storage, id, make().await).await?;
 
     let files = blob_files(dir.path());
     assert_eq!(files.len(), 1, "expected exactly one external blob file");
@@ -153,30 +184,26 @@ async fn missing_external_blob_skipped_then_healed_on_resave() -> testresult::Te
 
     // The orphaned record is skipped on load (bulk and point), not an error.
     assert!(
-        Storage::<Sendable>::load_loose_commits(&storage, id)
-            .await?
-            .is_empty(),
+        load_commits(&storage, id).await?.is_empty(),
         "a record whose external blob is missing must be skipped on load"
     );
     assert!(
-        Storage::<Sendable>::load_loose_commit(&storage, id, head)
-            .await?
-            .is_none(),
-        "a record whose external blob is missing must point-read as absent"
+        load_commit(&storage, id, head).await?.is_none(),
+        "a record whose external blob is missing must read by id as absent"
     );
     // Item-set parity: the metadata-only load must skip it too (its external
     // `stat` finds the file absent), so hydration sees the same items.
     assert!(
-        Storage::<Sendable>::load_loose_commit_metas(&storage, id)
+        Storage::<Sendable>::load_all_record_headers(&storage, id)
             .await?
             .is_empty(),
         "metadata-only load must skip a record whose external blob is missing"
     );
 
     // Re-saving the same content restores the file...
-    Storage::<Sendable>::save_loose_commit(&storage, id, make().await).await?;
+    save_commit(&storage, id, make().await).await?;
 
-    let healed = Storage::<Sendable>::load_loose_commit(&storage, id, head)
+    let healed = load_commit(&storage, id, head)
         .await?
         .ok_or("commit must be loadable after re-save")?;
     assert_eq!(
@@ -203,7 +230,7 @@ async fn truncated_external_blob_skipped_then_healed_on_resave() -> testresult::
 
     let make = || seal_commit(&signer, id, head, blob.clone());
 
-    Storage::<Sendable>::save_loose_commit(&storage, id, make().await).await?;
+    save_commit(&storage, id, make().await).await?;
 
     // Simulate the crash artifact: the file exists but holds half the bytes.
     let files = blob_files(dir.path());
@@ -211,24 +238,22 @@ async fn truncated_external_blob_skipped_then_healed_on_resave() -> testresult::
     std::fs::write(&files[0], &blob[..150])?;
 
     assert!(
-        Storage::<Sendable>::load_loose_commits(&storage, id)
-            .await?
-            .is_empty(),
+        load_commits(&storage, id).await?.is_empty(),
         "a record whose external blob is truncated must be skipped on load"
     );
     // Item-set parity: the metadata-only load `stat`s the file, sees the size
     // mismatch, and skips it too — same items as the full load.
     assert!(
-        Storage::<Sendable>::load_loose_commit_metas(&storage, id)
+        Storage::<Sendable>::load_all_record_headers(&storage, id)
             .await?
             .is_empty(),
         "metadata-only load must skip a record whose external blob is size-mismatched"
     );
 
     // Re-save: the size-mismatch CAS rewrites the file instead of skipping.
-    Storage::<Sendable>::save_loose_commit(&storage, id, make().await).await?;
+    save_commit(&storage, id, make().await).await?;
 
-    let healed = Storage::<Sendable>::load_loose_commit(&storage, id, head)
+    let healed = load_commit(&storage, id, head)
         .await?
         .ok_or("commit must be loadable after re-save")?;
     assert_eq!(
@@ -259,7 +284,7 @@ async fn second_live_instance_is_rejected() -> testresult::TestResult {
     let signer = test_signer();
     let id = SedimentreeId::new([0x93; 32]);
     let commit = seal_commit(&signer, id, CommitId::new([0x01; 32]), vec![1; 8]).await;
-    Storage::<Sendable>::save_loose_commit(&first, id, commit).await?;
+    save_commit(&first, id, commit).await?;
 
     // ...and once it drops, the root opens fine again.
     drop(first);
@@ -289,8 +314,25 @@ async fn failed_external_blob_save_does_not_register_tree_id() -> testresult::Te
 
     // Over-threshold blob ⇒ the save must stage an external file ⇒ fails.
     let commit = seal_commit(&signer, id, CommitId::new([0x01; 32]), vec![7; 300]).await;
-    conformance::assert_failed_commit_save_does_not_register_tree_id::<Sendable, _>(
-        &storage, commit,
+    conformance::assert_failed_save_does_not_register_tree_id::<Sendable, _>(
+        &storage,
+        id,
+        vec![commit],
+        Vec::new(),
+    )
+    .await;
+
+    // The multi-record path (its own transaction, not the group-commit
+    // writer) must not register on failure either.
+    let batch = vec![
+        seal_commit(&signer, id, CommitId::new([0x02; 32]), vec![8; 300]).await,
+        seal_commit(&signer, id, CommitId::new([0x03; 32]), vec![9; 16]).await,
+    ];
+    conformance::assert_failed_save_does_not_register_tree_id::<Sendable, _>(
+        &storage,
+        id,
+        batch,
+        Vec::new(),
     )
     .await;
 
@@ -315,7 +357,7 @@ async fn external_blob_write_failure_reports_operation_and_path() -> testresult:
 
     // Over-threshold blob ⇒ the save must stage an external file ⇒ fails.
     let commit = seal_commit(&signer, id, CommitId::new([0x01; 32]), vec![7; 300]).await;
-    let result = Storage::<Sendable>::save_loose_commit(&storage, id, commit).await;
+    let result = save_commit(&storage, id, commit).await;
 
     let Some(RedbStorageError::File(file_err)) = result.as_ref().err() else {
         return Err(format!("expected a typed File error, got {result:?}").into());

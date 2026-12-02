@@ -389,40 +389,28 @@ pub fn set_sedimentree_cache_resident(count: usize) {
     metrics::gauge!(names::SEDIMENTREE_CACHE_RESIDENT).set(count as f64);
 }
 
-/// Record a loose-commit write operation (one per `save_loose_commit`).
-#[inline]
-pub fn storage_commit_written() {
-    metrics::counter!(names::STORAGE_COMMITS_WRITTEN_TOTAL).increment(1);
-}
-
-/// Record `n` loose-commit write operations (batch save).
+/// Record `n` loose commits written.
 #[inline]
 pub fn storage_commits_written(n: u64) {
     metrics::counter!(names::STORAGE_COMMITS_WRITTEN_TOTAL).increment(n);
 }
 
-/// Record a fragment write operation (one per `save_fragment`).
-#[inline]
-pub fn storage_fragment_written() {
-    metrics::counter!(names::STORAGE_FRAGMENTS_WRITTEN_TOTAL).increment(1);
-}
-
-/// Record `n` fragment write operations (batch save).
+/// Record `n` fragments written.
 #[inline]
 pub fn storage_fragments_written(n: u64) {
     metrics::counter!(names::STORAGE_FRAGMENTS_WRITTEN_TOTAL).increment(n);
 }
 
-/// Record a loose-commit delete operation.
+/// Record `n` loose commits deleted (by requested id).
 #[inline]
-pub fn storage_commit_deleted() {
-    metrics::counter!(names::STORAGE_COMMITS_DELETED_TOTAL).increment(1);
+pub fn storage_commits_deleted(n: u64) {
+    metrics::counter!(names::STORAGE_COMMITS_DELETED_TOTAL).increment(n);
 }
 
-/// Record a fragment delete operation.
+/// Record `n` fragments deleted (by requested head).
 #[inline]
-pub fn storage_fragment_deleted() {
-    metrics::counter!(names::STORAGE_FRAGMENTS_DELETED_TOTAL).increment(1);
+pub fn storage_fragments_deleted(n: u64) {
+    metrics::counter!(names::STORAGE_FRAGMENTS_DELETED_TOTAL).increment(n);
 }
 
 /// Record the duration of a storage operation.
