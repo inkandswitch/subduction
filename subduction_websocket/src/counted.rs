@@ -33,11 +33,10 @@
 //! upgraded, which is the large general limit. Before the peer has
 //! authenticated, that lets anyone make the server buffer that much per
 //! connection. [`Counted::with_handshake_budget`] caps the bytes read until
-//! the handshake completes; going over fails the read. Passing the stream's
-//! progress handle to
-//! [`WebSocket::new_with_keepalive`](crate::websocket::WebSocket::new_with_keepalive)
-//! (which happens once the handshake succeeds) lifts the cap; without a
-//! keepalive, call [`InboundProgress::end_handshake`].
+//! the handshake completes; going over fails the read. Both `WebSocket`
+//! constructors take the stream's progress handle and lift the cap, and
+//! both are called once the handshake succeeds, so a connection cannot keep
+//! the cap by mistake.
 //!
 //! Use it on the accepting side. A client cannot send anything further until
 //! it has our handshake response, so nothing it sends after authenticating
@@ -162,9 +161,8 @@ impl InboundProgress {
 
     /// Lift the stream's handshake budget, if it has one. Idempotent.
     ///
-    /// [`WebSocket::new_with_keepalive`](crate::websocket::WebSocket::new_with_keepalive)
-    /// calls this; call it directly only for a connection built without one.
-    pub fn end_handshake(&self) {
+    /// Both `WebSocket` constructors call this.
+    pub(crate) fn end_handshake(&self) {
         self.0.budget_left.store(UNLIMITED, Ordering::Release);
     }
 
