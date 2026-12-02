@@ -398,3 +398,60 @@ async fn first_frame_pipelined_with_request_is_not_lost() {
         .expect("frame");
     assert_eq!(got, Message::Binary(payload.as_slice().into()));
 }
+
+/// Before the handshake lifts it, the upgraded stream caps what the peer may
+/// send at the handshake budget. A frame declared at 1 MiB fails the read once
+/// the budget has arrived, instead of being buffered under the configured
+/// message limit while the server waits for the rest.
+#[tokio::test]
+async fn unauthenticated_upload_is_cut_off_at_the_handshake_budget() {
+    use subduction_websocket::counted::{HANDSHAKE_READ_BUDGET, HandshakeBudgetExceeded};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (addr, mut accepted) = serve(WebSocketConfig::default()).await;
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+
+    let req = format!(
+        "GET /ws HTTP/1.1\r\nHost: {addr}\r\n{GATE_HEADER}: 1\r\n\
+         Connection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    tcp.write_all(req.as_bytes()).await.expect("write request");
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(tcp.read_u8().await.expect("read response"));
+    }
+
+    // One masked binary frame (zero key) declaring 1 MiB, then twice the
+    // budget of its payload. Writes may fail once the server hangs up.
+    let declared: u64 = 1 << 20;
+    let mut header = vec![0x82, 0x80 | 127];
+    header.extend_from_slice(&declared.to_be_bytes());
+    header.extend_from_slice(&[0; 4]);
+    let writer = tokio::spawn(async move {
+        let chunk = vec![0u8; 16 * 1024];
+        let mut sent = 0u64;
+        let mut open = tcp.write_all(&header).await.is_ok();
+        while open && sent < 2 * HANDSHAKE_READ_BUDGET {
+            open = tcp.write_all(&chunk).await.is_ok();
+            sent += chunk.len() as u64;
+        }
+        tcp
+    });
+
+    let mut server = accepted.recv().await.expect("server side of the upgrade");
+    let read = tokio::time::timeout(Duration::from_secs(5), server.next())
+        .await
+        .expect("the read fails at the budget instead of waiting for the frame")
+        .expect("an item");
+    let budget_hit = matches!(
+        &read,
+        Err(tungstenite::Error::Io(err))
+            if err
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<HandshakeBudgetExceeded>())
+                .is_some()
+    );
+    assert!(budget_hit, "expected the budget's I/O error, got {read:?}");
+    drop(writer.await);
+}
