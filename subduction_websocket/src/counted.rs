@@ -360,14 +360,15 @@ mod tests {
         let mut buf = [0u8; 4];
 
         assert_eq!(stream.read(&mut buf).await?, 4, "within the budget");
-        let err = stream
-            .read(&mut buf)
-            .await
-            .expect_err("the second read takes it to 8 of 6");
+        let err = match stream.read(&mut buf).await {
+            Ok(n) => return Err(format!("read {n} bytes past the budget").into()),
+            Err(err) => err,
+        };
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(
             err.get_ref()
-                .is_some_and(|e| e.is::<super::HandshakeBudgetExceeded>()),
+                .and_then(|e| e.downcast_ref::<super::HandshakeBudgetExceeded>())
+                .is_some(),
             "{err:?}"
         );
         Ok(())
