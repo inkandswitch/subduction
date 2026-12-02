@@ -14,9 +14,7 @@ use sedimentree_core::{
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
 };
-use subduction_core::storage::traits::{
-    RecordHeaders, Records, Storage, load_all_record_headers_via_full,
-};
+use subduction_core::storage::traits::{RecordHeaders, Records, Storage};
 use subduction_crypto::{
     signed::Signed,
     verified_meta::{BlobMismatch, VerifiedMeta},
@@ -213,9 +211,6 @@ impl Storage<Local> for JsStorage {
         id: SedimentreeId,
     ) -> LocalBoxFuture<'_, Result<RecordHeaders, Self::Error>> {
         Local::from_future(async move {
-            if !self.has_method("loadAllSigned")? {
-                return load_all_record_headers_via_full(self, id).await;
-            }
             let value = self.call("loadAllSigned", &[id_value(id)]).await?;
             p::record(&value, "loadAllSigned").map_err(JsStorageError::JsError)?;
             let commits = p::field(&value, "commits").map_err(JsStorageError::JsError)?;

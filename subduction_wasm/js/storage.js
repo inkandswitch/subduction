@@ -81,6 +81,11 @@ export function memoryStorage() {
             tree = id(tree);
             return { commits: all(commits, tree).map(output), fragments: all(fragments, tree).map(output) };
         },
+        async loadAllSigned(tree) {
+            tree = id(tree);
+            const signed = r => bytes(r.signed);
+            return { commits: all(commits, tree).map(signed), fragments: all(fragments, tree).map(signed) };
+        },
         async deleteRecords(tree, cs, fs) {
             [tree, cs, fs] = lookup(tree, cs, fs);
             for (const h of cs) commits.delete(key(tree, h));
@@ -192,6 +197,17 @@ export async function indexedDbStorage(factory, name) {
                 const all = storeName => request(tx.objectStore(storeName).index(INDEX).getAll(tree));
                 const [cs, fs] = await Promise.all([all('commits'), all('fragments')]);
                 return { commits: cs.map(output), fragments: fs.map(output) };
+            });
+        },
+        // Rows hold the envelope and the blob together, so this reads the same
+        // rows as `loadAllRecords` and returns only the envelopes.
+        async loadAllSigned(tree) {
+            tree = id(tree);
+            return transaction(STORES, 'readonly', async tx => {
+                const all = storeName => request(tx.objectStore(storeName).index(INDEX).getAll(tree));
+                const [cs, fs] = await Promise.all([all('commits'), all('fragments')]);
+                const signed = r => bytes(r.signed);
+                return { commits: cs.map(signed), fragments: fs.map(signed) };
             });
         },
         async deleteRecords(tree, commits, fragments) {

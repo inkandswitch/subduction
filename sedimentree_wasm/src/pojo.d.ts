@@ -72,11 +72,12 @@ export interface SedimentreeStorage {
     /** Load every record in a sedimentree. If several payloads share one head,
      * return at least one of them. */
     loadAllRecords(id: SedimentreeId): Promise<StoredRecords>;
-    /** Optional: the signed envelopes of every record, without blobs. Lets
-     * hydration skip blob reads. It must describe the same records as
-     * `loadAllRecords`, with the same representatives for duplicate heads.
-     * When absent, Subduction calls `loadAllRecords` and drops the blobs. */
-    loadAllSigned?(id: SedimentreeId): Promise<StoredSigned>;
+    /** The signed envelopes of every record, without blobs: the hydration
+     * read. It must describe the same records as `loadAllRecords`, with the
+     * same representatives for duplicate heads. Stores that keep blobs apart
+     * from envelopes should not read the blobs here; stores that keep them
+     * together can read the same rows and drop the blobs. */
+    loadAllSigned(id: SedimentreeId): Promise<StoredSigned>;
     /** Delete every stored payload for the given heads. Ignore missing heads.
      * The sedimentree stays registered. */
     deleteRecords(id: SedimentreeId, commits: CommitId[], fragments: CommitId[]): Promise<void>;

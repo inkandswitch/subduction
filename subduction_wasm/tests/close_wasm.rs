@@ -23,7 +23,7 @@ export function storage() {
   const s = { reads: 0, released: false, calls: 0,
     loadAllSedimentreeIds: async () => [],
     containsSedimentreeId: async () => false,
-    loadAllRecords: empty, loadRecords: empty,
+    loadAllRecords: empty, loadAllSigned: empty, loadRecords: empty,
   };
   // A complete read-only service for the public constructor. Individual tests
   // replace write hooks where needed; unexpected writes must fail loudly.
