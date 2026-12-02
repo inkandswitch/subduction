@@ -448,14 +448,23 @@ impl<T: AsyncRead + AsyncWrite + Unpin, Async: FutureForm> WebSocket<T, Async> {
     ///
     /// For liveness detection see
     /// [`WebSocket::<T, Sendable>::new_with_keepalive`].
+    ///
+    /// `inbound` is the stream's [`Counted::progress`]. Call this once the
+    /// handshake has succeeded: it lifts the stream's handshake read budget,
+    /// if [`Counted::with_handshake_budget`] set one.
+    ///
+    /// [`Counted::progress`]: crate::counted::Counted::progress
+    /// [`Counted::with_handshake_budget`]: crate::counted::Counted::with_handshake_budget
     pub fn new(
         ws: WebSocketStream<T>,
+        inbound: &InboundProgress,
         peer_id: PeerId,
     ) -> (
         Self,
         impl Future<Output = Result<(), RunError>> + use<T, Async>,
     ) {
         tracing::info!(peer = %peer_id, keepalive = false, "new WebSocket connection");
+        inbound.end_handshake();
         Self::new_inner(ws, peer_id, KeepAliveSignals::new())
     }
 
@@ -1294,7 +1303,8 @@ mod tests {
         let ws = create_mock_websocket_stream().await;
         let peer_id = PeerId::new([99u8; 32]);
 
-        let (websocket, _rx): (WebSocket<_, Sendable>, _) = WebSocket::new(ws, peer_id);
+        let (websocket, _rx): (WebSocket<_, Sendable>, _) =
+            WebSocket::new(ws, &InboundProgress::new(), peer_id);
 
         assert_eq!(websocket.peer_id(), peer_id);
     }
@@ -1304,7 +1314,8 @@ mod tests {
         let ws = create_mock_websocket_stream().await;
         let peer_id = PeerId::new([1u8; 32]);
 
-        let (websocket, _rx): (WebSocket<_, Sendable>, _) = WebSocket::new(ws, peer_id);
+        let (websocket, _rx): (WebSocket<_, Sendable>, _) =
+            WebSocket::new(ws, &InboundProgress::new(), peer_id);
 
         let cloned = websocket.clone();
         assert_eq!(websocket.peer_id(), cloned.peer_id());
@@ -2122,7 +2133,7 @@ mod tests {
     async fn sender_task_injects_ping_on_request() -> TestResult {
         let ws = create_mock_websocket_stream().await;
         let (websocket, sender_task): (WebSocket<_, Sendable>, _) =
-            WebSocket::new(ws, PeerId::new([7u8; 32]));
+            WebSocket::new(ws, &InboundProgress::new(), PeerId::new([7u8; 32]));
 
         let signals = websocket.signals.clone();
         let tx = websocket.outbound_tx.clone();
@@ -2162,7 +2173,7 @@ mod tests {
     async fn sender_task_counts_only_data_writes() -> TestResult {
         let ws = create_mock_websocket_stream().await;
         let (websocket, sender_task): (WebSocket<_, Sendable>, _) =
-            WebSocket::new(ws, PeerId::new([7u8; 32]));
+            WebSocket::new(ws, &InboundProgress::new(), PeerId::new([7u8; 32]));
 
         let progress = websocket.signals.data_write_progress.clone();
         let tx = websocket.outbound_tx.clone();

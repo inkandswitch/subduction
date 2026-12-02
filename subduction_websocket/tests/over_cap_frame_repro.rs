@@ -27,7 +27,7 @@ use std::time::Duration;
 use future_form::Sendable;
 use futures_util::StreamExt;
 use subduction_core::peer::id::PeerId;
-use subduction_websocket::websocket::WebSocket;
+use subduction_websocket::{counted::Counted, websocket::WebSocket};
 use tokio::net::{TcpListener, TcpStream};
 use tungstenite::protocol::WebSocketConfig;
 
@@ -45,7 +45,7 @@ async fn connected_pair(
     recv_cap: usize,
 ) -> (
     async_tungstenite::WebSocketStream<async_tungstenite::tokio::TokioAdapter<TcpStream>>,
-    async_tungstenite::WebSocketStream<async_tungstenite::tokio::TokioAdapter<TcpStream>>,
+    async_tungstenite::WebSocketStream<async_tungstenite::tokio::TokioAdapter<Counted<TcpStream>>>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
@@ -56,7 +56,7 @@ async fn connected_pair(
 
     let server_join = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.expect("accept tcp");
-        async_tungstenite::tokio::accept_async_with_config(tcp, Some(recv_config))
+        async_tungstenite::tokio::accept_async_with_config(Counted::new(tcp), Some(recv_config))
             .await
             .expect("ws accept")
     });
@@ -186,11 +186,12 @@ async fn oversized_frame_poisons_receiver_stream() {
 #[tokio::test]
 async fn listen_error_tears_down_connection_promptly() {
     let (mut client_ws, server_ws) = connected_pair(RECV_CAP).await;
+    let inbound = server_ws.get_ref().get_ref().progress();
 
     let (ws, sender_task): (
-        WebSocket<async_tungstenite::tokio::TokioAdapter<TcpStream>, Sendable>,
+        WebSocket<async_tungstenite::tokio::TokioAdapter<Counted<TcpStream>>, Sendable>,
         _,
-    ) = WebSocket::new(server_ws, PeerId::new([7u8; 32]));
+    ) = WebSocket::new(server_ws, &inbound, PeerId::new([7u8; 32]));
 
     // Spawn the sender task (drives the write half) so the receiver is fully
     // operational, matching production wiring.
@@ -278,11 +279,12 @@ async fn listen_error_tears_down_connection_promptly() {
 async fn clean_close_tears_down_promptly_without_double_close() {
     // Nothing here is over-cap; this exercises the clean-close path.
     let (mut client_ws, server_ws) = connected_pair(RECV_CAP).await;
+    let inbound = server_ws.get_ref().get_ref().progress();
 
     let (ws, sender_task): (
-        WebSocket<async_tungstenite::tokio::TokioAdapter<TcpStream>, Sendable>,
+        WebSocket<async_tungstenite::tokio::TokioAdapter<Counted<TcpStream>>, Sendable>,
         _,
-    ) = WebSocket::new(server_ws, PeerId::new([9u8; 32]));
+    ) = WebSocket::new(server_ws, &inbound, PeerId::new([9u8; 32]));
     let sender_join = tokio::spawn(sender_task);
 
     // Parked consumer, as `Subduction::listen` would be.

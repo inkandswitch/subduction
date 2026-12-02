@@ -31,7 +31,13 @@ use subduction_core::{
 use subduction_crypto::{nonce::Nonce, signer::memory::MemorySigner};
 use subduction_hyper::{axum::TungsteniteUpgrade, upgrade::HyperIo};
 use subduction_websocket::{
-    handshake::WebSocketHandshake, tokio::TokioSpawn, websocket::WebSocket,
+    counted::InboundProgress,
+    handshake::WebSocketHandshake,
+    tokio::{
+        TokioSpawn,
+        stream::{DialStream, dial},
+    },
+    websocket::WebSocket,
 };
 use tokio::{net::TcpListener, sync::mpsc};
 use tower::ServiceExt as _;
@@ -109,21 +115,21 @@ async fn serve(
     (addr, rx)
 }
 
-/// Connect an `async_tungstenite` client to `/ws`, passing the gate.
+/// Connect a client to `/ws`, passing the gate. `dial` fails unless the
+/// server switched protocols.
 async fn connect(
     addr: SocketAddr,
-) -> async_tungstenite::WebSocketStream<async_tungstenite::tokio::ConnectStream> {
+) -> (
+    async_tungstenite::WebSocketStream<DialStream>,
+    InboundProgress,
+) {
     let mut req =
         tungstenite::client::IntoClientRequest::into_client_request(format!("ws://{addr}/ws"))
             .expect("client request");
     req.headers_mut()
         .insert(GATE_HEADER, HeaderValue::from_static("1"));
 
-    let (ws, resp) = async_tungstenite::tokio::connect_async(req)
-        .await
-        .expect("connect");
-    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
-    ws
+    dial(req, None).await.expect("connect")
 }
 
 /// Frames flow both ways through the upgraded stream, and the tower middleware
@@ -132,7 +138,7 @@ async fn connect(
 async fn upgrade_yields_working_stream_behind_middleware() {
     let (addr, mut accepted) = serve(WebSocketConfig::default()).await;
 
-    let mut client = connect(addr).await;
+    let (mut client, _) = connect(addr).await;
     let mut server = accepted.recv().await.expect("server side of the upgrade");
 
     client
@@ -156,15 +162,16 @@ async fn upgrade_yields_working_stream_behind_middleware() {
 async fn subduction_handshake_and_transport_over_axum_upgrade() {
     let (addr, mut accepted) = serve(WebSocketConfig::default()).await;
 
-    let client_ws = connect(addr).await;
+    let (client_ws, client_inbound) = connect(addr).await;
     let server_ws = accepted.recv().await.expect("server side of the upgrade");
+    let server_inbound = server_ws.get_ref().progress();
 
     let server_signer = signer(SERVER_SEED);
     let nonce_cache = NonceCache::default();
     let server_task = tokio::spawn(async move {
         let (auth, sender_fut) = handshake::respond::<Sendable, _, _, _, _>(
             WebSocketHandshake::new(server_ws),
-            |hs, peer_id| WebSocket::<_, Sendable>::new(hs.into_inner(), peer_id),
+            |hs, peer_id| WebSocket::<_, Sendable>::new(hs.into_inner(), &server_inbound, peer_id),
             &server_signer,
             &nonce_cache,
             peer_id(SERVER_SEED),
@@ -181,7 +188,7 @@ async fn subduction_handshake_and_transport_over_axum_upgrade() {
     let client_signer = signer(CLIENT_SEED);
     let (client_auth, client_sender) = handshake::initiate::<Sendable, _, _, _, _>(
         WebSocketHandshake::new(client_ws),
-        |hs, peer_id| WebSocket::<_, Sendable>::new(hs.into_inner(), peer_id),
+        |hs, peer_id| WebSocket::<_, Sendable>::new(hs.into_inner(), &client_inbound, peer_id),
         &client_signer,
         Audience::known(peer_id(SERVER_SEED)),
         TimestampSeconds::now(),
@@ -220,7 +227,7 @@ async fn config_caps_are_applied() {
         .max_frame_size(Some(CAP));
     let (addr, mut accepted) = serve(config).await;
 
-    let mut client = connect(addr).await;
+    let (mut client, _) = connect(addr).await;
     let mut server = accepted.recv().await.expect("server side of the upgrade");
 
     client
