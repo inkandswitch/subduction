@@ -23,6 +23,7 @@ export function storage() {
     loadAllSedimentreeIds: async () => [],
     containsSedimentreeId: async () => false,
     loadAllCommits: async () => [], loadAllFragments: async () => [],
+    loadAllCommitMetas: async () => [], loadAllFragmentMetas: async () => [],
     listCommitIds: async () => [], listFragmentIds: async () => [],
     loadCommit: async () => undefined, loadFragment: async () => undefined,
   };

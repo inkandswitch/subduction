@@ -59,6 +59,7 @@ export function memoryStorage() {
         [`load${singular}`]: async (tree, head) => output(map.get(key(id(tree), id(head)))),
         [`list${singular}Ids`]: async tree => all(map, id(tree)).map(r => r.digest),
         [`loadAll${plural}`]: async tree => all(map, id(tree)).map(output),
+        [`loadAll${singular}Metas`]: async tree => all(map, id(tree)).map(r => bytes(r.signed)),
         [`delete${singular}`]: async (tree, head) => { map.delete(key(id(tree), id(head))); },
         [`deleteAll${plural}`]: async tree => {
             tree = id(tree);
@@ -156,6 +157,11 @@ export async function indexedDbStorage(factory, name) {
                 tree = id(tree);
                 return transaction([storeName], 'readonly', async tx =>
                     (await request(tx.objectStore(storeName).index(INDEX).getAll(tree))).map(output));
+            },
+            [`loadAll${singular}Metas`]: async tree => {
+                tree = id(tree);
+                return transaction([storeName], 'readonly', async tx =>
+                    (await request(tx.objectStore(storeName).index(INDEX).getAll(tree))).map(r => bytes(r.signed)));
             },
             [`delete${singular}`]: async (tree, head) => {
                 const key = [id(tree), id(head)];

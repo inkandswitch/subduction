@@ -14,9 +14,7 @@ use sedimentree_core::{
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
 };
-use subduction_core::storage::traits::{
-    Storage, load_fragment_metas_via_full, load_loose_commit_metas_via_full,
-};
+use subduction_core::storage::traits::Storage;
 use subduction_crypto::{
     signed::Signed,
     verified_meta::{BlobMismatch, VerifiedMeta},
@@ -39,12 +37,6 @@ impl core::fmt::Debug for JsStorage {
 }
 
 impl JsStorage {
-    /// Whether the storage implements the optional method `name`.
-    fn has_method(&self, name: &str) -> Result<bool, JsStorageError> {
-        let method = p::field(self.as_ref(), name).map_err(JsStorageError::JsError)?;
-        Ok(method.is_function())
-    }
-
     async fn call(&self, name: &str, args: &[JsValue]) -> Result<JsValue, JsStorageError> {
         let method = p::field(self.as_ref(), name).map_err(JsStorageError::JsError)?;
         let method: Function = method
@@ -167,7 +159,9 @@ impl Storage<Local> for JsStorage {
         id: SedimentreeId,
     ) -> LocalBoxFuture<'_, Result<bool, Self::Error>> {
         Local::from_future(async move {
-            if !self.has_method("containsSedimentreeId")? {
+            let method = p::field(self.as_ref(), "containsSedimentreeId")
+                .map_err(JsStorageError::JsError)?;
+            if method.is_undefined() {
                 return Ok(self.load_all_sedimentree_ids().await?.contains(&id));
             }
             self.call("containsSedimentreeId", &[id_value(id)])
@@ -222,9 +216,6 @@ impl Storage<Local> for JsStorage {
         id: SedimentreeId,
     ) -> LocalBoxFuture<'_, Result<Vec<LooseCommit>, Self::Error>> {
         Local::from_future(async move {
-            if !self.has_method("loadAllCommitMetas")? {
-                return load_loose_commit_metas_via_full(self, id).await;
-            }
             load_payloads(&self.call("loadAllCommitMetas", &[id_value(id)]).await?)
         })
     }
@@ -304,9 +295,6 @@ impl Storage<Local> for JsStorage {
         id: SedimentreeId,
     ) -> LocalBoxFuture<'_, Result<Vec<Fragment>, Self::Error>> {
         Local::from_future(async move {
-            if !self.has_method("loadAllFragmentMetas")? {
-                return load_fragment_metas_via_full(self, id).await;
-            }
             load_payloads(&self.call("loadAllFragmentMetas", &[id_value(id)]).await?)
         })
     }

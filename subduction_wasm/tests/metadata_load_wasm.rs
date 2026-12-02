@@ -26,7 +26,7 @@ extern "C" {
 }
 
 #[wasm_bindgen(inline_js = r#"
-export function addMetadataLoads(storage) {
+export function countBlobLoads(storage) {
     storage.blobLoads = 0;
     for (const plural of ['Commits', 'Fragments']) {
         const loadAll = storage[`loadAll${plural}`].bind(storage);
@@ -34,15 +34,13 @@ export function addMetadataLoads(storage) {
             storage.blobLoads++;
             return loadAll(tree);
         };
-        storage[`loadAll${plural.slice(0, -1)}Metas`] = async tree =>
-            (await loadAll(tree)).map(stored => stored.signed);
     }
 }
 export function blobLoads(storage) { return storage.blobLoads; }
 "#)]
 extern "C" {
-    #[wasm_bindgen(js_name = addMetadataLoads)]
-    fn add_metadata_loads(storage: &JsValue);
+    #[wasm_bindgen(js_name = countBlobLoads)]
+    fn count_blob_loads(storage: &JsValue);
     #[wasm_bindgen(js_name = blobLoads)]
     fn blob_loads(storage: &JsValue) -> u32;
 }
@@ -60,10 +58,10 @@ fn node(seed: u8, storage: &JsValue) -> Node {
 }
 
 #[wasm_bindgen_test]
-async fn a_tree_loads_from_metadata_without_blobs_when_storage_provides_it() {
+async fn a_tree_loads_from_metadata_without_blobs() {
     let id = SedimentreeId::new([44; 32]);
     let storage = JsValue::from(create_memory_storage());
-    add_metadata_loads(&storage);
+    count_blob_loads(&storage);
 
     let commit_blob = Blob::new(vec![1]);
     let commit = LooseCommit::new(

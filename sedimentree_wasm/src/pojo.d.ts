@@ -45,7 +45,9 @@ export interface BuiltBatchInput {
 export interface SedimentreeData { commits: CommitMetadata[]; fragments: FragmentMetadata[] }
 /** Trusted persistence of locally signed or previously verified envelopes.
  * Reloads check encoding and blob agreement, not signatures again. Never use
- * these callbacks to admit unverified externally supplied records. */
+ * these callbacks to admit unverified externally supplied records. The
+ * `loadAll*Metas` methods return the signed envelopes of exactly the records
+ * the matching `loadAll*` method returns, without their blobs. */
 export interface SedimentreeStorage {
     saveSedimentreeId(id: SedimentreeId): Promise<void>;
     deleteSedimentreeId(id: SedimentreeId): Promise<void>;
@@ -55,14 +57,14 @@ export interface SedimentreeStorage {
     loadCommit(id: SedimentreeId, head: CommitId): Promise<StoredCommit | null>;
     listCommitIds(id: SedimentreeId): Promise<CommitId[]>;
     loadAllCommits(id: SedimentreeId): Promise<StoredCommit[]>;
-    loadAllCommitMetas?(id: SedimentreeId): Promise<Uint8Array[]>;
+    loadAllCommitMetas(id: SedimentreeId): Promise<Uint8Array[]>;
     deleteCommit(id: SedimentreeId, head: CommitId): Promise<void>;
     deleteAllCommits(id: SedimentreeId): Promise<void>;
     saveFragment(id: SedimentreeId, head: CommitId, signed: Uint8Array, blob: Uint8Array): Promise<void>;
     loadFragment(id: SedimentreeId, head: CommitId): Promise<StoredFragment | null>;
     listFragmentIds(id: SedimentreeId): Promise<CommitId[]>;
     loadAllFragments(id: SedimentreeId): Promise<StoredFragment[]>;
-    loadAllFragmentMetas?(id: SedimentreeId): Promise<Uint8Array[]>;
+    loadAllFragmentMetas(id: SedimentreeId): Promise<Uint8Array[]>;
     deleteFragment(id: SedimentreeId, head: CommitId): Promise<void>;
     deleteAllFragments(id: SedimentreeId): Promise<void>;
     saveBatchAll(id: SedimentreeId,

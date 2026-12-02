@@ -146,13 +146,15 @@ test('callback storage failures retain their cause and corrupt blobs are rejecte
     await n.storeCommit(id(1), input());
     const stored = await storage.loadCommit(id(1), id(2));
     const cause = new Error('backend failure');
-    storage.loadAllCommits = () => { throw cause; };
+    const loadMetas = storage.loadAllCommitMetas;
+    storage.loadAllCommitMetas = () => { throw cause; };
     // A fresh node has no resident metadata and must load through the callback.
     const other = node(t, { storage });
     await assert.rejects(other.getHeads(id(1)), error => error.name === 'SedimentreeStorageError' && error.cause === cause);
+    storage.loadAllCommitMetas = loadMetas;
     storage.loadAllCommits = async () => [{ signed: stored.signed, blob: Uint8Array.of(99) }];
     const third = node(t, { storage });
-    await assert.rejects(third.getHeads(id(1)), error => error.name === 'SedimentreeStorageError');
+    await assert.rejects(third.getBlobs(id(1)), error => error.name === 'SedimentreeStorageError');
 });
 
 test('link, hex policies, result keys and live streams work without value wrappers', async t => {
