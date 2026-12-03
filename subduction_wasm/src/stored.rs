@@ -98,6 +98,18 @@ extern "C" {
         driver: StoredUpdatesDriver,
         signal: JsValue,
     ) -> Result<JsStoredUpdates, JsValue>;
+
+    // The same iterator shell and signal check serve `remoteHeads`: they need
+    // only a driver with `next()` and `close()`.
+    #[wasm_bindgen(catch, js_name = storedSignal)]
+    pub(crate) fn heads_signal(
+        options: Option<crate::remote_heads::JsRemoteHeadsOptions>,
+    ) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = storedIterator)]
+    pub(crate) fn heads_iterator(
+        driver: crate::remote_heads::RemoteHeadsDriver,
+        signal: JsValue,
+    ) -> Result<crate::remote_heads::JsRemoteHeadsUpdates, JsValue>;
 }
 
 pub(crate) fn wrap(

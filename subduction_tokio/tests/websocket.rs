@@ -2,6 +2,7 @@
 #![cfg(feature = "websocket")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use future_form::Sendable;
+use futures::StreamExt;
 use sedimentree_core::{
     blob::{Blob, BlobMeta},
     depth::CountLeadingZeroBytes,
@@ -66,6 +67,7 @@ async fn managed_websocket_receives_history_and_drains() {
         )
         .await
         .unwrap();
+    let mut heads = node.handle().remote_heads().await.unwrap();
     let result = node
         .handle()
         .sync_with_peer(peer, id, false, CallTimeout::Default)
@@ -73,6 +75,12 @@ async fn managed_websocket_receives_history_and_drains() {
         .unwrap();
     assert!(result.success);
     assert_eq!(node.handle().get_blobs(id).await.unwrap(), vec![blob]);
+    let event = tokio::time::timeout(BUDGET, heads.next())
+        .await
+        .unwrap()
+        .expect("the sync reports the server's heads");
+    assert_eq!((event.id, event.peer), (id, peer));
+    assert_eq!(event.heads.heads, vec![CommitId::new([2; 32])]);
     connection.close().await.unwrap();
     let report = tokio::time::timeout(BUDGET, node.close()).await.unwrap();
     assert!(!report.forced, "{report:?}");

@@ -2,6 +2,7 @@
 import {
     Subduction, createMemorySigner, createWebCryptoSigner, createMemoryStorage,
     createIndexedDbStorage, type StoredUpdate, type CommitMetadata, type Signer,
+    type RemoteHeadsEvent, type RemoteHeadsUpdates,
 } from '../';
 
 const id = 'ab'.repeat(32);
@@ -9,7 +10,7 @@ const signer: Signer = createMemorySigner();
 const webSigner: Promise<Signer> = createWebCryptoSigner();
 const storage = createMemoryStorage();
 const node = new Subduction({ signer, storage, hashMetricOverride: id => id.startsWith('00') ? 1 : 0,
-    onRemoteHeads: (tree, peer, heads) => { tree.toLowerCase(); peer.toLowerCase(); heads.map(h => h.toLowerCase()); },
+    onRemoteHeads: async (tree, peer, heads) => { tree.toLowerCase(); peer.toLowerCase(); heads.map(h => h.toLowerCase()); },
     onEphemeral: (topic, sender, bytes) => { topic.toLowerCase(); sender.toLowerCase(); bytes.slice(); },
 });
 const raw = Object.freeze({ head: id, parents: Object.freeze([id]), blob: Uint8Array.of(1) });
@@ -24,6 +25,9 @@ node.storeBuiltBatch(id, { commits: [{ metadata, blob: raw.blob }] });
 const depth: number = node.commitDepth(id);
 createIndexedDbStorage(indexedDB).then(storage => storage.close());
 const stream: AsyncIterable<StoredUpdate> = node.loadAndWatch(id, { signal: new AbortController().signal });
+const heads: RemoteHeadsUpdates = node.remoteHeads({ signal: new AbortController().signal });
+heads.next().then(result => { if (!result.done) { const event: RemoteHeadsEvent = result.value; event.heads.map(h => h.toLowerCase()); } });
+heads.close();
 async function read() {
     for await (const event of stream) {
         if (event.type === 'commit') event.metadata.head.toLowerCase();
