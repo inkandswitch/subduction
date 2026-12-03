@@ -317,7 +317,7 @@ Each transport enforces a maximum size (default **50 MiB**) on the messages it r
 
 Peers do not negotiate the limit, and no transport checks outbound messages against it (iroh only checks that a frame fits its 4-byte length prefix). A message larger than the receiver's limit is rejected by the receiver, so every peer on a path needs a limit at least as large as the largest message it will be sent.
 
-Handshake messages arrive before the peer is authenticated, so iroh and long-poll read them under the fixed `handshake::MAX_MESSAGE_SIZE` (64 KiB) instead of the configured limit. WebSocket reads them under its general limit. An oversized handshake message fails the handshake rather than closing with 1009: iroh drops the connection (code 0), and long-poll answers `413 Payload Too Large`.
+Handshake messages arrive before the peer is authenticated, so iroh and long-poll read them under the fixed `handshake::MAX_MESSAGE_SIZE` (64 KiB) instead of the configured limit. WebSocket fixes its limit when the socket is upgraded, so an accepting server instead caps the bytes read before the handshake completes at `HANDSHAKE_READ_BUDGET` (twice `handshake::MAX_MESSAGE_SIZE`, to cover the upgrade request), lifting the cap once the peer is authenticated. A dialing client does not, since the server may start sending as soon as it has answered. An oversized handshake message fails the handshake rather than closing with 1009: iroh and WebSocket drop the connection, and long-poll answers `413 Payload Too Large`.
 
 > [!WARNING]
 > The long-poll _client_ does not limit response bodies yet. It trusts the server it connects to: a hostile server can answer `POST /lp/recv` with a body large enough to exhaust the client's memory.
