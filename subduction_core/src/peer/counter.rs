@@ -9,13 +9,20 @@
 //! keyhive, etc.) and [`Subduction`] itself, so that every message to a
 //! given peer draws from the same monotonic sequence.
 //!
-//! A peer's counter is never reset, even on full disconnect: receivers keep
-//! a never-reset high-water mark (see `FilteredHeadsNotifier`), so a
-//! restarted sequence would be dropped as stale. Embedders with a wall
-//! clock should seed the counter ([`PeerCounter::with_seed`] +
-//! `wall_clock_seed`) so a restarted *process* also resumes above previous
-//! values. The default seed is zero: in-process monotonicity only.
+//! Receivers keep a high-water mark per `(peer, sedimentree)` and clear a
+//! peer's marks whenever a new connection from it is established
+//! ([`Handler::on_peer_connect`]) as well as when it leaves. The marks are
+//! therefore per-session: values need only increase within one process, and
+//! a restarted sender may start again from zero. Seeding
+//! ([`PeerCounter::with_seed`]) is optional.
 //!
+//! A peer's counter is never reset, even on full disconnect: one process may
+//! hold several connections to a peer at once, and a counter shared across
+//! them keeps reports ordered between resets. A new connection still resets
+//! the receiver's marks, so a report on an older connection that arrives
+//! after the reset can be delivered out of order.
+//!
+//! [`Handler::on_peer_connect`]: crate::handler::Handler::on_peer_connect
 //! [`SyncHandler`]: crate::handler::sync::SyncHandler
 //! [`Subduction`]: crate::subduction::Subduction
 
@@ -57,9 +64,8 @@ impl PeerCounter {
     /// Create a counter whose fresh per-peer entries start from `seed()`,
     /// evaluated once per peer at its first stamp.
     ///
-    /// Embedders with a wall clock should pass `wall_clock_seed` (or a
-    /// `Date.now()`-based equivalent on Wasm) so a restarted process
-    /// resumes above its previous sequence; see the module docs.
+    /// Receivers reset their marks per connection, so no particular seed is
+    /// required; see the module docs.
     #[must_use]
     pub fn with_seed(seed: fn() -> u64) -> Self {
         Self(Arc::new(Inner {
@@ -112,11 +118,9 @@ const fn zero_seed() -> u64 {
 /// Wall-clock counter seed: microseconds since the Unix epoch. Opt-in for
 /// embedders via [`PeerCounter::with_seed`]; core never reads the clock.
 ///
-/// Restart monotonicity holds unless the process sustained >1M msgs/sec to
-/// one peer or the clock stepped backwards between runs. Not available on
-/// `wasm32-unknown-unknown` (`SystemTime::now()` panics there); Wasm
-/// embedders should seed in the same unit — `Date.now() * 1_000.0` — so a
-/// peer migrating between embedders stays above its old high-water mark.
+/// Not required for correctness: receivers clear their marks on each new
+/// connection (see the module docs). Not available on
+/// `wasm32-unknown-unknown` (`SystemTime::now()` panics there).
 #[cfg(all(
     feature = "system_time",
     not(all(target_family = "wasm", target_os = "unknown"))

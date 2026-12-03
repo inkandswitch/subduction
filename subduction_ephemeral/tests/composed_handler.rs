@@ -167,6 +167,10 @@ impl Handler<Sendable, TestConn> for TrackingSyncHandler {
         })
     }
 
+    fn on_peer_connect(&self, _peer: PeerId) -> futures::future::BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
     fn on_peer_disconnect(&self, peer: PeerId) -> futures::future::BoxFuture<'_, ()> {
         Box::pin(async move {
             self.disconnected
@@ -200,6 +204,10 @@ impl Handler<Sendable, TestConn> for TrackingEphemeralHandler {
                 .expect("tracking channel open");
             Ok(())
         })
+    }
+
+    fn on_peer_connect(&self, _peer: PeerId) -> futures::future::BoxFuture<'_, ()> {
+        Box::pin(async {})
     }
 
     fn on_peer_disconnect(&self, peer: PeerId) -> futures::future::BoxFuture<'_, ()> {

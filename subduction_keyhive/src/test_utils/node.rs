@@ -467,9 +467,14 @@ impl<T: NodeTransport> fmt::Debug for NodeHandler<T> {
     }
 }
 
-impl<T: NodeTransport> RemoteHeadsNotifier for NodeHandler<T> {
-    fn notify_remote_heads(&self, id: SedimentreeId, peer: PeerId, heads: RemoteHeads) {
-        RemoteHeadsNotifier::notify_remote_heads(self.sync.as_ref(), id, peer, heads);
+impl<T: NodeTransport> RemoteHeadsNotifier<Sendable> for NodeHandler<T> {
+    fn notify_remote_heads(
+        &self,
+        id: SedimentreeId,
+        peer: PeerId,
+        heads: RemoteHeads,
+    ) -> BoxFuture<'_, ()> {
+        RemoteHeadsNotifier::<Sendable>::notify_remote_heads(self.sync.as_ref(), id, peer, heads)
     }
 }
 
@@ -498,6 +503,14 @@ impl<T: NodeTransport> Handler<Sendable, NodeConn<T>> for NodeHandler<T> {
                     Ok(())
                 }
             }
+        }
+        .boxed()
+    }
+
+    fn on_peer_connect(&self, peer: PeerId) -> BoxFuture<'_, ()> {
+        async move {
+            Handler::<Sendable, NodeConn<T>>::on_peer_connect(self.sync.as_ref(), peer).await;
+            Handler::<Sendable, NodeConn<T>>::on_peer_connect(&self.keyhive, peer).await;
         }
         .boxed()
     }

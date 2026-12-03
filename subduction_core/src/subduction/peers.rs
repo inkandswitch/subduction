@@ -169,9 +169,8 @@ pub(crate) type Pushes<Conn, Async, WireMsg> = Vec<(Authenticated<Conn, Async>, 
 /// [`RunManager`](crate::connection::manager::RunManager).
 pub trait SendPushes<Conn, WireMsg: Encode + Decode>: FutureForm + Sized {
     /// Send frames to each peer in order, peers concurrently. A failed send
-    /// is logged and that peer's remaining frames are skipped; the transport
-    /// is left for the read loop's canonical teardown so `on_peer_disconnect`
-    /// still fires.
+    /// is logged and that peer's remaining frames are skipped; the connection
+    /// is left in place for the read loop to tear down when it closes.
     fn send_pushes(pushes: Pushes<Conn, Self, WireMsg>) -> Self::Future<'static, ()>
     where
         Conn: Connection<Self, WireMsg> + Clone + 'static;

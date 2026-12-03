@@ -140,12 +140,22 @@ impl Handler<Sendable, Conn> for RejectMessages {
     ) -> BoxFuture<'a, Result<(), Self::HandlerError>> {
         Box::pin(async { Err(ListenError::TrySendError) })
     }
+    fn on_peer_connect(&self, _peer: PeerId) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
     fn on_peer_disconnect(&self, _peer: PeerId) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
 }
-impl RemoteHeadsNotifier for RejectMessages {
-    fn notify_remote_heads(&self, _id: SedimentreeId, _peer: PeerId, _heads: RemoteHeads) {}
+impl RemoteHeadsNotifier<Sendable> for RejectMessages {
+    fn notify_remote_heads(
+        &self,
+        _id: SedimentreeId,
+        _peer: PeerId,
+        _heads: RemoteHeads,
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 type Node = Subduction<
     'static,

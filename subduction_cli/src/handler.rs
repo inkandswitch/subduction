@@ -64,7 +64,7 @@ type CliListenError = ListenError<Sendable, CliStorage, CliConn, CliWireMessage>
 /// repeating the full bound at every site.
 pub(crate) trait CliWireHandler:
     Handler<Sendable, CliConn, Message = CliWireMessage, HandlerError = CliListenError>
-    + RemoteHeadsNotifier
+    + RemoteHeadsNotifier<Sendable>
     + Send
     + Sync
     + 'static
@@ -73,7 +73,7 @@ pub(crate) trait CliWireHandler:
 
 impl<H> CliWireHandler for H where
     H: Handler<Sendable, CliConn, Message = CliWireMessage, HandlerError = CliListenError>
-        + RemoteHeadsNotifier
+        + RemoteHeadsNotifier<Sendable>
         + Send
         + Sync
         + 'static
@@ -169,25 +169,25 @@ impl core::fmt::Debug for CliHandlerOpenPolicy {
     }
 }
 
-impl RemoteHeadsNotifier for CliHandler {
+impl RemoteHeadsNotifier<Sendable> for CliHandler {
     fn notify_remote_heads(
         &self,
         id: sedimentree_core::id::SedimentreeId,
         peer: PeerId,
         heads: RemoteHeads,
-    ) {
-        self.core.notify_remote_heads(id, peer, heads);
+    ) -> BoxFuture<'_, ()> {
+        self.core.notify_remote_heads(id, peer, heads)
     }
 }
 
-impl RemoteHeadsNotifier for CliHandlerOpenPolicy {
+impl RemoteHeadsNotifier<Sendable> for CliHandlerOpenPolicy {
     fn notify_remote_heads(
         &self,
         id: sedimentree_core::id::SedimentreeId,
         peer: PeerId,
         heads: RemoteHeads,
-    ) {
-        RemoteHeadsNotifier::notify_remote_heads(self.sync.as_ref(), id, peer, heads);
+    ) -> BoxFuture<'_, ()> {
+        RemoteHeadsNotifier::notify_remote_heads(self.sync.as_ref(), id, peer, heads)
     }
 }
 
@@ -219,6 +219,13 @@ impl Handler<Sendable, CliConn> for CliHandler {
         })
     }
 
+    fn on_peer_connect(&self, peer: PeerId) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            Handler::<Sendable, CliConn>::on_peer_connect(&self.core, peer).await;
+            Handler::<Sendable, CliConn>::on_peer_connect(&self.keyhive, peer).await;
+        })
+    }
+
     fn on_peer_disconnect(&self, peer: PeerId) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             self.core.disconnect_core(peer).await;
@@ -246,6 +253,13 @@ impl Handler<Sendable, CliConn> for CliHandlerOpenPolicy {
                 // Keyhive disabled: drop inbound SUK messages.
                 CliWireMessage::Keyhive(_keyhive_msg) => Ok(()),
             }
+        })
+    }
+
+    fn on_peer_connect(&self, peer: PeerId) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            Handler::<Sendable, CliConn>::on_peer_connect(self.sync.as_ref(), peer).await;
+            Handler::<Sendable, CliConn>::on_peer_connect(&self.ephemeral, peer).await;
         })
     }
 

@@ -284,6 +284,10 @@ impl<Async: FutureForm, K, Store, Conn, Obs> Handler<Async, Conn>
         })
     }
 
+    fn on_peer_connect(&self, _peer: PeerId) -> Async::Future<'_, ()> {
+        Async::from_future(async {})
+    }
+
     fn on_peer_disconnect(&self, peer: PeerId) -> Async::Future<'_, ()> {
         Async::from_future(self.remove_peer(peer))
     }

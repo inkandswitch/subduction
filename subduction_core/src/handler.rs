@@ -38,6 +38,10 @@
 //!         })
 //!     }
 //!
+//!     fn on_peer_connect(&self, _peer: PeerId) -> Async::Future<'_, ()> {
+//!         Async::from_future(async {})
+//!     }
+//!
 //!     fn on_peer_disconnect(&self, _peer: PeerId) -> Async::Future<'_, ()> {
 //!         Async::from_future(async {})
 //!     }
@@ -121,15 +125,35 @@ pub trait Handler<Async: FutureForm, Conn: Clone> {
         message: Self::Message,
     ) -> Async::Future<'a, Result<(), Self::HandlerError>>;
 
-    /// Called when a peer's last connection drops.
+    /// Called each time a new authenticated connection from `peer` is
+    /// registered, before any message on it is dispatched.
+    ///
+    /// Fires for every connection, not just a peer's first: a sender that
+    /// restarted may reconnect while its old connection still looks live
+    /// here, so [`on_peer_disconnect`] never runs in between. Reset any
+    /// state tied to the sender's *process* (such as counter high-water
+    /// marks) here. Wrapping handlers must forward it to their inner
+    /// handlers.
+    ///
+    /// [`on_peer_disconnect`]: Handler::on_peer_disconnect
+    fn on_peer_connect(&self, peer: PeerId) -> Async::Future<'_, ()>;
+
+    /// Called once when a peer's last connection is removed, on every
+    /// disconnect path.
     ///
     /// Use this hook to clean up per-peer state such as subscription
     /// maps, presence records, or other resources scoped to a peer's
     /// session lifetime.
     ///
-    /// The listen loop calls this after [`remove_connection`] reports
-    /// that the peer has no remaining connections.
+    /// Fires exactly once per departure, whether the listen loop removed a
+    /// failed connection or the application called [`disconnect`],
+    /// [`disconnect_from_peer`], or [`disconnect_all`]; not while another
+    /// connection to the peer is live. May fire for a peer whose handshake
+    /// was rolled back before any message was seen, so implementations
+    /// should tolerate unknown peers.
     ///
-    /// [`remove_connection`]: crate::subduction::Subduction::remove_connection
+    /// [`disconnect`]: crate::subduction::Subduction::disconnect
+    /// [`disconnect_from_peer`]: crate::subduction::Subduction::disconnect_from_peer
+    /// [`disconnect_all`]: crate::subduction::Subduction::disconnect_all
     fn on_peer_disconnect(&self, peer: PeerId) -> Async::Future<'_, ()>;
 }
