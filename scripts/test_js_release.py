@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -49,6 +50,104 @@ class ParseTag(unittest.TestCase):
         ):
             with self.subTest(tag=tag), self.assertRaises(ValueError):
                 js_release.parse_tag(tag)
+
+
+class DistTags(unittest.TestCase):
+    def test_main_releases_use_latest_and_next(self):
+        self.assertEqual(js_release.release_dist_tag("0.25.0", True, ["main"]), "latest")
+        self.assertEqual(js_release.release_dist_tag("0.25.0-rc.1", True, ["main"]), "next")
+        self.assertEqual(js_release.release_dist_tag("0.25.0-watch.1", True, ["main", "watch"]), "next")
+
+    def test_branch_prereleases_use_their_first_identifier(self):
+        for version, dist_tag in (
+            ("0.25.0-watch.1", "watch"),
+            ("0.25.0-load-and-watch.3", "load-and-watch"),
+            ("0.25.0-rc.1", "rc"),
+            ("0.25.0-xmas", "xmas"),
+            ("0.25.0-a1", "a1"),
+        ):
+            with self.subTest(version=version):
+                self.assertEqual(js_release.release_dist_tag(version, False, ["feature"]), dist_tag)
+
+    def test_branch_releases_must_be_valid_prereleases(self):
+        for version in (
+            "0.25.0",  # stable releases come from main only
+            "0.25.0-1",  # numeric identifier
+            "0.25.0-x.1",  # a SemVer range, which npm rejects as a dist-tag
+            "0.25.0-v2",
+            "0.25.0-vx",
+            "0.25.0-Watch.1",
+            "0.25.0--watch",
+            "0.25.0-next.1",  # dist-tags of main
+            "0.25.0-latest",
+        ):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                js_release.release_dist_tag(version, False, ["feature"])
+
+    def test_refuses_a_commit_on_no_branch(self):
+        with self.assertRaises(ValueError):
+            js_release.release_dist_tag("0.25.0-watch.1", False, [])
+
+    def test_possible_dist_tags(self):
+        self.assertEqual(js_release.possible_dist_tags("0.25.0"), ["latest"])
+        self.assertEqual(js_release.possible_dist_tags("0.25.0-watch.1"), ["next", "watch"])
+        self.assertEqual(js_release.possible_dist_tags("0.25.0-1"), ["next"])
+
+
+class CommitBranches(unittest.TestCase):
+    """Run against a real repository laid out as actions/checkout leaves it."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        self.git("init", "--quiet")
+        self.main = self.commit("main")
+        self.feature = self.commit("feature")
+        self.git("update-ref", "refs/remotes/origin/main", self.main)
+        self.git("update-ref", "refs/remotes/origin/feature", self.feature)
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def git(self, *args):
+        env = {
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        result = subprocess.run(
+            ["git", *args], cwd=self.root, env=env, check=True, stdout=subprocess.PIPE, text=True
+        )
+        return result.stdout.strip()
+
+    def commit(self, message):
+        self.git("commit", "--quiet", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def at(self, commit):
+        self.git("checkout", "--quiet", "--detach", commit)
+        return js_release.commit_branches(self.root)
+
+    def test_a_commit_on_main(self):
+        self.assertEqual(self.at(self.main), (True, ["feature", "main"]))
+
+    def test_a_commit_on_another_branch(self):
+        self.assertEqual(self.at(self.feature), (False, ["feature"]))
+
+    def test_a_commit_on_no_branch(self):
+        self.at(self.feature)
+        self.assertEqual(self.at(self.commit("dangling")), (False, []))
+
+    def test_a_missing_main_is_an_error(self):
+        self.git("update-ref", "-d", "refs/remotes/origin/HEAD")
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.at(self.feature)
 
 
 class PlanManifestUpdates(unittest.TestCase):
@@ -120,7 +219,7 @@ class RepoManifests(unittest.TestCase):
 
 
 class Publish(unittest.TestCase):
-    def publish(self, tag, published):
+    def publish(self, tag, dist_tag, published=()):
         """Publish from a relative `npm-artifacts/package.tgz`, as CI does."""
         version = tag.rsplit("-js-v", 1)[1]
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(
@@ -132,20 +231,36 @@ class Publish(unittest.TestCase):
             previous = Path.cwd()
             os.chdir(directory)
             try:
-                js_release.publish_release(tag, "npm-artifacts/package.tgz")
+                js_release.publish_release(tag, "npm-artifacts/package.tgz", dist_tag)
             finally:
                 os.chdir(previous)
         return run
 
     def test_passes_npm_an_absolute_path_and_the_prerelease_tag(self):
-        run = self.publish("sedimentree-js-v0.18.0-rc.1", published=[])
-        argv = run.call_args.args[0]
-        # A relative `dir/file.tgz` would be read as GitHub `user/repo` shorthand.
-        self.assertTrue(Path(argv[2]).is_absolute())
-        self.assertEqual(argv[argv.index("--tag") + 1], "next")
+        for dist_tag in ("next", "rc"):
+            with self.subTest(dist_tag=dist_tag):
+                run = self.publish("sedimentree-js-v0.18.0-rc.1", dist_tag)
+                argv = run.call_args.args[0]
+                # A relative `dir/file.tgz` would be read as GitHub `user/repo` shorthand.
+                self.assertTrue(Path(argv[2]).is_absolute())
+                self.assertEqual(argv[argv.index("--tag") + 1], dist_tag)
+
+    def test_stable_releases_use_npms_default_tag(self):
+        argv = self.publish("sedimentree-js-v0.18.0", "latest").call_args.args[0]
+        self.assertNotIn("--tag", argv)
+
+    def test_refuses_a_dist_tag_validate_could_not_choose(self):
+        for tag, dist_tag in (
+            ("sedimentree-js-v0.18.0", "next"),
+            ("sedimentree-js-v0.18.0-rc.1", "latest"),
+            ("sedimentree-js-v0.18.0-rc.1", "watch"),
+            ("sedimentree-js-v0.18.0-1", "1"),
+        ):
+            with self.subTest(tag=tag, dist_tag=dist_tag), self.assertRaises(ValueError):
+                self.publish(tag, dist_tag)
 
     def test_skips_a_published_version(self):
-        run = self.publish("sedimentree-js-v0.18.0", published=["0.18.0"])
+        run = self.publish("sedimentree-js-v0.18.0", "latest", published=["0.18.0"])
         run.assert_not_called()
 
 
