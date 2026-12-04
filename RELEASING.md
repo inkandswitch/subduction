@@ -1,6 +1,7 @@
 # Releasing
 
-Every package is released by pushing a tag to a commit on `main`. A GitHub
+Every package is released by pushing a tag to a commit on `main` (npm
+prereleases may also come from [other branches](#prereleases-from-other-branches)). A GitHub
 Actions workflow then publishes it with trusted publishing (OIDC, so no
 long-lived registry token is stored), after an environment approval. Workflow
 steps are single commands; the logic lives in `scripts/js-release.py` (npm) and
@@ -40,8 +41,63 @@ Stable versions publish to `latest`; prereleases such as
 `subduction-js-v0.25.0-rc.1` publish to `next`.
 
 Review the tagged commit and build artifact, then approve the `npm` environment
-deployment. The publish step checks that the tarball is the tagged package and
+deployment. The run's summary shows the commit, whether it is on `main`, and the
+dist-tag. The publish step checks that the tarball is the tagged package and
 version, and skips the upload if npm already has that version.
+
+### Prereleases from other branches
+
+To let people try work that has not merged yet, publish a prerelease from the
+branch it is on. Choose a prerelease name for the work, e.g. `watch`, and on the
+branch run:
+
+```sh
+./scripts/js-release.py prepare subduction   # enter e.g. 0.25.0-watch.1
+```
+
+Commit the bump, push the branch to the inkandswitch/subduction remote, then tag
+the commit and push the tag as above:
+
+```sh
+git tag -a subduction-js-v0.25.0-watch.1 <commit> -m 'Prerelease @automerge/subduction 0.25.0-watch.1'
+git push <remote> refs/tags/subduction-js-v0.25.0-watch.1
+```
+
+It publishes to the npm dist-tag named by the first prerelease identifier, so
+users install it with `npm install @automerge/subduction@watch`, and `latest`
+and `next` do not move. Releasing `0.25.0-watch.2`, `.3`, … the same way
+moves `watch` to each in turn.
+
+The release workflow decides from the tagged commit:
+
+| Commit | Version | Dist-tag |
+|---|---|---|
+| On `main` | stable, e.g. `0.25.0` | `latest` |
+| On `main` | prerelease, e.g. `0.25.0-rc.1` | `next` |
+| On another branch only | prerelease, e.g. `0.25.0-watch.1` | `watch` |
+| On another branch only | stable | refused |
+| On no branch of the remote | any | refused |
+
+For a branch prerelease the first prerelease identifier must be lowercase
+letters, digits and hyphens, start with a letter, and not be `latest`, `next`,
+or something npm reads as a version range (`x`, `v2`). `prepare` says which
+dist-tag a version would get.
+
+Things to know:
+
+- Tests run on pull requests, not on every branch push, so open a (draft) pull
+  request for the branch to get CI before tagging. The release run itself only
+  builds and smoke-tests the package.
+- The `npm` approval is the only review a branch commit gets before it
+  publishes. The summary marks it as not on `main`; review the commit before
+  approving.
+- npm versions are global and permanent: pick a prerelease name specific to the
+  work, so two branches never want the same version.
+- The bump commit is on the branch. If the branch merges, `main` carries the
+  prerelease version until the next `prepare`, which is fine; or drop or revert
+  the bump before merging.
+- Dist-tags stay after the work merges. Remove an obsolete one with
+  `npm dist-tag rm @automerge/subduction watch`; the versions stay installable.
 
 Tests for the script: `python3 scripts/test_js_release.py`.
 

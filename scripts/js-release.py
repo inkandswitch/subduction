@@ -2,14 +2,21 @@
 """Prepare, check, and publish releases of the npm packages built from this repo.
 
 prepare <package>: prompt for a version, update manifests, and refresh Cargo.lock offline.
-validate <tag>: check a release tag against those files and emit CI outputs.
-publish <tag> <tarball>: publish a tested tarball unless that version is already on npm.
+validate <tag>: check a release tag against those files and the tagged commit's
+  branches, then emit CI outputs, including the npm dist-tag.
+publish <tag> <tarball> <dist-tag>: publish a tested tarball unless that version is
+  already on npm.
 check-published <tag>: for manual use; query npm and emit published=true/false.
 
 Each package has its own tag prefix, e.g. subduction-js-v0.24.0.
 
-Requires Python 3.11+; prepare needs Cargo, and check-published/publish need npm.
-Only publish publishes.
+Releases come from main: stable versions publish to `latest` and prereleases to
+`next`. A prerelease may also come from a commit on another branch of the
+repository; it publishes to a dist-tag named by its first prerelease identifier,
+e.g. 0.25.0-watch.1 to `watch`, so it never moves `latest` or `next`.
+
+Requires Python 3.11+; prepare needs Cargo, validate needs git, and
+check-published/publish need npm. Only publish publishes.
 """
 
 import argparse
@@ -27,6 +34,13 @@ from pathlib import Path
 REPOSITORY_URL = "https://github.com/inkandswitch/subduction"
 WORKSPACE_TOML = "Cargo.toml"
 LOCKFILE = "Cargo.lock"
+
+# actions/checkout names the repository's remote `origin` and, with
+# fetch-depth: 0, fetches every branch as refs/remotes/origin/<branch>.
+REMOTE = "origin"
+MAIN_BRANCH = "main"
+# Dist-tags that only releases from main may move.
+MAIN_DIST_TAGS = ("latest", "next")
 
 
 @dataclass(frozen=True)
@@ -102,7 +116,9 @@ def validate_release(root, tag):
     """Check a tagged release without changing files, then report it to CI."""
     package, version = parse_tag(tag)
     validate_manifests(root, package, version)
-    write_validation_output(package, version)
+    on_main, branches = commit_branches(root)
+    dist_tag = release_dist_tag(version, on_main, branches)
+    write_validation_output(package, version, dist_tag, on_main, branches)
 
 
 def check_published(tag):
@@ -112,9 +128,17 @@ def check_published(tag):
     write_ci_output(f"published={str(published).lower()}\n")
 
 
-def publish_release(tag, tarball):
-    """Publish the tested tarball unchanged. Re-running after success is a no-op."""
+def publish_release(tag, tarball, dist_tag):
+    """Publish the tested tarball unchanged. Re-running after success is a no-op.
+
+    validate chose the dist-tag from the commit's branches, which this job's
+    shallow checkout cannot see. Still refuse any dist-tag that no commit could
+    have produced for this version, e.g. a stable version outside `latest`.
+    """
     package, version = parse_tag(tag)
+    allowed = possible_dist_tags(version)
+    if dist_tag not in allowed:
+        raise ValueError(f"Version {version} cannot publish to dist-tag {dist_tag!r}; expected one of {allowed}")
     # An absolute path: npm reads a bare `dir/file.tgz` as GitHub `user/repo`
     # shorthand and would fetch that instead of the checked tarball.
     tarball = Path(tarball).resolve(strict=True)
@@ -123,8 +147,8 @@ def publish_release(tag, tarball):
         return
 
     # Explicit --tag latest bypasses npm's built-in downgrade protection.
-    # Only prereleases need an explicit tag; next follows publish order.
-    tag_args = ["--tag", "next"] if npm_dist_tag(version) == "next" else []
+    # Only prereleases need an explicit tag; those follow publish order.
+    tag_args = [] if dist_tag == "latest" else ["--tag", dist_tag]
     subprocess.run(
         ["npm", "publish", str(tarball), "--ignore-scripts", "--access", "public", *tag_args, "--provenance"],
         check=True,
@@ -153,6 +177,84 @@ def parse_tag(tag):
     version = tag.removeprefix(package.tag_prefix)
     validate_version(version)
     return package, version
+
+
+def is_prerelease(version):
+    return "-" in version
+
+
+def branch_dist_tag(version):
+    """The dist-tag for a prerelease published from outside main.
+
+    It is the first prerelease identifier, so 0.25.0-watch.1 publishes to
+    `watch`. npm rejects dist-tags that parse as a SemVer range (`x`, `v1`), and
+    `latest`/`next` belong to main, so require a lowercase name that starts with
+    a letter and is neither.
+    """
+    if not is_prerelease(version):
+        raise ValueError(f"Only prereleases can be published from outside {MAIN_BRANCH}; {version} is stable")
+    identifier = version.split("-", 1)[1].split(".")[0]
+    example = f"{version.split('-', 1)[0]}-<name>.1"
+    if not re.fullmatch(r"[a-z][a-z0-9-]*", identifier) or re.fullmatch(r"v*(?:x|[0-9]+)", identifier):
+        raise ValueError(
+            f"Prerelease identifier {identifier!r} cannot name an npm dist-tag; use a version like {example}, "
+            "where <name> is lowercase letters, digits and hyphens, starting with a letter"
+        )
+    if identifier in MAIN_DIST_TAGS:
+        raise ValueError(
+            f"Dist-tag {identifier!r} is reserved for releases from {MAIN_BRANCH}; use a version like {example}"
+        )
+    return identifier
+
+
+def main_dist_tag(version):
+    return "next" if is_prerelease(version) else "latest"
+
+
+def release_dist_tag(version, on_main, branches):
+    """Choose the dist-tag, refusing commits that are on no branch."""
+    if on_main:
+        return main_dist_tag(version)
+    if not branches:
+        raise ValueError(
+            f"The tagged commit is not on any branch of {REMOTE}; push the branch it was built on, then re-run"
+        )
+    return branch_dist_tag(version)
+
+
+def possible_dist_tags(version):
+    """Every dist-tag validate could choose for this version, on any commit."""
+    tags = [main_dist_tag(version)]
+    if is_prerelease(version):
+        try:
+            tags.append(branch_dist_tag(version))
+        except ValueError:
+            pass
+    return tags
+
+
+def commit_branches(root):
+    """Return whether HEAD is on main, and every remote branch containing it."""
+    ancestor = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", "HEAD", f"{REMOTE}/{MAIN_BRANCH}"],
+        cwd=root,
+    )
+    # Exit status 1 means "not an ancestor"; anything else is an error, such as
+    # a missing origin/main, and must not be mistaken for a branch release.
+    if ancestor.returncode not in (0, 1):
+        raise subprocess.CalledProcessError(ancestor.returncode, ancestor.args)
+    result = subprocess.run(
+        ["git", "for-each-ref", "--contains", "HEAD", "--format=%(refname)", f"refs/remotes/{REMOTE}/"],
+        cwd=root,
+        stdout=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    prefix = f"refs/remotes/{REMOTE}/"
+    branches = sorted(
+        ref.removeprefix(prefix) for ref in result.stdout.split() if ref.startswith(prefix) and ref != prefix + "HEAD"
+    )
+    return ancestor.returncode == 0, branches
 
 
 def package_from_key(key):
@@ -282,35 +384,46 @@ def published_versions(package):
 # User and CI output
 
 
-def npm_dist_tag(version):
-    return "next" if "-" in version else "latest"
-
-
 def print_next_steps(package, version):
     tag = package.tag_prefix + version
     print(f"\nPrepared {package.npm_name} {version}.")
-    print("Review and commit the manifest/Cargo.lock changes, then merge to main and wait for CI.")
-    print("Once the release commit is on main and CI is green:")
+    print("Review and commit the manifest/Cargo.lock changes.")
+    print(f"To release from {MAIN_BRANCH} (npm dist-tag `{main_dist_tag(version)}`), merge the commit and wait for CI.")
+    if is_prerelease(version):
+        try:
+            print(
+                f"To release from another branch (npm dist-tag `{branch_dist_tag(version)}`), "
+                "push the commit to a branch of the inkandswitch/subduction remote."
+            )
+        except ValueError as error:
+            print(f"This version cannot be released from another branch: {error}")
+    print("Then tag the release commit and push the tag:")
     print(f"  git tag -a {tag} <release-commit> -m 'Release {package.npm_name} {version}'")
     print(f"  git push <remote> refs/tags/{tag}   # the inkandswitch/subduction remote")
     print("No commit, tag, push, or publish was performed.")
 
 
-def write_validation_output(package, version):
-    # The workflow reads `package` and `flake_output`; the rest is for the log.
+def write_validation_output(package, version, dist_tag, on_main, branches):
+    # The workflow reads `package`, `flake_output` and `npm_tag`; the rest is for the log.
     write_ci_output(
         f"package={package.key}\n"
         f"flake_output={package.flake_output}\n"
         f"npm_name={package.npm_name}\n"
         f"version={version}\n"
-        f"npm_tag={npm_dist_tag(version)}\n"
+        f"npm_tag={dist_tag}\n"
+        f"on_main={str(on_main).lower()}\n"
     )
+    if on_main:
+        source = f"on `{MAIN_BRANCH}`"
+    else:
+        names = ", ".join(f"`{branch}`" for branch in branches)
+        source = f"**not on `{MAIN_BRANCH}`**; on {names}. Review this commit before approving"
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as handle:
             handle.write(
                 f"### {package.npm_name} {version}\n"
-                f"Commit: {os.environ.get('GITHUB_SHA', 'unknown')}\n"
-                f"npm dist-tag: {npm_dist_tag(version)}\n"
+                f"Commit: {os.environ.get('GITHUB_SHA', 'unknown')}, {source}\n\n"
+                f"npm dist-tag: `{dist_tag}`\n\n"
                 "If the build passes, the tested tarball is uploaded as the npm-package artifact.\n"
             )
 
@@ -337,6 +450,7 @@ def main():
     publish = commands.add_parser("publish", help="Publish a tested tarball unless already published")
     publish.add_argument("tag", help="Release tag, e.g. subduction-js-v0.24.0")
     publish.add_argument("tarball", help="Path to the tested npm tarball")
+    publish.add_argument("dist_tag", help="npm dist-tag chosen by validate")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
 
@@ -348,7 +462,7 @@ def main():
         elif args.command == "check-published":
             check_published(args.tag)
         else:
-            publish_release(args.tag, args.tarball)
+            publish_release(args.tag, args.tarball, args.dist_tag)
     except (KeyboardInterrupt, EOFError):
         sys.exit("Cancelled.")
     except (ValueError, KeyError, OSError, tarfile.TarError, subprocess.CalledProcessError) as error:

@@ -3,6 +3,10 @@ name: Publish JS package
 # One workflow for every npm package: npm trusted publishing is registered per
 # package against this filename. Each `run:` step is a single command; release
 # logic lives in scripts/js-release.py and nix/js-package.nix.
+#
+# Stable and prerelease tags on main publish to `latest` and `next`. A
+# prerelease tag on a commit of another branch publishes to a dist-tag named by
+# its first prerelease identifier (0.25.0-watch.1 -> `watch`). See RELEASING.md.
 
 on:
   push:
@@ -25,16 +29,16 @@ jobs:
     timeout-minutes: 60
     outputs:
       package: ${{ steps.release.outputs.package }}
+      npm_tag: ${{ steps.release.outputs.npm_tag }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Require a commit merged to main
-        run: git merge-base --is-ancestor HEAD origin/main
-
-      - name: Validate release tag and manifests
+      # Also checks where the commit is: stable releases must be on main, and
+      # a prerelease must be on some branch, which chooses its dist-tag.
+      - name: Validate release tag, manifests and branch
         id: release
         env:
           RELEASE_TAG: ${{ github.ref_name }}
@@ -97,4 +101,5 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
           TARBALL: npm-artifacts/${{ needs.build.outputs.package }}.tgz
-        run: python3 scripts/js-release.py publish "$RELEASE_TAG" "$TARBALL"
+          NPM_TAG: ${{ needs.build.outputs.npm_tag }}
+        run: python3 scripts/js-release.py publish "$RELEASE_TAG" "$TARBALL" "$NPM_TAG"
