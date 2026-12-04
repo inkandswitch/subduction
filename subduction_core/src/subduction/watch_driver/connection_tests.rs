@@ -1,5 +1,5 @@
 #![allow(clippy::expect_used)]
-use super::{RoundOutcome, connection_rounds};
+use super::{LoadProgress, RoundOutcome, connection_rounds};
 use crate::{
     peer::id::PeerId,
     watch::{LoadError, PeerState, PeerSyncState},
@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use futures::{FutureExt, Stream, StreamExt};
 use std::{sync::Mutex, time::Duration};
 
-async fn next<S: Stream<Item = Result<Vec<PeerState>, LoadError>> + Unpin>(
+async fn next<S: Stream<Item = Result<LoadProgress, LoadError>> + Unpin>(
     stream: &mut S,
 ) -> Vec<PeerState> {
     tokio::time::timeout(Duration::from_secs(1), stream.next())
@@ -17,6 +17,8 @@ async fn next<S: Stream<Item = Result<Vec<PeerState>, LoadError>> + Unpin>(
         .expect("progress deadline")
         .expect("ongoing stream")
         .expect("progress")
+        .peers
+        .expect("peer snapshot")
 }
 fn states(progress: &[PeerState], expected: &[(PeerId, PeerSyncState)]) {
     assert_eq!(
@@ -36,6 +38,7 @@ async fn arrival_during_snapshot_cannot_lose_its_wakeup() {
     let (release, wait) = async_channel::bounded(1);
     let mut rounds = Box::pin(connection_rounds(
         changed.clone(),
+        None,
         || async {
             let snapshot = current.lock().expect("snapshot").clone();
             if first.swap(false, Ordering::SeqCst) {
@@ -68,6 +71,7 @@ async fn completed_generation_is_not_retried_but_replacement_is() {
     let started = AtomicUsize::new(0);
     let mut rounds = Box::pin(connection_rounds(
         changed.clone(),
+        None,
         || async { current.lock().expect("snapshot").clone() },
         |(), _| {
             let started = &started;
@@ -106,6 +110,7 @@ async fn removal_and_stream_drop_cancel_rounds_and_release_listener() {
     let dropped = AtomicUsize::new(0);
     let mut rounds = Box::pin(connection_rounds(
         changed.clone(),
+        None,
         || async { current.lock().expect("snapshot").clone() },
         |(), _| async {
             let _guard = CountDrop(&dropped);
@@ -140,6 +145,7 @@ async fn distinct_peers_are_sorted_and_all_outcomes_are_reported() {
     let current = Mutex::new(vec![]);
     let mut rounds = Box::pin(connection_rounds(
         changed.clone(),
+        None,
         || async { current.lock().expect("snapshot").clone() },
         |result, _: Arc<()>| async move { Ok(result) },
     ));
@@ -181,6 +187,7 @@ async fn one_synced_connection_covers_peer_but_disconnecting_it_uncovers_pending
     let current = Mutex::new(vec![(peer, false, stalled.clone())]);
     let mut rounds = Box::pin(connection_rounds(
         changed.clone(),
+        None,
         || async { current.lock().expect("snapshot").clone() },
         |respond, _| async move {
             if !respond {
@@ -209,6 +216,7 @@ async fn completion_cannot_certify_a_replacement_registered_during_the_round() {
     let current = Mutex::new(vec![(peer, true, Arc::new(()))]);
     let mut rounds = Box::pin(connection_rounds(
         changed.clone(),
+        None,
         || async { current.lock().expect("snapshot").clone() },
         |replace, _| {
             let current = &current;
@@ -241,6 +249,7 @@ async fn pending_attempts_outweigh_failures_and_failures_outweigh_exclusions() {
     let (finish, pending) = async_channel::bounded(1);
     let mut rounds = Box::pin(connection_rounds(
         changed.clone(),
+        None,
         || async { current.lock().expect("snapshot").clone() },
         |result, _| {
             let pending = pending.clone();

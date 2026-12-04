@@ -16,7 +16,7 @@ use subduction_core::{
     policy::open::OpenPolicy,
     remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
-    subduction::{builder::SubductionBuilder, error::IoError},
+    subduction::{AddOptions, builder::SubductionBuilder, error::IoError},
     timeout::call::CallTimeout,
     watch::LoadError,
 };
@@ -141,11 +141,15 @@ async fn unrelated_write_after_local_miss_does_not_turn_an_empty_round_into_a_su
         panic!("expected sync request")
     };
     // Seeing the request proves the initial validated read was empty.
-    node.store_commit(
+    node.add(
         id,
-        CommitId::new([1; 32]),
-        BTreeSet::new(),
-        Blob::new(vec![1]),
+        subduction_core::test_utils::commit_record(
+            id,
+            CommitId::new([1; 32]),
+            BTreeSet::new(),
+            Blob::new(vec![1]),
+        ),
+        AddOptions::default(),
     )
     .await
     .expect("concurrent write");

@@ -158,7 +158,9 @@ async fn watching_waits_for_cancelled_mutations_to_settle_then_publishes_or_reco
                 match observed_event(&mut stream).await {
                     WatchEvent::Item(_) => count += 1,
                     WatchEvent::StorageChecked => break,
-                    WatchEvent::PeerStates { .. } | WatchEvent::RescanRequired => {
+                    WatchEvent::Lookup(_)
+                    | WatchEvent::PeerStates { .. }
+                    | WatchEvent::RescanRequired => {
                         panic!("ordered recovery")
                     }
                 }
@@ -271,6 +273,81 @@ async fn aborted_watch_driver_wakes_pending_read_and_does_not_end_mutation_admis
         .save_commit(item(1).await)
         .await
         .expect("other work still admitted");
+}
+
+#[tokio::test]
+async fn barrier_captures_only_admitted_mutations_on_the_selected_tree() {
+    let backend = MemoryStorage::new();
+    let node = watched_node(backend.clone());
+    let (started, release) = backend.gate_next_commit();
+    let putter = node.storage.local_putter(ID);
+    let mut write = Box::pin(putter.save_commit(item(1).await));
+    assert!(write.as_mut().now_or_never().is_none());
+    started.recv().await.expect("write has reached storage");
+
+    let other = SedimentreeId::new([84; 32]);
+    assert!(
+        node.mutation_barrier(Some(&[other]))
+            .wait()
+            .await
+            .is_empty()
+    );
+    node.storage
+        .local_putter(other)
+        .save_sedimentree_id()
+        .await
+        .expect("unrelated storage is not blocked");
+    let mut flush = Box::pin(node.mutation_barrier(Some(&[ID])).wait());
+    assert!(flush.as_mut().now_or_never().is_none());
+
+    release
+        .send(Err(failure()))
+        .await
+        .expect("fail persistence");
+    assert!(write.await.is_err());
+    assert_eq!(flush.await.first().expect("persistence failure").tree, ID);
+    assert!(node.mutation_barrier(None).wait().await.is_empty());
+}
+
+#[tokio::test]
+async fn deletion_drains_already_admitted_writes() {
+    let backend = MemoryStorage::new();
+    let node = watched_node(backend.clone());
+    let (started, release) = backend.gate_next_commit();
+    let putter = node.storage.local_putter(ID);
+    let mut write = Box::pin(putter.save_commit(item(1).await));
+    assert!(write.as_mut().now_or_never().is_none());
+    started.recv().await.expect("write has reached storage");
+    let mut delete = Box::pin(node.remove_sedimentree(ID));
+    assert!(delete.as_mut().now_or_never().is_none());
+    drop(write);
+    let mut flush = Box::pin(node.mutation_barrier(Some(&[ID])).wait());
+    assert!(flush.as_mut().now_or_never().is_none());
+    release.send(Ok(())).await.expect("settle write");
+    assert!(flush.await.is_empty());
+    delete.await.expect("delete after persistence");
+    assert!(node.get_heads(ID).await.expect("read heads").is_none());
+}
+
+#[tokio::test]
+async fn deletion_ends_only_the_watches_for_its_original_tree_generation() {
+    use crate::watch::{LoadError, WatchEvent};
+    let node = watched_node(MemoryStorage::new());
+    let mut watch = node.load_and_watch(ID);
+    let other = SedimentreeId::new([84; 32]);
+    let mut sibling = node.load_and_watch(other);
+    node.remove_sedimentree(ID).await.expect("delete");
+    assert!(matches!(watch.next().await, Some(Err(LoadError::Deleted))));
+    assert!(watch.next().await.is_none());
+    assert!(matches!(
+        observed_event(&mut sibling).await,
+        WatchEvent::StorageChecked
+    ));
+    let mut fresh = node.load_and_watch(ID);
+    assert!(matches!(
+        observed_event(&mut fresh).await,
+        WatchEvent::StorageChecked
+    ));
 }
 
 const ID: SedimentreeId = SedimentreeId::new([83; 32]);

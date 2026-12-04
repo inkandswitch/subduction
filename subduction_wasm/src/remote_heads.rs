@@ -1,5 +1,6 @@
 //! Wasm [`RemoteHeadsObserver`] that forwards notifications to a JS callback.
 
+use crate::stored::events::{Event, Events};
 use sedimentree_core::id::SedimentreeId;
 use sedimentree_wasm::pojo::hex;
 use subduction_core::{
@@ -15,21 +16,12 @@ use wasm_bindgen::JsValue;
 #[derive(Clone, Default)]
 pub struct JsRemoteHeadsObserver {
     callback: Option<js_sys::Function>,
+    events: Events,
 }
 
 impl JsRemoteHeadsObserver {
-    /// Create a new observer with no callback (notifications are discarded).
-    #[must_use]
-    pub fn new() -> Self {
-        Self { callback: None }
-    }
-
-    /// Create a new observer wrapping a JS callback function.
-    #[must_use]
-    pub fn with_callback(callback: js_sys::Function) -> Self {
-        Self {
-            callback: Some(callback),
-        }
+    pub(crate) fn for_watches(callback: Option<js_sys::Function>, events: Events) -> Self {
+        Self { callback, events }
     }
 }
 
@@ -37,12 +29,14 @@ impl core::fmt::Debug for JsRemoteHeadsObserver {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("JsRemoteHeadsObserver")
             .field("has_callback", &self.callback.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl RemoteHeadsObserver for JsRemoteHeadsObserver {
     fn on_remote_heads(&self, id: SedimentreeId, peer: PeerId, heads: RemoteHeads) {
+        self.events
+            .emit(id, || Event::Heads(peer, heads.heads.clone()));
         let Some(ref callback) = self.callback else {
             return;
         };

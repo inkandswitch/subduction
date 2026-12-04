@@ -43,7 +43,8 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{AddOptions, Subduction, WriteSync, builder::SubductionBuilder},
+    test_utils::commit_record,
     timeout::call::CallTimeout,
     timestamp::TimestampSeconds,
     transport::message::MessageTransport,
@@ -512,11 +513,18 @@ async fn until_synced<F: FnMut() -> Fut, Fut: Future<Output = bool>>(
 
 async fn commit(node: &LpNode, id: SedimentreeId, seed: u8) -> TestResult {
     node.subduction
-        .add_commit(
+        .add(
             id,
-            CommitId::new([seed; 32]),
-            BTreeSet::new(),
-            Blob::new(vec![seed; 8]),
+            commit_record(
+                id,
+                CommitId::new([seed; 32]),
+                BTreeSet::new(),
+                Blob::new(vec![seed; 8]),
+            ),
+            AddOptions {
+                sync: WriteSync::Forward,
+                ..Default::default()
+            },
         )
         .await?;
     Ok(())
@@ -545,11 +553,18 @@ async fn open_push(
     seed: u8,
 ) -> TestResult<(bool, SyncStats)> {
     client
-        .add_commit(
+        .add(
             id,
-            CommitId::new([seed; 32]),
-            BTreeSet::new(),
-            Blob::new(vec![seed; 8]),
+            commit_record(
+                id,
+                CommitId::new([seed; 32]),
+                BTreeSet::new(),
+                Blob::new(vec![seed; 8]),
+            ),
+            AddOptions {
+                sync: WriteSync::Forward,
+                ..Default::default()
+            },
         )
         .await?;
     let (authorized, stats, _errors) = client

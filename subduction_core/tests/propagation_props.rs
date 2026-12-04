@@ -16,6 +16,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use subduction_core::{subduction::AddOptions, test_utils::commit_record};
 
 use future_form::Sendable;
 use sedimentree_core::{
@@ -145,9 +146,13 @@ fn prop_ingest_pushes_each_new_head_once() {
                 for h in &present {
                     let (_, blob) = &pool[*h];
                     let head = u8::try_from(*h).expect("pool index fits in u8");
-                    node.store_commit(id, CommitId::new([head; 32]), BTreeSet::new(), blob.clone())
-                        .await
-                        .expect("store");
+                    node.add(
+                        id,
+                        commit_record(id, CommitId::new([head; 32]), BTreeSet::new(), blob.clone()),
+                        AddOptions::default(),
+                    )
+                    .await
+                    .expect("store");
                 }
 
                 // A subscriber, established over the wire; its outbound side
