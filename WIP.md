@@ -3,16 +3,85 @@
 Work in progress, so we can pick this up on another machine. Delete this file
 before merging.
 
-## Repos and branches
+## Resume here (new machine)
 
-All three checkouts sit side by side (`~/subduction`, `~/automerge`, `~/automerge-repo`).
-The relative paths below depend on that layout.
+Everything needed is pushed. Nothing important lives only on the old machine
+except `automerge_subduction_ingest/benches/edits.json` (see below).
 
-| Repo | Branch | State |
-|---|---|---|
-| `subduction` | `hashless` | **Rebased onto `origin/main`** (2026-12-04, `a25a562`) and force-pushed. Three commits on top of main: `automerge::next` move, `WIP` (this file), and `WIP: little C, partial fragments, benches`. Pre-rebase state kept locally as branch `hashless-backup-2026-12-04` (`5ad41ac`) plus a git stash of the then-uncommitted files. `automerge_subduction_ingest/benches/edits.json` (3 MB) is deliberately left untracked. |
-| `automerge` (`github.com/automerge/automerge`) | `hashless` | Now carries a port of main's signing series (chunk type 4 = signatures, bundles renumbered to type 5; `with_actor` returns `Result`; `set_author`/`with_author` gone). |
-| `automerge-repo` (`origin` = `pvh/automerge-repo`) | `hashless` (local, no upstream) | **Re-branched from `origin/repo-v3`** (`2fd62aad`), the active v3 line. Nothing ported onto it yet. The old adapter work is committed on local branch `hashless-v2` (`6616467c`, based on `subductionjs-rabbit-bump`); the LOCAL ONLY pnpm overrides are in `git stash` ("LOCAL ONLY pnpm overrides (hashless-v2)"). |
+```sh
+cd ~   # the three repos must sit side by side
+git clone git@github.com:inkandswitch/subduction.git
+git clone git@github.com:automerge/automerge-rs.git automerge
+git clone git@github.com:pvh/automerge-repo.git
+(cd subduction && git switch hashless)
+(cd automerge && git switch hashless)
+(cd automerge-repo && git switch hashless)   # also fetch hashless-v2 for reference
+```
+
+| Repo | Remote | Branch | State (2026-12-04) |
+|---|---|---|---|
+| `~/subduction` | `inkandswitch/subduction` | `hashless` | **Rebased onto `origin/main` (`a25a562`) and force-pushed.** Three commits on main: `automerge_subduction_ingest: move to automerge::next`, `WIP` (this file), `WIP: little C, partial fragments, benches`. 1308 tests pass (`cargo test --workspace --exclude subduction_cli`); clippy clean on changed crates and on `subduction_wasm` for wasm32. |
+| `~/automerge` | `automerge/automerge-rs` | `hashless` | Pushed, at `242b9d8ed`, clean. Includes a port of main's **signing** series: chunk type 4 = signatures, bundles renumbered to **type 5**, `with_actor`/`set_actor` return `Result`, `set_author`/`with_author` removed (author fixed via `Config`, `fork_with_author`). Subduction depends on it by path (`../automerge/rust/automerge`). |
+| `~/automerge-repo` | `pvh/automerge-repo` | `hashless` | Pushed. **= `origin/repo-v3` (`2fd62aad`) with nothing on top yet.** `repo-v3` is the branch to build on (Orion's call). |
+| `~/automerge-repo` | `pvh/automerge-repo` | `hashless-v2` | Pushed, `6616467c`. The previous adapter work, on the old architecture (`subductionjs-rabbit-bump`); reference only. Contains `LittleC.test.ts` and `RustNextPeer.test.ts`. |
+
+Old-machine-only leftovers (safe to ignore): subduction branch
+`hashless-backup-2026-12-04` (`5ad41ac`, the pre-rebase state) and a stash of
+the then-uncommitted files; automerge-repo stash "LOCAL ONLY pnpm overrides
+(hashless-v2)" (contents are in "Setup" below).
+
+`automerge_subduction_ingest/benches/edits.json` (3 MB, untracked on purpose)
+is an editing trace (`[[pos, del, "char"], ...]`, ~260k single-character
+edits; it looks like the automerge-perf LaTeX-paper trace, but its origin was
+not recorded). Only the stale `benches/ingest.rs` uses it; copy it over by
+hand if that bench is revived.
+
+### Next task
+
+Re-port the automerge-repo adapter changes onto `hashless` (= `repo-v3`).
+On `repo-v3`, Subduction is its own package `packages/automerge-repo-subduction`
+(`src/index.ts`, `storage.ts`, `session.ts`, `watch.ts`, `sync-policy.ts`) over
+a generic sedimentree backend in `packages/automerge-repo/src/sedimentree/`
+(`automerge/index.ts` turns Automerge into loose commits + fragments).
+`source.ts` is gone, and `automerge-repo-subduction/src/index.ts:~779` says
+"The returned fragment hint is ignored: Repo owns compaction". What to carry
+over (see "Adapter changes done" below and `git show hashless-v2`):
+1. **Little C**: loose commits from `getFragments(doc, { after: lastSavedHeads,
+   partial: true, bytes: false })` filtered to `level === 0`; fragments from
+   `levels: { start: 1 }`. The commit at a fragment head is stored both as a
+   loose commit and as a fragment under the same hash.
+2. Track known commits and known fragments separately (same hash can be both).
+3. Compaction = `subduction.compact(id, retainMs?)` (JS API now in
+   `subduction_wasm/src/api.rs` / `api.d.ts`), default retention 24 h, skipped
+   while encrypted blobs are still untransformed. Never delete covered loose
+   commits eagerly.
+4. Port `LittleC.test.ts` and `RustNextPeer.test.ts`.
+First find where `repo-v3` decides what to store and when it deletes
+("Repo owns compaction"), then decide whether compaction stays in Repo or
+calls `subduction.compact`.
+
+### Context from the last session (not in code)
+
+- **Decisions:** nothing calls compact on the Rust server (it keeps every
+  record forever, so it can always send little C to a stuck peer); only JS
+  clients compact, default retention 24 h. Work goes on branches of
+  `subduction/main` and `automerge-repo/repo-v3`. Don't commit or push unless
+  Orion asks.
+- **Automerge signing (on automerge `origin/main`, 31 commits `39bee3803..29c70dae5`
+  by Fintan Halpenny, already ported to automerge `hashless`):** signing
+  documents are created with `Config::signing(author_pubkey)` / JS
+  `{ signing: true, author }`. Local commits are drafts until
+  `signing_requests()` → sign the 61-byte message
+  (`b"automerge-change-signature-v1"` + hash) → `insert_signatures(...)`,
+  which publishes every causally closed fragment whose proof is complete (only
+  each actor's latest change in a fragment needs a signature; actor-predecessor
+  deps cover the rest). Wire: chunk type 4 `Signatures` after each content
+  chunk; `bundle_fragments`/`fragments` in signing mode export only
+  canonical, proved fragments. Signing docs refuse the sync protocol, `fork_at`,
+  arbitrary `bundle`, mixed-mode merge. **Implication for Subduction:** our
+  partial (non-canonical, multi-change) pieces would not be admitted by a
+  signing document; single-change pieces like little C would.
+- **Encryption open items** are in Findings §6 below.
 
 ### Rebase notes (subduction, onto main's minimized tree store)
 
@@ -89,9 +158,7 @@ Rules agreed with Orion:
   it may rebuild freed hashes, but in JS on a loaded 10k-change doc it measured
   ~1 ms for a normal save and ~11 ms for a cut deep inside a 1,255-change
   fragment. The JS adapter now uses `true`.
-- At handoff `cargo fmt --check`, `cargo clippy --workspace --all-targets` and
-  `cargo test --workspace` were clean, and `automerge_subduction_wasm` checked
-  for `wasm32-unknown-unknown`.
+- Format with `cargo +nightly fmt --all` (rustfmt.toml uses nightly options).
 
 ## In the `WIP: little C, partial fragments, benches` commit
 
@@ -110,25 +177,15 @@ Rules agreed with Orion:
   **Decided:** nothing calls compact on the Rust server. It keeps every
   record forever, so it always holds the full index and can send little C to
   any stuck peer. Only clients (the JS adapter) compact.
-- Last full run: 813 tests passed across sedimentree_core, subduction_core,
-  subduction_websocket, sedimentree_fs_storage and subduction_redb_storage;
-  clippy clean on the changed crates.
+- Last full run (after the rebase): 1308 passed, 0 failed, workspace minus
+  `subduction_cli`. New test `compaction_keeps_the_window_of_later_ranges`
+  guards the `Retire` fix.
 
 ## automerge-repo side
 
-```sh
-cd ~/automerge-repo && git switch hashless   # from origin/repo-v3, nothing ported yet
-```
-
-**`hashless` now starts from `origin/repo-v3`.** On that branch Subduction is
-its own package (`packages/automerge-repo-subduction`: `index.ts`, `storage.ts`,
-`session.ts`, `watch.ts`, `sync-policy.ts`) on top of a generic sedimentree
-backend in `packages/automerge-repo/src/sedimentree/`. `source.ts` no longer
-exists, and the comment at `automerge-repo-subduction/src/index.ts:779` says
-"Repo owns compaction". So the adapter changes below (little C, split
-known commits/fragments, compact with retention) must be **re-ported**, not
-rebased. The old version is on local branch `hashless-v2` (`6616467c`) for
-reference.
+The sections below describe the **old** adapter on `hashless-v2`
+(`packages/automerge-repo/src/subduction/source.ts`). The setup steps still
+apply to `hashless`.
 
 ### Setup
 
@@ -158,7 +215,7 @@ reference.
    - Subduction tests: `npx -y pnpm@11.5.0 exec vitest run packages/automerge-repo/test/subduction`
    - Whole package: `npx -y pnpm@11.5.0 exec vitest run packages/automerge-repo`
      (last run: 776 passed, 8 skipped).
-   - `RustNextPeer.test.ts` (full contents at the end of this file) runs
+   - `RustNextPeer.test.ts` (on `hashless-v2`) runs
      `cargo run --example next_peer` in `../subduction` (override with
      `SUBDUCTION_DIR`). It timed out once in a full run that overlapped another
      vitest run, then passed 3 of 3 alone and in the next full run.
@@ -205,7 +262,8 @@ reference.
 ## Findings
 
 1. **npm `@automerge/automerge` 3.3.2 can't read `next` bundles.** `fragments_after`
-   writes chunk type 4 (the new bundle format). 3.3.2's `loadIncremental` quietly
+   writes the new bundle chunk (type 4 at the time; **type 5** since the signing
+   port). 3.3.2's `loadIncremental` quietly
    ignores it: no error, no data. That is why the JS automerge override to
    `../automerge/javascript` is needed.
 2. **Out-of-order loads in `next` mode.** `load_incremental` into an *empty*
@@ -273,135 +331,5 @@ reference.
 - Check whether `covered_count` can double-count (overlapping level-1+ fragments).
 - Optionally upstream `RustNextPeer.test.ts` to automerge-repo (it needs cargo
   and the side-by-side layout, so probably as an opt-in test).
-
-## `RustNextPeer.test.ts` (full contents)
-
-```ts
-import { describe, it, expect, afterEach } from "vitest"
-import { once } from "events"
-import { execFile } from "child_process"
-import { promisify } from "util"
-import path from "path"
-import { WebSocketServer } from "ws"
-
-import {
-  Subduction,
-  MemorySigner,
-  MemoryStorage,
-} from "@automerge/automerge-subduction"
-import { Repo } from "../../src/Repo.js"
-import { DummyStorageAdapter } from "../../src/helpers/DummyStorageAdapter.js"
-import { type PeerId } from "../../src/types.js"
-import { toSedimentreeId } from "../../src/subduction/helpers.js"
-import { WebSocketTransport } from "../../src/subduction/websocket-transport.js"
-import { awaitDoc } from "../helpers/awaitDoc.js"
-import { waitFor } from "../helpers/waitFor.js"
-
-// A Rust peer (subduction's `next_peer` example, built on automerge::next)
-// pulls a document a JS Repo created, checks it, edits it, and pushes back.
-const SUBDUCTION_DIR =
-  process.env.SUBDUCTION_DIR ??
-  path.resolve(__dirname, "../../../../../subduction")
-
-const run = promisify(execFile)
-
-async function runRustPeer(args: string[]) {
-  // Async on purpose: the server lives in this process's event loop.
-  return run(
-    "cargo",
-    [
-      "run",
-      "-q",
-      "-p",
-      "automerge_subduction_ingest",
-      "--example",
-      "next_peer",
-      "--",
-      ...args,
-    ],
-    { cwd: SUBDUCTION_DIR, timeout: 120_000 }
-  )
-}
-
-async function startSubductionServer() {
-  const subduction = new Subduction({
-    signer: new MemorySigner(),
-    storage: new MemoryStorage(),
-  })
-  const wss = new WebSocketServer({ port: 0 })
-  await once(wss, "listening")
-  const address = wss.address()
-  if (typeof address === "string") throw new Error("unexpected address type")
-  const serviceName = `localhost:${address.port}`
-
-  wss.on("connection", ws => {
-    subduction
-      .acceptTransport(new WebSocketTransport(ws as any), serviceName)
-      .catch(e => console.error("acceptTransport failed:", e))
-  })
-
-  return {
-    url: `ws://localhost:${address.port}`,
-    serviceName,
-    subduction,
-    async close() {
-      await subduction.disconnectAll()
-      await new Promise<void>((resolve, reject) =>
-        wss.close(err => (err ? reject(err) : resolve()))
-      )
-    },
-  }
-}
-
-describe("JS Repo ↔ Rust automerge::next peer via Subduction", () => {
-  const cleanups: (() => Promise<void> | void)[] = []
-  afterEach(async () => {
-    for (const c of cleanups.splice(0).reverse()) await c()
-  })
-
-  it("Rust pulls the JS edit, and JS receives the Rust edit", async () => {
-    const server = await startSubductionServer()
-    cleanups.push(() => server.close())
-
-    const repo = new Repo({
-      peerId: "js-client" as PeerId,
-      storage: new DummyStorageAdapter(),
-      subductionWebsocketEndpoints: [server.url],
-    })
-    cleanups.push(() => repo.shutdown())
-
-    const handle = repo.create<{ fromJs?: string; fromRust?: string }>()
-    handle.change(d => {
-      d.fromJs = "hello from js"
-    })
-
-    const sid = toSedimentreeId(handle.documentId)
-    await waitFor(async () => {
-      const blobs = await server.subduction.getBlobs(sid)
-      expect(blobs?.length ?? 0).toBeGreaterThan(0)
-    }, 10_000)
-
-    const { stderr } = await runRustPeer([
-      "--server",
-      server.url,
-      "--service-name",
-      server.serviceName,
-      "--doc-id",
-      handle.url,
-      "--expect",
-      "fromJs=hello from js",
-      "--put",
-      "fromRust=hello from rust",
-    ])
-    expect(stderr).toContain("saw fromJs=hello from js")
-
-    await awaitDoc(handle, h => h.doc()?.fromRust === "hello from rust", {
-      timeout: 10_000,
-    })
-    expect(handle.doc()).toEqual({
-      fromJs: "hello from js",
-      fromRust: "hello from rust",
-    })
-  }, 180_000)
-})
-```
+- The automerge-repo test counts above (776 passed) are from `hashless-v2`;
+  nothing has been run on `repo-v3` yet.
