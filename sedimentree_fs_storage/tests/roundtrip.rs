@@ -571,6 +571,31 @@ async fn saves_register_tree_id_conformance() -> testresult::TestResult {
     .await?;
     conformance::assert_fragment_save_registers_tree_id::<Sendable, _>(&storage, fragment).await;
 
+    // One head, three fragments: `deep` holds everything the other two do.
+    let (head, tree) = (CommitId::new([0x31; 32]), make_sedimentree_id(0x30));
+    let seal = |boundary: u8, checkpoints: Vec<u8>, blob: u8| {
+        VerifiedMeta::<Fragment>::seal::<Sendable, _>(
+            &signer,
+            (
+                tree,
+                head,
+                BTreeSet::from([CommitId::new([boundary; 32])]),
+                checkpoints
+                    .into_iter()
+                    .map(|c| CommitId::new([c; 32]))
+                    .collect::<Vec<_>>(),
+            ),
+            VerifiedBlobMeta::new(Blob::new(vec![blob; 16])),
+        )
+    };
+    let shallower = seal(0x32, vec![], 1).await?;
+    let shallow = seal(0x33, vec![0x32], 2).await?;
+    let deep = seal(0x34, vec![0x32, 0x33], 3).await?;
+    conformance::assert_deeper_fragment_replaces_shallower::<Sendable, _>(
+        &storage, shallower, shallow, deep,
+    )
+    .await;
+
     let batch_tree = make_sedimentree_id(0x72);
     let batch_commit: VerifiedMeta<LooseCommit> = VerifiedMeta::seal::<Sendable, _>(
         &signer,

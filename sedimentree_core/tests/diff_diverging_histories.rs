@@ -51,8 +51,8 @@ fn identical_trees_have_empty_diff() {
     let local = tree(vec![a.clone(), b.clone(), c.clone()]);
     let remote = tree(vec![a, b, c]);
 
-    let summary = remote.fingerprint_summarize(&SEED);
-    let diff = local.diff_remote_fingerprints(&summary);
+    let summary = remote.fingerprint_summarize(&SEED, &CountLeadingZeroBytes);
+    let diff = local.diff_remote_fingerprints(&summary, &CountLeadingZeroBytes);
 
     assert!(diff.local_only_commits.is_empty());
     assert!(diff.remote_only_commit_fingerprints.is_empty());
@@ -63,8 +63,8 @@ fn empty_local_full_remote_requests_all() {
     let local = tree(vec![]);
     let remote = tree(vec![commit(1, &[]), commit(2, &[head(1)])]);
 
-    let summary = remote.fingerprint_summarize(&SEED);
-    let diff = local.diff_remote_fingerprints(&summary);
+    let summary = remote.fingerprint_summarize(&SEED, &CountLeadingZeroBytes);
+    let diff = local.diff_remote_fingerprints(&summary, &CountLeadingZeroBytes);
 
     assert_eq!(diff.local_only_commits.len(), 0);
     assert_eq!(diff.remote_only_commit_fingerprints.len(), 2);
@@ -75,8 +75,8 @@ fn full_local_empty_remote_sends_all() {
     let local = tree(vec![commit(1, &[]), commit(2, &[head(1)])]);
     let remote = tree(vec![]);
 
-    let summary = remote.fingerprint_summarize(&SEED);
-    let diff = local.diff_remote_fingerprints(&summary);
+    let summary = remote.fingerprint_summarize(&SEED, &CountLeadingZeroBytes);
+    let diff = local.diff_remote_fingerprints(&summary, &CountLeadingZeroBytes);
 
     assert_eq!(diff.local_only_commits.len(), 2);
     assert!(diff.remote_only_commit_fingerprints.is_empty());
@@ -97,8 +97,8 @@ fn disjoint_histories_send_full_sets_in_both_directions() {
         commit(22, &[head(21)]),
     ]);
 
-    let summary = remote.fingerprint_summarize(&SEED);
-    let diff = local.diff_remote_fingerprints(&summary);
+    let summary = remote.fingerprint_summarize(&SEED, &CountLeadingZeroBytes);
+    let diff = local.diff_remote_fingerprints(&summary, &CountLeadingZeroBytes);
 
     assert_eq!(diff.local_only_commits.len(), 3);
     assert_eq!(diff.remote_only_commit_fingerprints.len(), 3);
@@ -120,8 +120,8 @@ fn disjoint_histories_unequal_sizes() {
     assert_eq!(remote_commits.len(), 20);
     let remote = tree(remote_commits);
 
-    let summary = remote.fingerprint_summarize(&SEED);
-    let diff = local.diff_remote_fingerprints(&summary);
+    let summary = remote.fingerprint_summarize(&SEED, &CountLeadingZeroBytes);
+    let diff = local.diff_remote_fingerprints(&summary, &CountLeadingZeroBytes);
 
     assert_eq!(diff.local_only_commits.len(), 19);
     assert_eq!(diff.remote_only_commit_fingerprints.len(), 20);
@@ -139,8 +139,8 @@ fn forked_after_shared_prefix() {
     let local = tree(vec![a.clone(), b.clone(), c]);
     let remote = tree(vec![a, b, d]);
 
-    let summary = remote.fingerprint_summarize(&SEED);
-    let diff = local.diff_remote_fingerprints(&summary);
+    let summary = remote.fingerprint_summarize(&SEED, &CountLeadingZeroBytes);
+    let diff = local.diff_remote_fingerprints(&summary, &CountLeadingZeroBytes);
 
     assert_eq!(diff.local_only_commits.len(), 1);
     assert_eq!(*diff.local_only_commits[0].0, head(3));
@@ -157,8 +157,8 @@ fn remote_is_prefix_of_local() {
     let local = tree(vec![a.clone(), b.clone(), c.clone(), d]);
     let remote = tree(vec![a, b]);
 
-    let summary = remote.fingerprint_summarize(&SEED);
-    let diff = local.diff_remote_fingerprints(&summary);
+    let summary = remote.fingerprint_summarize(&SEED, &CountLeadingZeroBytes);
+    let diff = local.diff_remote_fingerprints(&summary, &CountLeadingZeroBytes);
 
     assert_eq!(diff.local_only_commits.len(), 2);
     let sent_ids: BTreeSet<CommitId> = diff.local_only_commits.iter().map(|(id, _)| **id).collect();
@@ -177,8 +177,8 @@ fn local_is_prefix_of_remote() {
     let local = tree(vec![a.clone(), b.clone()]);
     let remote = tree(vec![a, b, c, d]);
 
-    let summary = remote.fingerprint_summarize(&SEED);
-    let diff = local.diff_remote_fingerprints(&summary);
+    let summary = remote.fingerprint_summarize(&SEED, &CountLeadingZeroBytes);
+    let diff = local.diff_remote_fingerprints(&summary, &CountLeadingZeroBytes);
 
     assert!(diff.local_only_commits.is_empty());
     assert_eq!(diff.remote_only_commit_fingerprints.len(), 2);
@@ -195,8 +195,8 @@ fn ancestry_pruning_drops_ancestors_of_shared_tip() {
     let local = tree(vec![a.clone(), b.clone(), c.clone(), d.clone()]);
     let remote = tree(vec![a, b, c]);
 
-    let summary = remote.fingerprint_summarize(&SEED);
-    let diff = local.diff_remote_fingerprints(&summary);
+    let summary = remote.fingerprint_summarize(&SEED, &CountLeadingZeroBytes);
+    let diff = local.diff_remote_fingerprints(&summary, &CountLeadingZeroBytes);
 
     assert_eq!(diff.local_only_commits.len(), 1);
     assert_eq!(*diff.local_only_commits[0].0, head(4));
@@ -216,8 +216,8 @@ fn loose_only_remote_does_not_imply_ancestors_are_remote_held() {
     let local = tree(vec![a.clone(), b.clone()]);
     let remote = tree(vec![b]);
 
-    let summary = remote.fingerprint_summarize(&SEED);
-    let diff = local.diff_remote_fingerprints(&summary);
+    let summary = remote.fingerprint_summarize(&SEED, &CountLeadingZeroBytes);
+    let diff = local.diff_remote_fingerprints(&summary, &CountLeadingZeroBytes);
 
     assert_eq!(diff.local_only_commits.len(), 1);
     assert_eq!(*diff.local_only_commits[0].0, head(1));
@@ -248,8 +248,8 @@ fn disjoint_branches_only_send_unique_commits() {
     ]);
     let remote = tree(vec![root, b1, c1]);
 
-    let summary = remote.fingerprint_summarize(&SEED);
-    let diff = local.diff_remote_fingerprints(&summary);
+    let summary = remote.fingerprint_summarize(&SEED, &CountLeadingZeroBytes);
+    let diff = local.diff_remote_fingerprints(&summary, &CountLeadingZeroBytes);
 
     assert_eq!(diff.local_only_commits.len(), 2);
     let sent_ids: BTreeSet<CommitId> = diff.local_only_commits.iter().map(|(id, _)| **id).collect();
@@ -269,8 +269,8 @@ fn diamond_dag_with_remote_holding_only_merge_sends_all_ancestors() {
     let local = tree(vec![root, b1, b2, merge.clone()]);
     let remote = tree(vec![merge]);
 
-    let summary = remote.fingerprint_summarize(&SEED);
-    let diff = local.diff_remote_fingerprints(&summary);
+    let summary = remote.fingerprint_summarize(&SEED, &CountLeadingZeroBytes);
+    let diff = local.diff_remote_fingerprints(&summary, &CountLeadingZeroBytes);
 
     let sent_ids: BTreeSet<CommitId> = diff.local_only_commits.iter().map(|(id, _)| **id).collect();
     assert_eq!(diff.local_only_commits.len(), 3);
@@ -298,8 +298,8 @@ fn many_parallel_chains_no_loose_pruning() {
     // Remote has only the last commit of the first chain.
     let remote = tree(vec![commit(12, &[head(11)])]);
 
-    let summary = remote.fingerprint_summarize(&SEED);
-    let diff = local.diff_remote_fingerprints(&summary);
+    let summary = remote.fingerprint_summarize(&SEED, &CountLeadingZeroBytes);
+    let diff = local.diff_remote_fingerprints(&summary, &CountLeadingZeroBytes);
 
     // 15 total - 1 shared (commit 12) = 14 to send.
     assert_eq!(diff.local_only_commits.len(), 14);
@@ -320,8 +320,8 @@ fn minimize_loose_only_preserves_fingerprints() {
     let depth_metric = CountLeadingZeroBytes;
     let minimized = local.minimize(&depth_metric);
 
-    let summary_raw = local.fingerprint_summarize(&SEED);
-    let summary_min = minimized.fingerprint_summarize(&SEED);
+    let summary_raw = local.fingerprint_summarize(&SEED, &CountLeadingZeroBytes);
+    let summary_min = minimized.fingerprint_summarize(&SEED, &CountLeadingZeroBytes);
 
     assert_eq!(
         summary_raw.commit_fingerprints(),

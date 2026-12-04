@@ -227,7 +227,7 @@ async fn fingerprint_summary_has_all_items_after_add_sedimentree() -> TestResult
 
     // Check fingerprint summary BEFORE adding to subduction
     let seed = FingerprintSeed::new(123, 456);
-    let summary = sedimentree.fingerprint_summarize(&seed);
+    let summary = sedimentree.fingerprint_summarize(&seed, &CountLeadingZeroBytes);
     // 10 loose commits + 1 fragment head = 11 ownership fingerprints.
     // The excluded boundary is not claimed as held.
     assert_eq!(
@@ -243,7 +243,7 @@ async fn fingerprint_summary_has_all_items_after_add_sedimentree() -> TestResult
 
     // Now check after minimize
     let minimized = sedimentree.minimize(&CountLeadingZeroBytes);
-    let minimized_summary = minimized.fingerprint_summarize(&seed);
+    let minimized_summary = minimized.fingerprint_summarize(&seed, &CountLeadingZeroBytes);
     assert_eq!(
         minimized_summary.commit_fingerprints().len(),
         11,

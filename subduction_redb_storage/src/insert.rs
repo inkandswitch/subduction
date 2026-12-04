@@ -13,11 +13,11 @@ use sedimentree_core::{
     blob::has_meta::HasBlobMeta, crypto::digest::Digest, fragment::Fragment, id::SedimentreeId,
     loose_commit::LooseCommit,
 };
-use subduction_crypto::verified_meta::VerifiedMeta;
+use subduction_crypto::{signed::Signed, verified_meta::VerifiedMeta};
 
 use crate::{
     blob_store::write_blob_file_sync,
-    codec::{encode_external, encode_inline},
+    codec::{encode_external, encode_inline, split_meta},
     error::RedbStorageError,
     key::{Key96, key96},
 };
@@ -29,6 +29,8 @@ pub(crate) struct PendingInsert {
     meta: Vec<u8>,
     blob: Vec<u8>,
     blob_digest: [u8; 32],
+    /// The payload, for a fragment: used to find the records it replaces.
+    fragment: Option<Fragment>,
 }
 
 /// Resolve a verified commit into its key and payloads, consuming it so the
@@ -44,6 +46,7 @@ pub(crate) fn pending_commit(
         meta: signed.as_bytes().to_vec(),
         blob: blob.into_contents(),
         blob_digest: *payload.blob_meta().digest().as_bytes(),
+        fragment: None,
     }
 }
 
@@ -60,6 +63,7 @@ pub(crate) fn pending_fragment(
         meta: signed.as_bytes().to_vec(),
         blob: blob.into_contents(),
         blob_digest: *payload.blob_meta().digest().as_bytes(),
+        fragment: Some(payload),
     }
 }
 
@@ -120,5 +124,47 @@ pub(crate) fn insert_compound(
         table.insert(&item.key, encode_inline(&item.meta, &item.blob).as_slice())?;
     }
 
+    Ok(())
+}
+
+/// Insert a fragment and remove the records under the same head that it
+/// takes the place of (see [`Fragment::supersedes`]), in the surrounding
+/// transaction: a reader sees the old record or the new one, never neither.
+///
+/// The removed record's external blob file, if any, is left as a
+/// content-addressed orphan, as it is when a fragment is deleted.
+pub(crate) fn insert_fragment(
+    table: &mut redb::Table<'_, &'static [u8; 96], &'static [u8]>,
+    item: &PendingInsert,
+    inline_threshold: usize,
+) -> Result<(), RedbStorageError> {
+    insert_compound(table, item, inline_threshold)?;
+    let Some(fragment) = &item.fragment else {
+        return Ok(());
+    };
+
+    // Every record under this (tree, head) prefix.
+    let (mut lo, mut hi) = (item.key, item.key);
+    for (l, h) in lo.iter_mut().zip(hi.iter_mut()).skip(64) {
+        *l = 0;
+        *h = 0xff;
+    }
+
+    let mut superseded: Vec<Key96> = Vec::new();
+    for entry in table.range::<&[u8; 96]>(&lo..=&hi)? {
+        let (key, value) = entry?;
+        if *key.value() == item.key {
+            continue;
+        }
+        let held = split_meta(value.value())
+            .and_then(|(_, meta)| Signed::<Fragment>::try_decode(&meta).ok())
+            .and_then(|signed| signed.try_decode_trusted_payload().ok());
+        if held.is_some_and(|held| fragment.supersedes(&held)) {
+            superseded.push(*key.value());
+        }
+    }
+    for key in &superseded {
+        table.remove(key)?;
+    }
     Ok(())
 }

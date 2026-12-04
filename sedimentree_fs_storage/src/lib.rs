@@ -613,6 +613,59 @@ where
     out
 }
 
+/// Remove the fragment records in `item`'s head directory that the fragment
+/// just written takes the place of (see [`Fragment::supersedes`]).
+///
+/// Runs after the new record is durable, so an interruption leaves both
+/// records rather than neither. Each old record's `.meta` goes first: a
+/// `.blob` without its `.meta` is not a record, so a half-removed one is
+/// never read. Must be called from a blocking context.
+fn remove_superseded_fragments_sync(item: &PendingWrite) -> Result<(), FsStorageError> {
+    let Some(names) = list_dir_names_sync(&item.id_dir)? else {
+        return Ok(());
+    };
+    let stems = complete_pair_stems_sorted(&names);
+    if stems.len() < 2 {
+        return Ok(());
+    }
+    let decode = |bytes: &[u8]| {
+        Signed::<Fragment>::try_decode(bytes)
+            .and_then(|signed| signed.try_decode_trusted_payload())
+            .ok()
+    };
+    let Some(saved) = decode(&item.signed_data) else {
+        return Ok(());
+    };
+    let own = item.meta_path.file_stem().and_then(|stem| stem.to_str());
+
+    let mut removed = false;
+    for stem in stems {
+        if Some(stem) == own {
+            continue;
+        }
+        let meta_path = item.id_dir.join(format!("{stem}.meta"));
+        let held = match std::fs::read(&meta_path) {
+            Ok(bytes) => decode(&bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if held.is_some_and(|held| saved.supersedes(&held)) {
+            for path in [meta_path, item.id_dir.join(format!("{stem}.blob"))] {
+                if let Err(e) = std::fs::remove_file(&path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(e.into());
+                }
+            }
+            removed = true;
+        }
+    }
+    if removed {
+        fsync_dir_sync(&item.id_dir)?;
+    }
+    Ok(())
+}
+
 /// Number of leading [`SedimentreeId`] bytes used as the on-disk bucket name
 /// under `trees/`. Two bytes give 65,536 buckets (`0000`..`ffff`).
 ///
@@ -1194,7 +1247,12 @@ impl Storage<Sendable> for FsStorage {
             // Single blocking-pool hop for the whole CAS + write + rename
             // sequence; see `save_loose_commit` for the rationale.
             let item = self.build_fragment_write(sedimentree_id, &verified)?;
-            tokio::task::spawn_blocking(move || write_compound_sync(&item)).await??;
+            tokio::task::spawn_blocking(move || {
+                write_compound_sync(&item)?;
+                // Only now that the new record is durable.
+                remove_superseded_fragments_sync(&item)
+            })
+            .await??;
 
             // Contract: persisting an item registers its sedimentree id —
             // after the durable write, so a failed write doesn't leave a
@@ -1433,6 +1491,11 @@ impl Storage<Sendable> for FsStorage {
                 }
                 #[cfg(not(unix))]
                 drop(dirs);
+
+                // Only now that the new records are durable.
+                for item in items.iter().skip(num_commits) {
+                    remove_superseded_fragments_sync(item)?;
+                }
 
                 Ok(())
             })

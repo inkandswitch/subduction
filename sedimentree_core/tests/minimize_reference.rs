@@ -514,7 +514,7 @@ fn minimal_hash_is_stable_across_constructions() {
         });
 }
 
-/// `tree.minimize().fingerprint_summarize(seed)` is stable across
+/// `tree.minimize().fingerprint_summarize(seed, &CountLeadingZeroBytes)` is stable across
 /// constructions. `fingerprint_summarize` is itself order-independent;
 /// this pins the composed sync-flow behaviour against `minimize`'s
 /// pre-fix non-determinism.
@@ -539,10 +539,10 @@ fn fingerprint_summary_of_minimized_tree_is_stable() {
 
             let s_orig = tree
                 .minimize(&CountLeadingZeroBytes)
-                .fingerprint_summarize(&seed);
+                .fingerprint_summarize(&seed, &CountLeadingZeroBytes);
             let s_alt = alt
                 .minimize(&CountLeadingZeroBytes)
-                .fingerprint_summarize(&seed);
+                .fingerprint_summarize(&seed, &CountLeadingZeroBytes);
 
             assert_eq!(
                 s_orig, s_alt,

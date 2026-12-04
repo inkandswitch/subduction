@@ -82,6 +82,8 @@ export class Subduction {
     getCommits(id: SedimentreeId): Promise<CommitMetadata[] | undefined>;
     getFragments(id: SedimentreeId): Promise<FragmentMetadata[] | undefined>;
     getHeads(id: SedimentreeId): Promise<CommitId[] | undefined>;
+    /** Delete records a fragment made redundant at least `retainMs` (default 24h) ago. Resolves to the number deleted. */
+    compact(id: SedimentreeId, retainMs?: number, nowMs?: number): Promise<number>;
     getAllHeads(): Promise<SedimentreeHeads[]>;
     sedimentreeIds(): Promise<SedimentreeId[]>;
     getConnectedPeerIds(): Promise<PeerId[]>;

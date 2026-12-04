@@ -37,6 +37,60 @@ fn insert_or_tiebreak<K: Ord + core::hash::Hash, V: Encode>(map: &mut Map<K, V>,
     }
 }
 
+/// How a fragment stands against the one a tree holds under the same head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// The tree holds no fragment with this head.
+    New,
+    /// The fragment runs further back than the held one, and holds
+    /// everything it does: it takes the held one's place.
+    Deeper,
+    /// The held fragment already holds everything this one does (or is this
+    /// one).
+    Covered,
+    /// Neither holds the other's range, or both cover the same range in
+    /// different blobs. The lower digest is kept.
+    Rival,
+}
+
+fn standing(held: Option<&Fragment>, fragment: &Fragment) -> Standing {
+    let Some(held) = held else {
+        return Standing::New;
+    };
+    if held == fragment {
+        return Standing::Covered;
+    }
+    match (fragment.reaches_past(held), held.reaches_past(fragment)) {
+        (true, false) => Standing::Deeper,
+        (false, true) => Standing::Covered,
+        _ => Standing::Rival,
+    }
+}
+
+/// Insert `fragment` keyed by its head. A tree holds one fragment per head:
+/// of two with the same head, the one that runs further back is kept (it
+/// holds everything the other does), and otherwise the lower digest.
+/// Returns `true` if no fragment had that head.
+fn insert_fragment(map: &mut Map<CommitId, Fragment>, fragment: Fragment) -> bool {
+    match map.entry(fragment.head()) {
+        Entry::Vacant(e) => {
+            e.insert(fragment);
+            true
+        }
+        Entry::Occupied(mut e) => {
+            let replace = match standing(Some(e.get()), &fragment) {
+                Standing::Deeper => true,
+                Standing::Rival => Digest::hash(&fragment) < Digest::hash(e.get()),
+                Standing::New | Standing::Covered => false,
+            };
+            if replace {
+                e.insert(fragment);
+            }
+            false
+        }
+    }
+}
+
 /// A compact summary of a [`Sedimentree`] for wire transmission.
 ///
 /// Uses SipHash-2-4 fingerprints instead of full structural data.
@@ -45,8 +99,11 @@ fn insert_or_tiebreak<K: Ord + core::hash::Hash, V: Encode>(map: &mut Map<K, V>,
 ///
 /// Both sets use `Fingerprint<CommitId>`: their roles are distinguished
 /// by field, not by type. Commit fingerprints claim payload ownership;
-/// fragment fingerprints identify fragment heads. Boundaries are not
-/// transmitted, so ancestry pruning requires locally known fragment metadata.
+/// fragment fingerprints identify a fragment by its head, together with
+/// its boundary when it stops short of the range its head's depth gives
+/// (see [`FragmentSummary::fingerprint`](crate::fragment::FragmentSummary::fingerprint)).
+/// The boundaries themselves are not transmitted, so ancestry pruning
+/// requires locally known fragment metadata.
 ///
 /// Bandwidth: ~16 bytes (seed) + 8 bytes per item, vs ~100+ bytes
 /// per item with [`SedimentreeSummary`].
@@ -192,12 +249,24 @@ pub struct Diff<'a> {
     pub right_missing_commits: Vec<&'a LooseCommit>,
 }
 
+/// What [`Sedimentree::minimize_in_place_indexed`] removed.
+#[derive(Debug, Clone, Default)]
+pub struct Dropped {
+    /// Each dropped loose commit, mapped to the head of a covered range it
+    /// belongs to.
+    pub subsumed: Map<CommitId, CommitId>,
+    /// Heads of the fragments a deeper fragment made redundant.
+    pub fragments: Vec<CommitId>,
+}
+
 /// The heads that survive minimization, computed once and consumed by both
 /// [`Sedimentree::minimize`] (rebuild) and [`Sedimentree::minimize_in_place`]
 /// (retain). See [`Sedimentree::keep_sets`].
 struct KeepSets {
     fragment_heads: Set<CommitId>,
     commit_heads: Set<CommitId>,
+    /// Dropped commit → head of a covered range it belongs to.
+    subsumed: Map<CommitId, CommitId>,
 }
 
 /// All of the Sedimentree metadata about all the fragments for a series of payload.
@@ -220,7 +289,7 @@ impl Sedimentree {
     pub fn new(fragments: Vec<Fragment>, commits: Vec<LooseCommit>) -> Self {
         let mut fragment_map = Map::new();
         for f in fragments {
-            insert_or_tiebreak(&mut fragment_map, f.head(), f);
+            insert_fragment(&mut fragment_map, f);
         }
         let mut commit_map = Map::new();
         for c in commits {
@@ -234,8 +303,8 @@ impl Sedimentree {
 
     /// Merge another [`Sedimentree`] into this one.
     pub fn merge(&mut self, other: Sedimentree) {
-        for (id, f) in other.fragments {
-            insert_or_tiebreak(&mut self.fragments, id, f);
+        for f in other.fragments.into_values() {
+            insert_fragment(&mut self.fragments, f);
         }
         for (id, c) in other.commits {
             insert_or_tiebreak(&mut self.commits, id, c);
@@ -295,19 +364,15 @@ impl Sedimentree {
     ///
     /// Returns `true` if the fragment was not already present
     pub fn add_fragment(&mut self, fragment: Fragment) -> bool {
-        let id = fragment.head();
-        match self.fragments.entry(id) {
-            Entry::Vacant(e) => {
-                e.insert(fragment);
-                true
-            }
-            Entry::Occupied(mut e) => {
-                if Digest::hash(&fragment) < Digest::hash(e.get()) {
-                    e.insert(fragment);
-                }
-                false
-            }
-        }
+        insert_fragment(&mut self.fragments, fragment)
+    }
+
+    /// How `fragment` stands against the fragment this tree holds under the
+    /// same head, which is what [`add_fragment`](Self::add_fragment) would
+    /// do with it.
+    #[must_use]
+    pub fn fragment_standing(&self, fragment: &Fragment) -> Standing {
+        standing(self.fragments.get(&fragment.head()), fragment)
     }
 
     /// Compute the difference between two local [`Sedimentree`]s.
@@ -376,6 +441,12 @@ impl Sedimentree {
     #[must_use]
     pub fn has_fragment(&self, id: CommitId) -> bool {
         self.fragments.contains_key(&id)
+    }
+
+    /// The fragment this tree holds under the given head, if any.
+    #[must_use]
+    pub fn fragment(&self, head: CommitId) -> Option<&Fragment> {
+        self.fragments.get(&head)
     }
 
     /// Returns true if this [`Sedimentree`] has a fragment starting with the given digest.
@@ -555,6 +626,7 @@ impl Sedimentree {
         let KeepSets {
             fragment_heads,
             commit_heads,
+            ..
         } = self.keep_sets(depth_metric);
 
         let minimized_fragments: Vec<Fragment> = self
@@ -587,14 +659,34 @@ impl Sedimentree {
     /// Avoids cloning every retained fragment/commit and rebuilding the maps,
     /// which [`minimize`](Self::minimize) must do to leave `self` intact.
     pub fn minimize_in_place<M: DepthMetric>(&mut self, depth_metric: &M) {
+        drop(self.minimize_in_place_indexed(depth_metric));
+    }
+
+    /// [`minimize_in_place`](Self::minimize_in_place), returning each loose
+    /// commit it dropped, mapped to the head of a covered range the commit
+    /// belongs to. The loose commit for that head is what ties the dropped
+    /// commit to the fragment covering it.
+    pub fn minimize_in_place_indexed<M: DepthMetric>(&mut self, depth_metric: &M) -> Dropped {
         let KeepSets {
             fragment_heads,
             commit_heads,
+            subsumed,
         } = self.keep_sets(depth_metric);
+
+        let fragments = self
+            .fragments
+            .keys()
+            .filter(|head| !fragment_heads.contains(*head))
+            .copied()
+            .collect();
 
         self.fragments
             .retain(|head, _| fragment_heads.contains(head));
         self.commits.retain(|head, _| commit_heads.contains(head));
+        Dropped {
+            subsumed,
+            fragments,
+        }
     }
 
     /// Compute the set of fragment heads and commit heads that survive
@@ -669,11 +761,12 @@ impl Sedimentree {
 
         // Prune loose commits whose ranges are covered by kept fragments.
         let dag = commit_dag::CommitDag::from_commits(self.commits.values());
-        let commit_heads = dag.simplify(&minimized_fragments, depth_metric);
+        let (commit_heads, subsumed) = dag.simplify_indexed(&minimized_fragments, depth_metric);
 
         KeepSets {
             fragment_heads,
             commit_heads,
+            subsumed,
         }
     }
 
@@ -708,7 +801,11 @@ impl Sedimentree {
     /// using the given seed. Much smaller than [`summarize`](Self::summarize)
     /// for wire transmission.
     #[must_use]
-    pub fn fingerprint_summarize(&self, seed: &FingerprintSeed) -> FingerprintSummary {
+    pub fn fingerprint_summarize<M: DepthMetric>(
+        &self,
+        seed: &FingerprintSeed,
+        depth_metric: &M,
+    ) -> FingerprintSummary {
         let mut commit_fingerprints: BTreeSet<Fingerprint<CommitId>> = self
             .commits
             .values()
@@ -722,8 +819,8 @@ impl Sedimentree {
 
         let fragment_fingerprints = self
             .fragments
-            .keys()
-            .map(|id| Fingerprint::new(seed, id))
+            .values()
+            .map(|fragment| fragment.fingerprint(seed, depth_metric))
             .collect();
 
         FingerprintSummary::new(*seed, commit_fingerprints, fragment_fingerprints)
@@ -741,7 +838,11 @@ impl Sedimentree {
     /// [`FingerprintResolver::resolve_fragment`] to reverse-lookup echoed
     /// fingerprints.
     #[must_use]
-    pub fn fingerprint_resolver(&self, seed: &FingerprintSeed) -> FingerprintResolver {
+    pub fn fingerprint_resolver<M: DepthMetric>(
+        &self,
+        seed: &FingerprintSeed,
+        depth_metric: &M,
+    ) -> FingerprintResolver {
         let commit_fp_to_id: Map<Fingerprint<CommitId>, CommitId> = self
             .commits
             .iter()
@@ -750,8 +851,8 @@ impl Sedimentree {
 
         let fragment_fp_to_id: Map<Fingerprint<CommitId>, CommitId> = self
             .fragments
-            .keys()
-            .map(|id| (Fingerprint::new(seed, id), *id))
+            .iter()
+            .map(|(id, fragment)| (fragment.fingerprint(seed, depth_metric), *id))
             .collect();
 
         let mut commit_fingerprints: BTreeSet<Fingerprint<CommitId>> =
@@ -781,9 +882,10 @@ impl Sedimentree {
     /// items the requestor is missing, and echoed fingerprints for items
     /// the responder is missing.
     #[must_use]
-    pub fn diff_remote_fingerprints<'a>(
+    pub fn diff_remote_fingerprints<'a, M: DepthMetric>(
         &'a self,
         remote: &FingerprintSummary,
+        depth_metric: &M,
     ) -> FingerprintDiff<'a> {
         let seed = remote.seed();
 
@@ -805,7 +907,7 @@ impl Sedimentree {
         for fragment in self.fragments.values().filter(|fragment| {
             remote
                 .fragment_fingerprints
-                .contains(&Fingerprint::new(seed, &fragment.head()))
+                .contains(&fragment.fingerprint(seed, depth_metric))
         }) {
             // Each fragment has its own stopping points. Do not use `covered`
             // as the visited set: an overlapping fragment may extend further.
@@ -826,10 +928,10 @@ impl Sedimentree {
         let local_only_fragments: Vec<(&CommitId, &Fragment)> = self
             .fragments
             .iter()
-            .filter(|(id, _)| {
+            .filter(|(_, fragment)| {
                 !remote
                     .fragment_fingerprints
-                    .contains(&Fingerprint::new(seed, id))
+                    .contains(&fragment.fingerprint(seed, depth_metric))
             })
             .collect();
 
@@ -848,8 +950,8 @@ impl Sedimentree {
 
         let local_fragment_fps: BTreeSet<Fingerprint<CommitId>> = self
             .fragments
-            .keys()
-            .map(|id| Fingerprint::new(seed, id))
+            .values()
+            .map(|fragment| fragment.fingerprint(seed, depth_metric))
             .collect();
 
         let remote_only_commit_fingerprints: Vec<Fingerprint<CommitId>> = remote
@@ -872,6 +974,85 @@ impl Sedimentree {
             remote_only_commit_fingerprints,
             remote_only_fragment_fingerprints,
         }
+    }
+
+    /// [`diff_remote_fingerprints`](Self::diff_remote_fingerprints), but
+    /// also withholds loose commits covered by a fragment the remote holds
+    /// and this tree does not.
+    ///
+    /// A fragment of depth `d` headed by a local loose commit `C` runs from
+    /// `C` down to the first commits of depth `d` or more, so the local
+    /// parent links give the range it would hold at each depth up to `C`'s
+    /// own, and the boundary that the fingerprint of a fragment below
+    /// `C`'s depth takes in. Where one of those matches a remote
+    /// fingerprint, the commits passed on the way are already inside the
+    /// remote's fragment blob, and sending them would hand the remote loose
+    /// commits it has pruned and can no longer tie to the fragment.
+    ///
+    /// A fragment at `C`'s own depth is fingerprinted by `C` alone, so a
+    /// commit missing here only ends the walk along that path. Below that
+    /// depth the boundary cannot be worked out past a gap, and the commits
+    /// are sent.
+    ///
+    /// This is what lets a fragment sent first as a single loose commit
+    /// (linking its head to the commits below) and later whole subsume the
+    /// loose commits on every peer that saw both.
+    #[must_use]
+    pub fn diff_remote_fingerprints_with_depth<'a, M: DepthMetric>(
+        &'a self,
+        remote: &FingerprintSummary,
+        depth_metric: &M,
+    ) -> FingerprintDiff<'a> {
+        let mut diff = self.diff_remote_fingerprints(remote, depth_metric);
+        if diff.local_only_commits.is_empty() || remote.fragment_fingerprints.is_empty() {
+            return diff;
+        }
+
+        let seed = remote.seed();
+        let mut covered: Set<CommitId> = Set::new();
+        for commit in self.commits.values() {
+            let head = commit.head();
+            let head_depth = depth_metric.to_depth(head);
+            'depths: for depth in 1..=head_depth.0 {
+                let depth = Depth(depth);
+                // Per-fragment visited set, as above: ranges may overlap.
+                let mut visited = Set::new();
+                let mut boundary = BTreeSet::new();
+                let mut stack: Vec<CommitId> = commit.parents().iter().copied().collect();
+                while let Some(id) = stack.pop() {
+                    if depth_metric.to_depth(id) >= depth {
+                        boundary.insert(id);
+                        continue;
+                    }
+                    if !visited.insert(id) {
+                        continue;
+                    }
+                    if let Some(member) = self.commits.get(&id) {
+                        stack.extend(member.parents().iter().copied());
+                    } else if let Some(inner) = self.fragments.get(&id) {
+                        // A shallower fragment lies wholly inside this one.
+                        stack.extend(inner.boundary().iter().copied());
+                    } else if depth < head_depth {
+                        // The boundary is unknown past a gap.
+                        continue 'depths;
+                    }
+                }
+                if remote
+                    .fragment_fingerprints
+                    .contains(&crate::fragment::fingerprint(
+                        seed,
+                        head,
+                        &boundary,
+                        depth_metric,
+                    ))
+                {
+                    covered.extend(visited);
+                }
+            }
+        }
+        diff.local_only_commits
+            .retain(|(id, _)| !covered.contains(id));
+        diff
     }
 
     /// The heads of a Sedimentree are the end hashes of all strata which are
@@ -1808,8 +1989,8 @@ mod tests {
                 bolero::check!()
                     .with_arbitrary::<(Sedimentree, FingerprintSeed)>()
                     .for_each(|(tree, seed)| {
-                        let summary = tree.fingerprint_summarize(seed);
-                        let diff = tree.diff_remote_fingerprints(&summary);
+                        let summary = tree.fingerprint_summarize(seed, &CountLeadingZeroBytes);
+                        let diff = tree.diff_remote_fingerprints(&summary, &CountLeadingZeroBytes);
 
                         assert!(
                             diff.local_only_commits.is_empty(),
@@ -1835,8 +2016,8 @@ mod tests {
                 bolero::check!()
                     .with_arbitrary::<(Sedimentree, FingerprintSeed)>()
                     .for_each(|(tree, seed)| {
-                        let s1 = tree.fingerprint_summarize(seed);
-                        let s2 = tree.fingerprint_summarize(seed);
+                        let s1 = tree.fingerprint_summarize(seed, &CountLeadingZeroBytes);
+                        let s2 = tree.fingerprint_summarize(seed, &CountLeadingZeroBytes);
                         assert_eq!(s1, s2, "fingerprint_summarize must be deterministic");
                     });
             }
@@ -1846,7 +2027,7 @@ mod tests {
                 bolero::check!()
                     .with_arbitrary::<(Sedimentree, FingerprintSeed)>()
                     .for_each(|(tree, seed)| {
-                        let summary = tree.fingerprint_summarize(seed);
+                        let summary = tree.fingerprint_summarize(seed, &CountLeadingZeroBytes);
 
                         // Commit fingerprints include surviving loose commits PLUS
                         // fragment-head coverage fingerprints. The total
@@ -1873,8 +2054,9 @@ mod tests {
                         let mut superset = a.clone();
                         superset.merge(b.clone());
 
-                        let a_summary = a.fingerprint_summarize(seed);
-                        let diff = superset.diff_remote_fingerprints(&a_summary);
+                        let a_summary = a.fingerprint_summarize(seed, &CountLeadingZeroBytes);
+                        let diff =
+                            superset.diff_remote_fingerprints(&a_summary, &CountLeadingZeroBytes);
 
                         // The superset should have no remote-only fingerprints
                         // (everything in a is also in superset)
@@ -2234,9 +2416,9 @@ mod tests {
         #[test]
         fn minimize_multi_depth_deep_dominates_shallow() {
             // Create a deep fragment (depth 3)
-            let deep_boundary = commit_id_with_depth(1, 100);
+            let deep_boundary = commit_id_with_depth(3, 100);
             let shallow_head = commit_id_with_depth(2, 1);
-            let shallow_boundary = commit_id_with_depth(1, 101);
+            let shallow_boundary = commit_id_with_depth(2, 101);
 
             // Deep fragment has shallow's head and boundary in its checkpoints
             let deep_fragment = make_fragment_at_depth(
@@ -3157,7 +3339,7 @@ mod tests {
         use alloc::{collections::BTreeSet, vec};
 
         use crate::{
-            crypto::fingerprint::{Fingerprint, FingerprintSeed},
+            crypto::fingerprint::FingerprintSeed,
             depth::CountLeadingZeroBytes,
             fragment::Fragment,
             loose_commit::LooseCommit,
@@ -3191,7 +3373,7 @@ mod tests {
             let minimized = tree.minimize(graph.depth_metric());
 
             let seed = FingerprintSeed::new(42, 99);
-            let summary = minimized.fingerprint_summarize(&seed);
+            let summary = minimized.fingerprint_summarize(&seed, &CountLeadingZeroBytes);
 
             // Covered commits B and C should not appear in the summary
             assert!(
@@ -3229,8 +3411,8 @@ mod tests {
         #[test]
         fn fingerprint_summarize_on_minimized_excludes_dominated_fragments() {
             let shallow_head = crate::test_utils::commit_id_with_depth(2, 1);
-            let shallow_boundary = crate::test_utils::commit_id_with_depth(1, 101);
-            let deep_boundary = crate::test_utils::commit_id_with_depth(1, 100);
+            let shallow_boundary = crate::test_utils::commit_id_with_depth(2, 101);
+            let deep_boundary = crate::test_utils::commit_id_with_depth(3, 100);
 
             // Deep fragment has shallow's head and boundary in checkpoints
             let deep_fragment = crate::test_utils::make_fragment_at_depth(
@@ -3253,7 +3435,7 @@ mod tests {
             let minimized = tree.minimize(&CountLeadingZeroBytes);
 
             let seed = FingerprintSeed::new(42, 99);
-            let summary = minimized.fingerprint_summarize(&seed);
+            let summary = minimized.fingerprint_summarize(&seed, &CountLeadingZeroBytes);
 
             // Only the deep fragment should be fingerprinted
             assert_eq!(
@@ -3263,7 +3445,7 @@ mod tests {
             );
 
             // Verify it's the deep fragment, not the shallow one
-            let deep_fp = Fingerprint::new(&seed, &deep_fragment.head());
+            let deep_fp = deep_fragment.fingerprint(&seed, &CountLeadingZeroBytes);
             assert!(
                 summary.fragment_fingerprints().contains(&deep_fp),
                 "deep fragment fingerprint should be in summary"
@@ -3287,7 +3469,7 @@ mod tests {
             let minimized = tree.minimize(graph.depth_metric());
 
             let seed = FingerprintSeed::new(42, 99);
-            let summary = minimized.fingerprint_summarize(&seed);
+            let summary = minimized.fingerprint_summarize(&seed, &CountLeadingZeroBytes);
 
             // All 3 commits should survive (no fragments to cover them)
             assert_eq!(
@@ -3326,8 +3508,8 @@ mod tests {
             let remote = Sedimentree::new(vec![], vec![]);
 
             let seed = FingerprintSeed::new(42, 99);
-            let remote_summary = remote.fingerprint_summarize(&seed);
-            let diff = local.diff_remote_fingerprints(&remote_summary);
+            let remote_summary = remote.fingerprint_summarize(&seed, &CountLeadingZeroBytes);
+            let diff = local.diff_remote_fingerprints(&remote_summary, &CountLeadingZeroBytes);
 
             // Local should send exactly 1 fragment
             assert_eq!(
@@ -3370,8 +3552,9 @@ mod tests {
             let seed = FingerprintSeed::new(42, 99);
 
             // Remote tells local what it has
-            let remote_summary = remote.fingerprint_summarize(&seed);
-            let diff_at_local = local.diff_remote_fingerprints(&remote_summary);
+            let remote_summary = remote.fingerprint_summarize(&seed, &CountLeadingZeroBytes);
+            let diff_at_local =
+                local.diff_remote_fingerprints(&remote_summary, &CountLeadingZeroBytes);
 
             // Local doesn't have the fragment → remote's fragment fingerprint
             // shows up as remote-only
@@ -3422,8 +3605,8 @@ mod tests {
             let peer_b_min = peer_b.minimize(graph.depth_metric());
 
             let seed = FingerprintSeed::new(42, 99);
-            let summary_a = peer_a_min.fingerprint_summarize(&seed);
-            let summary_b = peer_b_min.fingerprint_summarize(&seed);
+            let summary_a = peer_a_min.fingerprint_summarize(&seed, &CountLeadingZeroBytes);
+            let summary_b = peer_b_min.fingerprint_summarize(&seed, &CountLeadingZeroBytes);
 
             // Fingerprint summaries should be identical
             assert_eq!(
@@ -3438,7 +3621,7 @@ mod tests {
             );
 
             // The diff between them should show nothing to send
-            let diff = peer_a_min.diff_remote_fingerprints(&summary_b);
+            let diff = peer_a_min.diff_remote_fingerprints(&summary_b, &CountLeadingZeroBytes);
             assert!(
                 diff.local_only_commits.is_empty(),
                 "no commits to send after convergence"
@@ -3579,10 +3762,10 @@ mod tests {
 
             // === Fingerprint diff ===
             let seed = FingerprintSeed::new(42, 99);
-            let local_summary = local_min.fingerprint_summarize(&seed);
-            let remote_summary = remote_min.fingerprint_summarize(&seed);
+            let local_summary = local_min.fingerprint_summarize(&seed, &CountLeadingZeroBytes);
+            let remote_summary = remote_min.fingerprint_summarize(&seed, &CountLeadingZeroBytes);
 
-            let diff = local_min.diff_remote_fingerprints(&remote_summary);
+            let diff = local_min.diff_remote_fingerprints(&remote_summary, &CountLeadingZeroBytes);
 
             // Local sends: 1 fragment + 3 commits (A, E, F) = 4 items total
             // NOT 1 fragment + 6 commits = 7 items
@@ -3627,7 +3810,8 @@ mod tests {
 
             // After minimize, remote's state matches local's
             let remote_final = remote_post_sync.minimize(&CountLeadingZeroBytes);
-            let remote_final_summary = remote_final.fingerprint_summarize(&seed);
+            let remote_final_summary =
+                remote_final.fingerprint_summarize(&seed, &CountLeadingZeroBytes);
 
             assert_eq!(
                 local_summary.commit_fingerprints(),
@@ -3786,11 +3970,12 @@ mod tests {
 
             // === Round 1: Fingerprint exchange ===
             let seed = FingerprintSeed::new(42, 99);
-            let alice_summary = alice_min.fingerprint_summarize(&seed);
-            let bob_summary = bob_min.fingerprint_summarize(&seed);
+            let alice_summary = alice_min.fingerprint_summarize(&seed, &CountLeadingZeroBytes);
+            let bob_summary = bob_min.fingerprint_summarize(&seed, &CountLeadingZeroBytes);
 
-            let alice_diff = alice_min.diff_remote_fingerprints(&bob_summary);
-            let bob_diff = bob_min.diff_remote_fingerprints(&alice_summary);
+            let alice_diff =
+                alice_min.diff_remote_fingerprints(&bob_summary, &CountLeadingZeroBytes);
+            let bob_diff = bob_min.diff_remote_fingerprints(&alice_summary, &CountLeadingZeroBytes);
 
             // Alice sends: fragment (Bob doesn't have it)
             assert_eq!(
@@ -3837,8 +4022,10 @@ mod tests {
             // so she cannot walk D's parents to re-prune those copies. Bob had
             // D during minimization and pruned B/C. One more exchange reconciles
             // the redundant copies; no history may be omitted in either round.
-            let second_diff =
-                alice_final.diff_remote_fingerprints(&bob_final.fingerprint_summarize(&seed));
+            let second_diff = alice_final.diff_remote_fingerprints(
+                &bob_final.fingerprint_summarize(&seed, &CountLeadingZeroBytes),
+                &CountLeadingZeroBytes,
+            );
             assert_eq!(
                 second_diff
                     .local_only_commits
@@ -3873,8 +4060,9 @@ mod tests {
             );
 
             // === Round 4: Verify convergence ===
-            let alice_final_summary = alice_final.fingerprint_summarize(&seed);
-            let bob_final_summary = bob_final.fingerprint_summarize(&seed);
+            let alice_final_summary =
+                alice_final.fingerprint_summarize(&seed, &CountLeadingZeroBytes);
+            let bob_final_summary = bob_final.fingerprint_summarize(&seed, &CountLeadingZeroBytes);
 
             assert_eq!(
                 alice_final_summary.commit_fingerprints(),
@@ -3888,7 +4076,8 @@ mod tests {
             );
 
             // Diff should be empty — fully converged
-            let final_diff = alice_final.diff_remote_fingerprints(&bob_final_summary);
+            let final_diff =
+                alice_final.diff_remote_fingerprints(&bob_final_summary, &CountLeadingZeroBytes);
             assert!(
                 final_diff.local_only_commits.is_empty()
                     && final_diff.local_only_fragments.is_empty()
@@ -3907,6 +4096,7 @@ mod tests {
 
         use crate::{
             crypto::fingerprint::FingerprintSeed,
+            depth::CountLeadingZeroBytes,
             loose_commit::id::CommitId,
             sedimentree::Sedimentree,
             test_utils::{TestGraph, seeded_rng},
@@ -3928,7 +4118,7 @@ mod tests {
             let seed = FingerprintSeed::new(42, 99);
 
             // Capture resolver BEFORE adding a fragment and minimizing
-            let resolver = tree.fingerprint_resolver(&seed);
+            let resolver = tree.fingerprint_resolver(&seed, &CountLeadingZeroBytes);
 
             // Verify we can resolve all commits right now
             let commit_count = resolver.summary().commit_fingerprints().len();
@@ -3991,7 +4181,7 @@ mod tests {
             let mut rng = seeded_rng(304);
             let graph = TestGraph::new(
                 &mut rng,
-                &[("a", 3), ("b", 1), ("c", 0)],
+                &[("a", 3), ("b", 1), ("c", 3)],
                 &[("a", "b"), ("b", "c")],
             );
 
@@ -4000,7 +4190,7 @@ mod tests {
             let tree = graph.to_sedimentree_with_fragments(vec![shallow]);
             let seed = FingerprintSeed::new(55, 66);
 
-            let resolver = tree.fingerprint_resolver(&seed);
+            let resolver = tree.fingerprint_resolver(&seed, &CountLeadingZeroBytes);
             let frag_count = resolver.summary().fragment_fingerprints().len();
             assert_eq!(frag_count, 1, "tree should have 1 fragment (shallow)");
             let commit_count = resolver.summary().commit_fingerprints().len();
@@ -4059,7 +4249,7 @@ mod tests {
             let seed = FingerprintSeed::new(42, 99);
 
             // Step 1: Alice creates resolver (captures tree state)
-            let resolver = alice_tree.fingerprint_resolver(&seed);
+            let resolver = alice_tree.fingerprint_resolver(&seed, &CountLeadingZeroBytes);
 
             // Bob: has a fragment covering the same commits
             let fragment = graph.make_fragment("a", &["d"], &["b"]);
@@ -4068,7 +4258,8 @@ mod tests {
 
             // Step 2: Bob diffs against Alice's summary, sees commit fingerprints
             // he doesn't have → echoes them back as `requesting`
-            let diff = bob_tree.diff_remote_fingerprints(resolver.summary());
+            let diff =
+                bob_tree.diff_remote_fingerprints(resolver.summary(), &CountLeadingZeroBytes);
             assert!(
                 !diff.remote_only_commit_fingerprints.is_empty(),
                 "Bob should request commits he doesn't have"
@@ -4096,8 +4287,8 @@ mod tests {
         /// fingerprints (both pruned and surviving).
         ///
         /// ```text
-        /// a(2) → b(0) → c(0) → d(2)
-        /// Bob's fragment: a → b (covers a and b only)
+        /// a(2) → b(2) → c(0) → d(2)
+        /// Bob's fragment: a → b (covers a only)
         /// Surviving loose: c, d
         /// ```
         #[test]
@@ -4105,13 +4296,13 @@ mod tests {
             let mut rng = seeded_rng(306);
             let graph = TestGraph::new(
                 &mut rng,
-                &[("a", 2), ("b", 0), ("c", 0), ("d", 2)],
+                &[("a", 2), ("b", 2), ("c", 0), ("d", 2)],
                 &[("a", "b"), ("b", "c"), ("c", "d")],
             );
 
             let alice_tree = graph.to_sedimentree();
             let seed = FingerprintSeed::new(42, 99);
-            let resolver = alice_tree.fingerprint_resolver(&seed);
+            let resolver = alice_tree.fingerprint_resolver(&seed, &CountLeadingZeroBytes);
 
             let commit_count = resolver.summary().commit_fingerprints().len();
             assert_eq!(commit_count, 4, "Alice should have 4 commits");
@@ -4121,7 +4312,8 @@ mod tests {
             let bob_tree =
                 Sedimentree::new(vec![fragment.clone()], vec![]).minimize(graph.depth_metric());
 
-            let diff = bob_tree.diff_remote_fingerprints(resolver.summary());
+            let diff =
+                bob_tree.diff_remote_fingerprints(resolver.summary(), &CountLeadingZeroBytes);
             assert!(
                 !diff.remote_only_commit_fingerprints.is_empty(),
                 "Bob should request commits he doesn't have"
@@ -4168,7 +4360,7 @@ mod tests {
 
             let alice_tree = graph.to_sedimentree();
             let seed = FingerprintSeed::new(42, 99);
-            let resolver = alice_tree.fingerprint_resolver(&seed);
+            let resolver = alice_tree.fingerprint_resolver(&seed, &CountLeadingZeroBytes);
             assert_eq!(
                 resolver.summary().commit_fingerprints().len(),
                 4,
@@ -4179,7 +4371,8 @@ mod tests {
             let bob_tree =
                 Sedimentree::new(vec![fragment.clone()], vec![]).minimize(graph.depth_metric());
 
-            let diff = bob_tree.diff_remote_fingerprints(resolver.summary());
+            let diff =
+                bob_tree.diff_remote_fingerprints(resolver.summary(), &CountLeadingZeroBytes);
             assert!(
                 !diff.remote_only_commit_fingerprints.is_empty(),
                 "Bob should request commits"
@@ -4211,7 +4404,7 @@ mod tests {
         /// still resolve the fragment fingerprint.
         ///
         /// ```text
-        /// a(3) → b(1) → c(0)
+        /// a(3) → b(1) → c(3)
         /// Alice: fragment b→c + loose commits {a, b, c}
         /// Bob:   fragment a→c (deeper, dominates b→c)
         /// ```
@@ -4220,7 +4413,7 @@ mod tests {
             let mut rng = seeded_rng(308);
             let graph = TestGraph::new(
                 &mut rng,
-                &[("a", 3), ("b", 1), ("c", 0)],
+                &[("a", 3), ("b", 1), ("c", 3)],
                 &[("a", "b"), ("b", "c")],
             );
 
@@ -4228,7 +4421,7 @@ mod tests {
             let shallow = graph.make_fragment("b", &["c"], &[]);
             let alice_tree = graph.to_sedimentree_with_fragments(vec![shallow]);
             let seed = FingerprintSeed::new(42, 99);
-            let resolver = alice_tree.fingerprint_resolver(&seed);
+            let resolver = alice_tree.fingerprint_resolver(&seed, &CountLeadingZeroBytes);
 
             assert_eq!(
                 resolver.summary().fragment_fingerprints().len(),
@@ -4241,7 +4434,8 @@ mod tests {
             let bob_tree =
                 Sedimentree::new(vec![deep.clone()], vec![]).minimize(graph.depth_metric());
 
-            let diff = bob_tree.diff_remote_fingerprints(resolver.summary());
+            let diff =
+                bob_tree.diff_remote_fingerprints(resolver.summary(), &CountLeadingZeroBytes);
 
             // Bob doesn't have Alice's shallow fragment → requests it
             assert!(
@@ -4314,7 +4508,7 @@ mod tests {
 
             let alice_tree = graph.to_sedimentree();
             let seed = FingerprintSeed::new(42, 99);
-            let resolver = alice_tree.fingerprint_resolver(&seed);
+            let resolver = alice_tree.fingerprint_resolver(&seed, &CountLeadingZeroBytes);
 
             let commit_count = resolver.summary().commit_fingerprints().len();
             assert_eq!(commit_count, 7, "Alice should have 7 commits");
@@ -4325,7 +4519,8 @@ mod tests {
             let bob_tree = Sedimentree::new(vec![frag1.clone(), frag2.clone()], vec![])
                 .minimize(graph.depth_metric());
 
-            let diff = bob_tree.diff_remote_fingerprints(resolver.summary());
+            let diff =
+                bob_tree.diff_remote_fingerprints(resolver.summary(), &CountLeadingZeroBytes);
             assert!(
                 !diff.remote_only_commit_fingerprints.is_empty(),
                 "Bob should request commits"
@@ -4367,7 +4562,7 @@ mod tests {
             bolero::check!()
                 .with_arbitrary::<(Sedimentree, FingerprintSeed)>()
                 .for_each(|(tree, seed)| {
-                    let resolver = tree.fingerprint_resolver(seed);
+                    let resolver = tree.fingerprint_resolver(seed, &CountLeadingZeroBytes);
 
                     // Every commit fingerprint should either resolve as a commit
                     // or be a coverage fingerprint (fragment head).
@@ -4399,8 +4594,8 @@ mod tests {
             bolero::check!()
                 .with_arbitrary::<(Sedimentree, FingerprintSeed)>()
                 .for_each(|(tree, seed)| {
-                    let summary = tree.fingerprint_summarize(seed);
-                    let resolver = tree.fingerprint_resolver(seed);
+                    let summary = tree.fingerprint_summarize(seed, &CountLeadingZeroBytes);
+                    let resolver = tree.fingerprint_resolver(seed, &CountLeadingZeroBytes);
                     assert_eq!(
                         summary,
                         *resolver.summary(),
@@ -4422,8 +4617,8 @@ mod tests {
                         return;
                     }
 
-                    let resolver_a = tree.fingerprint_resolver(seed_a);
-                    let summary_b = tree.fingerprint_summarize(seed_b);
+                    let resolver_a = tree.fingerprint_resolver(seed_a, &CountLeadingZeroBytes);
+                    let summary_b = tree.fingerprint_summarize(seed_b, &CountLeadingZeroBytes);
 
                     let commit_collisions = summary_b
                         .commit_fingerprints()
@@ -4461,7 +4656,7 @@ mod tests {
             bolero::check!()
                 .with_arbitrary::<(Sedimentree, Sedimentree, FingerprintSeed)>()
                 .for_each(|(tree_a, tree_b, seed)| {
-                    let resolver = tree_a.fingerprint_resolver(seed);
+                    let resolver = tree_a.fingerprint_resolver(seed, &CountLeadingZeroBytes);
                     let original_commit_fps: Vec<_> = resolver
                         .summary()
                         .commit_fingerprints()

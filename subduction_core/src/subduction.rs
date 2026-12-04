@@ -154,6 +154,15 @@ use subduction_crypto::{
 /// capacity instead of a copied literal.
 pub const CONNECTION_CLOSED_CHANNEL_CAPACITY: usize = 32;
 
+/// What [`Subduction::compact`] deleted from local storage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompactStats {
+    /// Loose commits deleted.
+    pub commits: usize,
+    /// Fragments deleted.
+    pub fragments: usize,
+}
+
 /// The main synchronization manager for sedimentrees.
 #[derive(Debug, Clone)]
 #[allow(clippy::type_complexity)]
@@ -1254,6 +1263,71 @@ where
         Ok(())
     }
 
+    /// Delete stored records a fragment made redundant at least
+    /// `retain_ms` ago — **no network**.
+    ///
+    /// When a fragment covers loose commits, or a deeper fragment covers a
+    /// shallower one, the covered records are kept for a while: a peer that
+    /// still holds the loose commits needs the loose commit for the
+    /// fragment's range head before it can drop them, and this node can
+    /// only send it, and recognise what the peer offers, while it still has
+    /// the records and the index over them.
+    ///
+    /// The first call after something is covered marks it with `now_ms`. A
+    /// later call that finds `now_ms` at least `retain_ms` past that mark
+    /// deletes its stored record and forgets it.
+    ///
+    /// The marks live in memory. Records found already covered when a tree
+    /// is read from storage (at startup, or after the tree was evicted)
+    /// get no window: the next call deletes them. A node that restarts
+    /// often therefore keeps covered records only briefly; a long-lived
+    /// one keeps them for the full window.
+    ///
+    /// After deletion, a peer that still holds a covered commit loose will
+    /// have it accepted here as new, and it stays loose.
+    ///
+    /// # Errors
+    ///
+    /// Returns the storage error if a load or delete fails. Records already
+    /// deleted stay deleted; the rest are found again after a reload.
+    pub async fn compact(
+        &self,
+        id: SedimentreeId,
+        now_ms: u64,
+        retain_ms: u64,
+    ) -> Result<CompactStats, IoError<Async, E::Storage, Conn, Hdl::Message>> {
+        // The plan comes from the resident tree, loaded and minimized (which
+        // builds its index) if need be. A store that keeps nothing loads the
+        // tree fresh each call, so everything covered is due at once.
+        let metric = &self.depth_metric;
+        let plan = ingest::read_cached(
+            &self.minimized_tree_store,
+            &self.storage.local_fetcher(id),
+            |tree| tree.compact(metric, now_ms, retain_ms),
+        )
+        .await
+        .map_err(IoError::Storage)?;
+        let Some(plan) = plan else {
+            return Ok(CompactStats::default());
+        };
+        if plan.commits.is_empty() && plan.fragments.is_empty() {
+            return Ok(CompactStats::default());
+        }
+
+        let stats = CompactStats {
+            commits: plan.commits.len(),
+            fragments: plan.fragments.len(),
+        };
+        // Deleting what the resident tree already dropped keeps it resident,
+        // with its marks for what is not due yet.
+        self.storage
+            .local_destroyer(id)
+            .retire(plan.commits, plan.fragments)
+            .await
+            .map_err(IoError::from)?;
+        Ok(stats)
+    }
+
     /***********************
      * INCREMENTAL CHANGES *
      ***********************/
@@ -1386,6 +1460,16 @@ where
         Ok(maybe_requested_fragment)
     }
 
+    /// Whether a fragment with this head and boundary is a loose commit: the
+    /// head could head a fragment, but the boundary holds an ordinary
+    /// commit. See [`Fragment::is_loose`].
+    fn is_loose(&self, head: CommitId, boundary: &BTreeSet<CommitId>) -> bool {
+        self.depth_metric.to_depth(head).is_boundary()
+            && boundary
+                .iter()
+                .any(|id| !self.depth_metric.to_depth(*id).is_boundary())
+    }
+
     /// Persist a new (incremental) fragment locally — **no network**.
     ///
     /// The persistence half of [`add_fragment`](Self::add_fragment):
@@ -1393,6 +1477,13 @@ where
     /// the in-memory tree, and re-minimizes. It never contacts peers, so it
     /// returns as soon as the write is durable. Propagate later via
     /// [`add_fragment`](Self::add_fragment) or a sync.
+    ///
+    /// A fragment's depth is the lowest among its head and its boundary. A
+    /// document holds one fragment per head: a deeper one replaces a
+    /// shallower one, and a shallower one arriving later is ignored. If the
+    /// head could head a fragment but the boundary holds an ordinary commit,
+    /// this is a loose commit and is stored as one, its parents the
+    /// boundary.
     ///
     /// # Errors
     ///
@@ -1406,6 +1497,9 @@ where
         checkpoints: &[CommitId],
         blob: Blob,
     ) -> Result<(), WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>> {
+        if self.is_loose(head, &boundary) {
+            return self.store_commit(id, head, boundary, blob).await.map(drop);
+        }
         let verified_blob = VerifiedBlobMeta::new(blob);
         let putter = self.storage.local_putter(id);
 
@@ -1452,6 +1546,9 @@ where
         checkpoints: &[CommitId],
         blob: Blob,
     ) -> Result<(), WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>> {
+        if self.is_loose(head, &boundary) {
+            return self.add_commit(id, head, boundary, blob).await.map(drop);
+        }
         let verified_blob = VerifiedBlobMeta::new(blob);
 
         let self_id = self.peer_id();
@@ -1594,21 +1691,27 @@ where
         id: SedimentreeId,
         fragments: Vec<FragmentBatchItem>,
     ) -> Result<(), WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>> {
-        // Normalize and validate every fragment before signing or touching storage.
-        let fragments = fragments
-            .into_iter()
-            .map(|item| {
-                Fragment::new(
+        // Normalize and validate every fragment before signing or touching
+        // storage. A loose commit filed as a fragment is stored as a commit
+        // whose parents are its boundary.
+        let mut commits = Vec::new();
+        let mut built = Vec::with_capacity(fragments.len());
+        for item in fragments {
+            if self.is_loose(item.head, &item.boundary) {
+                let commit = LooseCommit::new(id, item.head, item.boundary, item.blob.meta())?;
+                commits.push((commit, item.blob));
+            } else {
+                let fragment = Fragment::new(
                     id,
                     item.head,
                     item.boundary,
                     &item.checkpoints,
                     item.blob.meta(),
-                )
-                .map(|fragment| (fragment, item.blob))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        self.store_built_batch(id, Vec::new(), fragments).await
+                )?;
+                built.push((fragment, item.blob));
+            }
+        }
+        self.store_built_batch(id, commits, built).await
     }
 
     /// Persist already-built [`LooseCommit`] and [`Fragment`] payloads
@@ -1710,6 +1813,7 @@ where
         let ingested = ingest::recv_batch_sync_response(
             &self.minimized_tree_store,
             &self.storage,
+            &self.depth_metric,
             from,
             id,
             diff,
@@ -1717,7 +1821,56 @@ where
         .await?;
         self.minimize_tree(id).await;
         self.push_to_subscribers(id, from, &ingested).await;
+        if let Some(conn) = self.get_connection(from).await {
+            self.send_missing_range_heads(&conn, id, &ingested.missing_range_heads)
+                .await;
+        }
         Ok(())
+    }
+
+    /// Send `peer` the loose commits for `heads`.
+    ///
+    /// The peer offered commits this node had dropped under a fragment,
+    /// which means it lacks the loose commit for the head of their range
+    /// and so cannot prune them. Best effort: a failure is logged, and the
+    /// next sync tries again.
+    async fn send_missing_range_heads(
+        &self,
+        conn: &Authenticated<Conn, Async>,
+        id: SedimentreeId,
+        heads: &[CommitId],
+    ) {
+        if heads.is_empty() {
+            return;
+        }
+        let peer_id = conn.peer_id();
+        let Ok(fetcher) = self.storage.get_fetcher(peer_id, id).await else {
+            return;
+        };
+        let our_heads = self.get_heads(id).await.ok().flatten().unwrap_or_default();
+        for head in heads {
+            let verified = match fetcher.load_loose_commit(*head).await {
+                Ok(Some(verified)) => verified,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(peer = %peer_id, %error, "failed to load range head commit");
+                    continue;
+                }
+            };
+            let msg: Hdl::Message = SyncMessage::LooseCommit {
+                id,
+                commit: verified.signed().clone(),
+                blob: verified.blob().clone(),
+                sender_heads: RemoteHeads {
+                    counter: self.send_counter.next(peer_id).await,
+                    heads: our_heads.clone(),
+                },
+            }
+            .into();
+            if let Err(error) = conn.send(&msg).await {
+                tracing::warn!(peer = %peer_id, %error, "failed to send range head commit");
+            }
+        }
     }
 
     /// Persist a whole sedimentree (its commits and fragments, paired with
@@ -2430,7 +2583,7 @@ where
             return Ok(Ok(RoundOutcome::Excluded));
         }
         let seed = FingerprintSeed::random();
-        let resolver = tree.fingerprint_resolver(&seed);
+        let resolver = tree.fingerprint_resolver(&seed, &self.depth_metric);
         let managed = ManagedConnection::new(conn.clone(), mux, self.timer.clone());
         let response = ManagedCall::<Async, Hdl::Message>::call(
             &managed,
@@ -2473,6 +2626,7 @@ where
         let ingested = ingest::recv_batch_sync_response(
             &self.minimized_tree_store,
             &self.storage,
+            &self.depth_metric,
             &peer,
             id,
             SyncDiff {
@@ -2484,6 +2638,8 @@ where
         .await?;
         self.minimize_tree(id).await;
         self.push_to_subscribers(id, &peer, &ingested).await;
+        self.send_missing_range_heads(conn, id, &ingested.missing_range_heads)
+            .await;
         // Existing statistics count offered items, not acceptance.
         stats.commits_received += commits_to_receive;
         stats.fragments_received += fragments_to_receive;
@@ -2742,6 +2898,16 @@ where
         // `Storage::save_batch` contract — no explicit
         // `save_sedimentree_id` call needed here.
 
+        // A tree holds one fragment per head: never write a shallower
+        // fragment over a deeper one (see `ingest::admit_fragments`).
+        let (verified_fragments, _) = ingest::admit_fragments(
+            &self.minimized_tree_store,
+            &self.depth_metric,
+            &putter.as_fetcher(),
+            verified_fragments,
+        )
+        .await?;
+
         putter
             .save_batch(verified_commits, verified_fragments)
             .await?;
@@ -2803,9 +2969,9 @@ where
         // so minimize cannot invalidate these lookups. Hydrate from storage
         // on a cache miss so an evicted tree reports its real heads; a
         // nonexistent tree has no heads.
-        let heads = self
-            .get_or_hydrate(id)
-            .await?
+        let current = self.get_or_hydrate(id).await?;
+        let heads = current
+            .as_ref()
             .map(|tree| tree.heads(&self.depth_metric))
             .unwrap_or_default();
 
@@ -2822,9 +2988,21 @@ where
                 }
                 id
             })
+            // A commit the resolver knew but the minimal tree has since
+            // dropped is covered by a fragment we now hold. The remote
+            // holds that fragment too, or is about to: it either sent it
+            // in the response that carried this request, or asked for it
+            // in `requesting` (sent below). Sending the commit anyway
+            // would give the remote a loose commit it can no longer tie
+            // to that fragment, and so can never prune.
+            .filter(|commit_id| {
+                current
+                    .as_ref()
+                    .is_none_or(|tree| tree.has_loose_commit(*commit_id))
+            })
             .collect();
 
-        // Honor the request as-is: the remote explicitly listed these
+        // Honor the rest of the request as-is: the remote explicitly listed these
         // FPs in `requesting`, meaning it knows it doesn't have them.
         // The diff layer (`Sedimentree::diff_remote_fingerprints`) has
         // already trimmed the candidate set via its fragment-aware
@@ -2985,7 +3163,13 @@ where
         putter: &Putter<Async, E::Storage>,
         verified_meta: VerifiedMeta<Fragment>,
     ) -> Result<bool, MutationError<E::StorageError>> {
-        ingest::insert_fragment_locally(&self.minimized_tree_store, putter, verified_meta).await
+        ingest::insert_fragment_locally(
+            &self.minimized_tree_store,
+            &self.depth_metric,
+            putter,
+            verified_meta,
+        )
+        .await
     }
 
     /// Re-minimize a sedimentree in the minimized tree store.

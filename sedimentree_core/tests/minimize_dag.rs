@@ -183,11 +183,11 @@ fn deep_linear_chain() {
 fn nested_fragments_three_levels() {
     // Create digests at specific depths
     let deep_head = sedimentree_core::test_utils::commit_id_with_depth(3, 1);
-    let deep_boundary = sedimentree_core::test_utils::commit_id_with_depth(1, 100);
+    let deep_boundary = sedimentree_core::test_utils::commit_id_with_depth(3, 100);
     let medium_head = sedimentree_core::test_utils::commit_id_with_depth(2, 2);
-    let medium_boundary = sedimentree_core::test_utils::commit_id_with_depth(1, 101);
+    let medium_boundary = sedimentree_core::test_utils::commit_id_with_depth(2, 101);
     let shallow_head = sedimentree_core::test_utils::commit_id_with_depth(1, 3);
-    let shallow_boundary = sedimentree_core::test_utils::commit_id_with_depth(0, 102);
+    let shallow_boundary = sedimentree_core::test_utils::commit_id_with_depth(1, 102);
 
     let sedimentree_id = make_sedimentree_id(1);
 

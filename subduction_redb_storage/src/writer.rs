@@ -32,7 +32,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     COMMITS, FRAGMENTS, RedbStorageError, TREES,
-    insert::{PendingInsert, insert_compound, stage_external_blob_sync},
+    insert::{PendingInsert, insert_compound, insert_fragment, stage_external_blob_sync},
 };
 
 use self::ack::Ack;
@@ -202,7 +202,7 @@ fn flush_all(
             match job.kind {
                 WriteKind::Commit => insert_compound(&mut commits, &job.insert, inline_threshold)?,
                 WriteKind::Fragment => {
-                    insert_compound(&mut fragments, &job.insert, inline_threshold)?;
+                    insert_fragment(&mut fragments, &job.insert, inline_threshold)?;
                 }
             }
         }
@@ -228,7 +228,7 @@ fn flush_one(
                 insert_compound(&mut txn.open_table(COMMITS)?, &job.insert, inline_threshold)?;
             }
             WriteKind::Fragment => {
-                insert_compound(
+                insert_fragment(
                     &mut txn.open_table(FRAGMENTS)?,
                     &job.insert,
                     inline_threshold,

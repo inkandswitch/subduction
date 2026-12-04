@@ -40,6 +40,7 @@ use std::collections::BTreeSet;
 use sedimentree_core::{
     blob::{Blob, BlobMeta},
     crypto::fingerprint::FingerprintSeed,
+    depth::CountLeadingZeroBytes,
     fragment::Fragment,
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
@@ -97,8 +98,8 @@ fn sends_missing_ancestor_when_descendant_only_remote_has() {
     let server = Sedimentree::new(Vec::new(), vec![a, b.clone(), c.clone(), d.clone()]);
     let bad_client = Sedimentree::new(Vec::new(), vec![b, c, d]);
 
-    let bad_summary = bad_client.fingerprint_summarize(&seed());
-    let diff = server.diff_remote_fingerprints(&bad_summary);
+    let bad_summary = bad_client.fingerprint_summarize(&seed(), &CountLeadingZeroBytes);
+    let diff = server.diff_remote_fingerprints(&bad_summary, &CountLeadingZeroBytes);
 
     let ids: BTreeSet<CommitId> = diff.local_only_commits.iter().map(|(id, _)| **id).collect();
     assert!(
@@ -121,8 +122,8 @@ fn sends_entire_chain_when_remote_holds_only_tip() {
     let server = Sedimentree::new(Vec::new(), vec![a, b, c, d.clone()]);
     let bad_client = Sedimentree::new(Vec::new(), vec![d]);
 
-    let bad_summary = bad_client.fingerprint_summarize(&seed());
-    let diff = server.diff_remote_fingerprints(&bad_summary);
+    let bad_summary = bad_client.fingerprint_summarize(&seed(), &CountLeadingZeroBytes);
+    let diff = server.diff_remote_fingerprints(&bad_summary, &CountLeadingZeroBytes);
 
     let ids: BTreeSet<CommitId> = diff.local_only_commits.iter().map(|(id, _)| **id).collect();
     assert_eq!(
@@ -153,8 +154,8 @@ fn sends_ancestors_in_branching_dag() {
     let server = Sedimentree::new(Vec::new(), vec![a, b, c, m.clone()]);
     let bad_client = Sedimentree::new(Vec::new(), vec![m]);
 
-    let bad_summary = bad_client.fingerprint_summarize(&seed());
-    let diff = server.diff_remote_fingerprints(&bad_summary);
+    let bad_summary = bad_client.fingerprint_summarize(&seed(), &CountLeadingZeroBytes);
+    let diff = server.diff_remote_fingerprints(&bad_summary, &CountLeadingZeroBytes);
 
     let ids: BTreeSet<CommitId> = diff.local_only_commits.iter().map(|(id, _)| **id).collect();
     assert_eq!(diff.local_only_commits.len(), 3);
@@ -177,8 +178,8 @@ fn fully_in_sync_peers_diff_is_empty() {
     let server = Sedimentree::new(Vec::new(), vec![a.clone(), b.clone(), c.clone(), d.clone()]);
     let good_client = Sedimentree::new(Vec::new(), vec![a, b, c, d]);
 
-    let good_summary = good_client.fingerprint_summarize(&seed());
-    let diff = server.diff_remote_fingerprints(&good_summary);
+    let good_summary = good_client.fingerprint_summarize(&seed(), &CountLeadingZeroBytes);
+    let diff = server.diff_remote_fingerprints(&good_summary, &CountLeadingZeroBytes);
 
     assert_eq!(diff.local_only_commits.len(), 0);
     assert_eq!(diff.local_only_fragments.len(), 0);
@@ -207,8 +208,8 @@ fn shared_fragment_with_loose_commits_diff_is_empty() {
     );
     let other = Sedimentree::new(vec![frag], vec![a, b, c, d]);
 
-    let other_summary = other.fingerprint_summarize(&seed());
-    let diff = server.diff_remote_fingerprints(&other_summary);
+    let other_summary = other.fingerprint_summarize(&seed(), &CountLeadingZeroBytes);
+    let diff = server.diff_remote_fingerprints(&other_summary, &CountLeadingZeroBytes);
 
     assert_eq!(diff.local_only_commits.len(), 0);
     assert_eq!(diff.local_only_fragments.len(), 0);
@@ -231,8 +232,8 @@ fn fragment_aware_walk_prunes_commits_inside_fragment_range() {
     // Remote: only the fragment.
     let remote = Sedimentree::new(vec![frag], Vec::new());
 
-    let remote_summary = remote.fingerprint_summarize(&seed());
-    let diff = server.diff_remote_fingerprints(&remote_summary);
+    let remote_summary = remote.fingerprint_summarize(&seed(), &CountLeadingZeroBytes);
+    let diff = server.diff_remote_fingerprints(&remote_summary, &CountLeadingZeroBytes);
 
     // D is advertised as held. B and C are excluded only if the walk
     // reaches them. A is an excluded boundary and must still be sent.
@@ -266,8 +267,8 @@ fn does_not_prune_commit_past_fragment_boundary() {
     let server = Sedimentree::new(vec![frag.clone()], vec![p, b.clone(), h]);
     let remote = Sedimentree::new(vec![frag], vec![b]);
 
-    let remote_summary = remote.fingerprint_summarize(&seed());
-    let diff = server.diff_remote_fingerprints(&remote_summary);
+    let remote_summary = remote.fingerprint_summarize(&seed(), &CountLeadingZeroBytes);
+    let diff = server.diff_remote_fingerprints(&remote_summary, &CountLeadingZeroBytes);
 
     let ids: BTreeSet<CommitId> = diff.local_only_commits.iter().map(|(id, _)| **id).collect();
     assert!(
@@ -292,8 +293,8 @@ fn asymmetric_fragment_matching_loose_head_sends_conservatively() {
     // Remote has only the fragment.
     let remote = Sedimentree::new(vec![frag], Vec::new());
 
-    let remote_summary = remote.fingerprint_summarize(&seed());
-    let diff = local.diff_remote_fingerprints(&remote_summary);
+    let remote_summary = remote.fingerprint_summarize(&seed(), &CountLeadingZeroBytes);
+    let diff = local.diff_remote_fingerprints(&remote_summary, &CountLeadingZeroBytes);
 
     assert_eq!(
         diff.local_only_commits
@@ -323,8 +324,8 @@ fn asymmetric_fragment_no_matching_head_does_send_duplicates() {
     let local = Sedimentree::new(Vec::new(), vec![a, b, c]);
     let remote = Sedimentree::new(vec![frag], Vec::new());
 
-    let remote_summary = remote.fingerprint_summarize(&seed());
-    let diff = local.diff_remote_fingerprints(&remote_summary);
+    let remote_summary = remote.fingerprint_summarize(&seed(), &CountLeadingZeroBytes);
+    let diff = local.diff_remote_fingerprints(&remote_summary, &CountLeadingZeroBytes);
 
     let ids: BTreeSet<CommitId> = diff.local_only_commits.iter().map(|(id, _)| **id).collect();
     assert!(
@@ -340,8 +341,8 @@ fn asymmetric_fragment_no_matching_head_does_send_duplicates() {
 // ============================================================================
 
 fn sent(server: &Sedimentree, requester: &Sedimentree) -> BTreeSet<CommitId> {
-    let summary = requester.fingerprint_summarize(&seed());
-    let diff = server.diff_remote_fingerprints(&summary);
+    let summary = requester.fingerprint_summarize(&seed(), &CountLeadingZeroBytes);
+    let diff = server.diff_remote_fingerprints(&summary, &CountLeadingZeroBytes);
     diff.local_only_commits.iter().map(|(id, _)| **id).collect()
 }
 

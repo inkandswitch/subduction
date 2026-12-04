@@ -906,8 +906,8 @@ impl<
                 .await
             {
                 Resident::Hit(mut tree) => {
-                    let diff =
-                        ResponderDiff::new(tree.minimized(&self.depth_metric), their_fingerprints);
+                    tree.ensure_minimized(&self.depth_metric);
+                    let diff = ResponderDiff::new(&tree, their_fingerprints, &self.depth_metric);
                     // Release the store entry before any storage await.
                     drop(tree);
                     break Source::Resident(diff);
@@ -976,8 +976,12 @@ impl<
             let loaded = if loose_commits.is_empty() && fragments.is_empty() {
                 None
             } else {
-                let built = Sedimentree::new(fragments, loose_commits).minimize(&self.depth_metric);
-                Some(MinimizedSedimentree::already_minimal(built))
+                // Minimize inside the wrapper, so it records which commits
+                // the stored fragments subsume.
+                let mut built =
+                    MinimizedSedimentree::loaded(Sedimentree::new(fragments, loose_commits));
+                built.ensure_minimized(&self.depth_metric);
+                Some(built)
             };
             let Some(adopted) = read
                 .populate(loaded, &mut |tree: &mut MinimizedSedimentree| tree.clone())
@@ -993,10 +997,8 @@ impl<
 
             // The wire diff requires the minimal form. The built tree is
             // already minimal, so this is a dirty-flag check.
-            let diff = ResponderDiff::new(
-                sedimentree.minimized(&self.depth_metric),
-                their_fingerprints,
-            );
+            sedimentree.ensure_minimized(&self.depth_metric);
+            let diff = ResponderDiff::new(&sedimentree, their_fingerprints, &self.depth_metric);
 
             let commits = diff
                 .local_commit_ids
@@ -1138,6 +1140,25 @@ impl<
             }
         };
 
+        // The requestor offered commits we dropped under a fragment. It
+        // could not tell they were covered, because it lacks the loose
+        // commit for the head of that range. Send it, so the requestor can
+        // tie those commits to the fragment and prune them.
+        let mut their_missing_commits: Vec<(Signed<LooseCommit>, Blob)> = their_missing_commits;
+        for head in &diff.missing_range_heads {
+            if diff.local_commit_ids.contains(head) {
+                continue;
+            }
+            if let Some(verified) = fetcher
+                .load_loose_commit(*head)
+                .await
+                .map_err(IoError::Storage)?
+            {
+                let (signed, _, blob) = verified.into_full_parts();
+                their_missing_commits.push((signed, blob));
+            }
+        }
+
         let ResponderDiff {
             heads,
             requesting_commit_fingerprints,
@@ -1195,6 +1216,7 @@ impl<
         let ingested = ingest::recv_batch_sync_response(
             &self.minimized_tree_store,
             &self.storage,
+            &self.depth_metric,
             from,
             id,
             diff,
@@ -1231,7 +1253,13 @@ impl<
         putter: &Putter<Async, E::Storage>,
         verified_meta: VerifiedMeta<Fragment>,
     ) -> Result<bool, MutationError<E::StorageError>> {
-        ingest::insert_fragment_locally(&self.minimized_tree_store, putter, verified_meta).await
+        ingest::insert_fragment_locally(
+            &self.minimized_tree_store,
+            &self.depth_metric,
+            putter,
+            verified_meta,
+        )
+        .await
     }
 
     async fn minimize_tree(&self, id: SedimentreeId) {
@@ -1365,6 +1393,10 @@ struct ResponderDiff {
 
     /// Requestor fragment fingerprints we don't recognize (echoed back).
     requesting_fragment_fingerprints: Vec<Fingerprint<CommitId>>,
+
+    /// Heads of the ranges holding commits the requestor offered and we
+    /// had dropped under a fragment: loose commits the requestor lacks.
+    missing_range_heads: Vec<CommitId>,
 }
 
 impl ResponderDiff {
@@ -1372,8 +1404,38 @@ impl ResponderDiff {
     ///
     /// `minimal` must already be in minimal form (the wire diff and
     /// `heads_assuming_minimal` both rely on it).
-    fn new(minimal: &Sedimentree, their_fingerprints: &FingerprintSummary) -> Self {
-        let diff = minimal.diff_remote_fingerprints(their_fingerprints);
+    fn new<M: DepthMetric>(
+        tree: &MinimizedSedimentree,
+        their_fingerprints: &FingerprintSummary,
+        depth_metric: &M,
+    ) -> Self {
+        let minimal = tree.tree();
+        let mut diff =
+            minimal.diff_remote_fingerprints_with_depth(their_fingerprints, depth_metric);
+
+        // Offered commits we dropped under a fragment are not missing here:
+        // do not ask for them. What the requestor is missing is the loose
+        // commit for the head of their range, unless it lists that head
+        // as a commit without also holding the fragment held here under
+        // that head (a fragment head is listed among the commits either
+        // way). A peer holding some other fragment under the head is taken
+        // to hold the loose commit; it is sent the fragment held here, and
+        // its next sync settles it.
+        let seed = their_fingerprints.seed();
+        let (dropped, mut missing_range_heads) =
+            tree.match_subsumed(seed, &diff.remote_only_commit_fingerprints);
+        diff.remote_only_commit_fingerprints
+            .retain(|fingerprint| !dropped.contains(fingerprint));
+        missing_range_heads.retain(|head| {
+            !their_fingerprints
+                .commit_fingerprints()
+                .contains(&Fingerprint::new(seed, head))
+                || minimal.fragment(*head).is_some_and(|fragment| {
+                    their_fingerprints
+                        .fragment_fingerprints()
+                        .contains(&fragment.fingerprint(seed, depth_metric))
+                })
+        });
 
         Self {
             total_items: minimal.loose_commits().count() + minimal.fragments().count(),
@@ -1386,6 +1448,7 @@ impl ResponderDiff {
                 .collect(),
             requesting_commit_fingerprints: diff.remote_only_commit_fingerprints,
             requesting_fragment_fingerprints: diff.remote_only_fragment_fingerprints,
+            missing_range_heads,
         }
     }
 }

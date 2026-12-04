@@ -592,7 +592,7 @@ mod sedimentree {
             let tree = synthetic_sedimentree(size, size, 1);
 
             group.bench_with_input(BenchmarkId::from_parameter(size), &tree, |b, t| {
-                b.iter(|| t.fingerprint_summarize(black_box(&seed)));
+                b.iter(|| t.fingerprint_summarize(black_box(&seed), &CountLeadingZeroBytes));
             });
         }
 
@@ -617,13 +617,15 @@ mod sedimentree {
 
             let (local, remote) =
                 overlapping_sedimentrees(size / 2, size / 2, size / 2, size / 2, 42);
-            let remote_summary = remote.fingerprint_summarize(&seed);
+            let remote_summary = remote.fingerprint_summarize(&seed, &CountLeadingZeroBytes);
 
             group.bench_with_input(
                 BenchmarkId::new("overlapping_50pct", size),
                 &(local, remote_summary),
                 |b, (local, summary)| {
-                    b.iter(|| local.diff_remote_fingerprints(black_box(summary)));
+                    b.iter(|| {
+                        local.diff_remote_fingerprints(black_box(summary), &CountLeadingZeroBytes)
+                    });
                 },
             );
         }
@@ -633,13 +635,16 @@ mod sedimentree {
             group.throughput(Throughput::Elements(size as u64));
 
             let local = synthetic_sedimentree(size, size, 1);
-            let empty_summary = Sedimentree::default().fingerprint_summarize(&seed);
+            let empty_summary =
+                Sedimentree::default().fingerprint_summarize(&seed, &CountLeadingZeroBytes);
 
             group.bench_with_input(
                 BenchmarkId::new("vs_empty_remote", size),
                 &(local, empty_summary),
                 |b, (local, summary)| {
-                    b.iter(|| local.diff_remote_fingerprints(black_box(summary)));
+                    b.iter(|| {
+                        local.diff_remote_fingerprints(black_box(summary), &CountLeadingZeroBytes)
+                    });
                 },
             );
         }

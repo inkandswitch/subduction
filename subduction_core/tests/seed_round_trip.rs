@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use sedimentree_core::{
     blob::{Blob, BlobMeta},
     crypto::fingerprint::{Fingerprint, FingerprintSeed},
+    depth::CountLeadingZeroBytes,
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
     sedimentree::{FingerprintSummary, Sedimentree},
@@ -113,7 +114,7 @@ fn summary_with_mismatched_seed_produces_full_disjoint_diff() {
         commit(2, &[head(1)]),
         commit(3, &[head(2)]),
     ]);
-    let real_summary = requester_tree.fingerprint_summarize(&real_seed);
+    let real_summary = requester_tree.fingerprint_summarize(&real_seed, &CountLeadingZeroBytes);
 
     // Same fingerprints, but the seed field lies.
     let corrupt_summary = FingerprintSummary::new(
@@ -128,7 +129,7 @@ fn summary_with_mismatched_seed_produces_full_disjoint_diff() {
         commit(3, &[head(2)]),
     ]);
 
-    let diff = responder_tree.diff_remote_fingerprints(&corrupt_summary);
+    let diff = responder_tree.diff_remote_fingerprints(&corrupt_summary, &CountLeadingZeroBytes);
 
     assert_eq!(diff.local_only_commits.len(), 3);
     assert_eq!(diff.remote_only_commit_fingerprints.len(), 3);

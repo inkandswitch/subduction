@@ -36,6 +36,8 @@ tungstenite = { workspace = true }
 
 [dev-dependencies]
 testresult = { workspace = true }
+# sync_bench example runs a local server as node A
+subduction_websocket = { workspace = true, features = ["tokio_client", "tokio_server"] }
 
 [features]
 default = ["native-tls"]

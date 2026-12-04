@@ -209,8 +209,8 @@ async fn multi_round_convergence_with_fragments() -> TestResult {
     });
     let alice_frag_boundary = BTreeSet::from([CommitId::new({
         let mut b = [0u8; 32];
-        b[0] = 0xFF;
-        b[1] = 0xAA;
+        b[2] = 2;
+        b[3] = 0xAA;
         b
     })]);
     alice
@@ -239,8 +239,8 @@ async fn multi_round_convergence_with_fragments() -> TestResult {
     });
     let bob_frag_boundary = BTreeSet::from([CommitId::new({
         let mut b = [0u8; 32];
-        b[0] = 0xFF;
-        b[1] = 0xBB;
+        b[2] = 2;
+        b[3] = 0xBB;
         b
     })]);
     bob.add_fragment(sed_id, bob_frag_head, bob_frag_boundary, &[], make_blob(9))
@@ -530,11 +530,12 @@ async fn sync_with_real_minimize_pruning() -> TestResult {
     // ── Verify the resolver worked ──
 
     // Bob advertises d0 as held, but does not claim excluded boundary d2.
-    // Alice sends d2 plus d1 (the truncated checkpoint cannot be directly
-    // fingerprinted, so sending it is accepted one-time redundancy).
+    // Bob also asks for d1 (the truncated checkpoint cannot be directly
+    // fingerprinted), but by then Alice has pruned d1 as covered by the
+    // fragment Bob just sent her, so she sends only d2.
     assert_eq!(
-        stats.commits_sent, 2,
-        "Alice should send d1 and the missing boundary d2, but not held head d0"
+        stats.commits_sent, 1,
+        "Alice should send the missing boundary d2, but not held head d0 or covered d1"
     );
 
     // Alice received Bob's covering fragment.
@@ -545,8 +546,7 @@ async fn sync_with_real_minimize_pruning() -> TestResult {
 
     // ── Verify Bob received all data ──
     //
-    // Bob keeps the excluded boundary in his minimized tree. The redundant
-    // checkpoint is pruned, but both received blobs remain in storage.
+    // Bob keeps the excluded boundary in his minimized tree.
     let bob_commits = bob
         .get_commits(sed_id)
         .await
@@ -567,10 +567,10 @@ async fn sync_with_real_minimize_pruning() -> TestResult {
         .expect("bob should have blobs")
         .len();
 
-    // Bob has his fragment blob plus d1 and d2 from Alice.
+    // Bob has his fragment blob plus d2 from Alice.
     assert_eq!(
-        bob_blob_count, 3,
-        "Bob should have 3 blobs (2 commits + 1 fragment), got {bob_blob_count}"
+        bob_blob_count, 2,
+        "Bob should have 2 blobs (1 commit + 1 fragment), got {bob_blob_count}"
     );
 
     Ok(())

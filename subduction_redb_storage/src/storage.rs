@@ -13,7 +13,7 @@ use future_form::{FutureForm, Local, Sendable, future_form};
 use redb::{ReadableDatabase, ReadableTable};
 use sedimentree_core::{
     collections::Set,
-    fragment::Fragment,
+    fragment::{self, Fragment},
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
 };
@@ -22,7 +22,10 @@ use subduction_crypto::verified_meta::VerifiedMeta;
 
 use crate::{
     COMMITS, FRAGMENTS, RedbStorage, RedbStorageError, TREES,
-    insert::{insert_compound, pending_commit, pending_fragment, stage_external_blobs_sync},
+    insert::{
+        insert_compound, insert_fragment, pending_commit, pending_fragment,
+        stage_external_blobs_sync,
+    },
     key::{item_range, tree_range},
     scan::{delete_range, resolve_items, scan_decoded, scan_ids, scan_payloads},
     writer::WriteKind,
@@ -287,10 +290,11 @@ impl<Async: FutureForm> Storage<Async> for RedbStorage {
                 })
                 .await?;
 
-            Ok(resolve_items(Arc::clone(&self.blobs_dir), raw, "fragment")
-                .await?
-                .into_iter()
-                .next())
+            // More than one record can sit under a head (rival blobs, or
+            // records from before saves replaced them): return the one a
+            // tree keeps.
+            let held = resolve_items(Arc::clone(&self.blobs_dir), raw, "fragment").await?;
+            Ok(fragment::representative(held, VerifiedMeta::payload))
         })
     }
 
@@ -439,7 +443,7 @@ impl<Async: FutureForm> Storage<Async> for RedbStorage {
 
                     let mut fragments_table = txn.open_table(FRAGMENTS)?;
                     for p in &pending_fragments {
-                        insert_compound(&mut fragments_table, p, threshold)?;
+                        insert_fragment(&mut fragments_table, p, threshold)?;
                     }
                 }
                 txn.commit()?;

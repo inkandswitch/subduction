@@ -230,6 +230,14 @@ pub trait Storage<Async: FutureForm + ?Sized> {
     ///
     /// Implementations **must** register `sedimentree_id` as part of the
     /// save — see [`save_loose_commit`](Self::save_loose_commit).
+    ///
+    /// A fragment can take the place of one already stored under the same
+    /// head (see [`Fragment::supersedes`]). Implementations **should** drop
+    /// the records the saved fragment supersedes, and only once the new
+    /// record is durable, so an interrupted save leaves both rather than
+    /// neither. A backend that keeps one record per head and overwrites on
+    /// save satisfies this as it is. The same applies to fragments saved
+    /// through [`save_batch`](Self::save_batch).
     fn save_fragment(
         &self,
         sedimentree_id: SedimentreeId,
@@ -238,7 +246,10 @@ pub trait Storage<Async: FutureForm + ?Sized> {
 
     /// Load a fragment with its blob by fragment head [`CommitId`].
     ///
-    /// Returns `None` if no fragment exists with the given identity.
+    /// Returns `None` if no fragment exists with the given identity. Where
+    /// more than one record is stored under the head, implementations
+    /// **should** return the one a tree keeps (see
+    /// [`fragment::representative`](sedimentree_core::fragment::representative)).
     /// The returned `VerifiedMeta` is reconstructed from trusted storage
     /// without re-verifying the signature or blob.
     fn load_fragment(

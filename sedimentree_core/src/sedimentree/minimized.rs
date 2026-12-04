@@ -19,6 +19,19 @@
 //!   minimize instead of one per write, and re-calling it on a clean tree is
 //!   free.
 //!
+//! # Subsumed commits
+//!
+//! Minimizing drops loose commits that a fragment covers. The wrapper keeps
+//! an index of them: dropped commit → head of the covered range it sat in.
+//! That is enough to recognise such a commit when a peer offers it again,
+//! and to name the loose commit (the range head) the peer is missing: the
+//! one that ties the offered commit to the fragment. Indexed commits are
+//! never put back in the tree, and never appear in a fingerprint summary.
+//!
+//! The index, and the stored records behind it, are only useful until
+//! every peer holds the fragment. [`compact`](MinimizedSedimentree::compact)
+//! retires both once they have been dropped for a retention window.
+//!
 //! The wrapper [`Deref`]s to [`Sedimentree`] for read-only access. Callers that
 //! depend on the minimal form (wire / sync paths) must call
 //! [`minimized`](Self::minimized) (or [`ensure_minimized`](Self::ensure_minimized))
@@ -28,11 +41,57 @@ use alloc::vec::Vec;
 use core::ops::Deref;
 
 use crate::{
+    collections::{Map, Set},
+    crypto::fingerprint::{Fingerprint, FingerprintSeed},
     depth::DepthMetric,
     fragment::Fragment,
     loose_commit::{LooseCommit, id::CommitId},
     sedimentree::Sedimentree,
 };
+
+/// A dropped loose commit, as the index records it.
+#[derive(Debug, Clone, Copy)]
+struct Subsumed {
+    /// Head of a covered range the commit belongs to.
+    head: CommitId,
+    mark: Mark,
+}
+
+/// Where a dropped record stands with [`MinimizedSedimentree::compact`].
+#[derive(Debug, Clone, Copy)]
+enum Mark {
+    /// Dropped since the last call.
+    Unseen,
+    /// First seen dropped at this time, on the caller's clock.
+    Seen(u64),
+    /// Already covered when read from storage: due whatever the window.
+    Due,
+}
+
+impl Mark {
+    /// Whether the record has been dropped for at least `retain`. An
+    /// unseen record starts its window at `now`.
+    const fn expired(&mut self, now: u64, retain: u64) -> bool {
+        match *self {
+            Self::Due => true,
+            Self::Seen(at) => now.saturating_sub(at) >= retain,
+            Self::Unseen => {
+                *self = Self::Seen(now);
+                retain == 0
+            }
+        }
+    }
+}
+
+/// Stored records [`MinimizedSedimentree::compact`] found old enough to
+/// delete.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Compaction {
+    /// Loose commits a fragment covers, range heads included.
+    pub commits: Vec<CommitId>,
+    /// Fragments a deeper fragment made redundant.
+    pub fragments: Vec<CommitId>,
+}
 
 /// A [`Sedimentree`] plus an external "needs minimizing" flag.
 ///
@@ -44,6 +103,16 @@ pub struct MinimizedSedimentree {
     /// `true` when `tree` may not be in minimal form (a mutation happened
     /// since the last [`ensure_minimized`](Self::ensure_minimized)).
     dirty: bool,
+    /// Loose commits minimizing dropped, until
+    /// [`compact`](Self::compact) retires them. See the [module docs](self).
+    subsumed: Map<CommitId, Subsumed>,
+    /// Fragments minimizing dropped, with when
+    /// [`compact`](Self::compact) first saw each.
+    dominated: Map<CommitId, Mark>,
+    /// The tree was read from storage and has not been minimized since.
+    /// What that first minimize drops was already covered when stored, for
+    /// an unknown time, so it is due for [`compact`](Self::compact) at once.
+    from_storage: bool,
 }
 
 impl MinimizedSedimentree {
@@ -51,15 +120,125 @@ impl MinimizedSedimentree {
     /// so it starts dirty (the next [`ensure_minimized`](Self::ensure_minimized)
     /// will minimize it).
     #[must_use]
-    pub const fn new(tree: Sedimentree) -> Self {
-        Self { tree, dirty: true }
+    pub fn new(tree: Sedimentree) -> Self {
+        Self {
+            tree,
+            dirty: true,
+            ..Self::default()
+        }
+    }
+
+    /// Wrap a tree as read from storage, not yet minimized.
+    ///
+    /// Whatever the first minimize drops was already covered in storage
+    /// before this process saw it. Nothing records for how long, so it gets
+    /// no retention window: the next [`compact`](Self::compact) lists it.
+    #[must_use]
+    pub fn loaded(tree: Sedimentree) -> Self {
+        Self {
+            tree,
+            dirty: true,
+            from_storage: true,
+            ..Self::default()
+        }
     }
 
     /// Wrap a tree that is already known to be minimal (e.g. freshly produced
     /// by [`Sedimentree::minimize`]). Starts clean.
     #[must_use]
-    pub const fn already_minimal(tree: Sedimentree) -> Self {
-        Self { tree, dirty: false }
+    pub fn already_minimal(tree: Sedimentree) -> Self {
+        Self {
+            tree,
+            dirty: false,
+            ..Self::default()
+        }
+    }
+
+    /// The head of a covered range `id` was dropped from, if minimizing
+    /// dropped it.
+    #[must_use]
+    pub fn subsumed_by(&self, id: CommitId) -> Option<CommitId> {
+        self.subsumed.get(&id).map(|entry| entry.head)
+    }
+
+    /// How many dropped commits the index holds.
+    #[must_use]
+    pub fn subsumed_len(&self) -> usize {
+        self.subsumed.len()
+    }
+
+    /// Match fingerprints a peer offered against the dropped commits.
+    ///
+    /// Returns the fingerprints that name a dropped commit, and the range
+    /// heads those commits sit under. A commit that is its own range head
+    /// adds no head: offering the head alone says nothing about what the
+    /// peer holds beneath it.
+    #[must_use]
+    pub fn match_subsumed(
+        &self,
+        seed: &FingerprintSeed,
+        offered: &[Fingerprint<CommitId>],
+    ) -> (Vec<Fingerprint<CommitId>>, Vec<CommitId>) {
+        let mut matched = Vec::new();
+        let mut heads: Vec<CommitId> = Vec::new();
+        if offered.is_empty() || self.subsumed.is_empty() {
+            return (matched, heads);
+        }
+        let offered: Set<Fingerprint<CommitId>> = offered.iter().copied().collect();
+        for (commit, entry) in &self.subsumed {
+            let fingerprint = Fingerprint::new(seed, commit);
+            if offered.contains(&fingerprint) {
+                matched.push(fingerprint);
+                if *commit != entry.head {
+                    heads.push(entry.head);
+                }
+            }
+        }
+        heads.sort_unstable();
+        heads.dedup();
+        (matched, heads)
+    }
+
+    /// Retire what has been dropped for at least `retain`, and list its
+    /// stored records for deletion.
+    ///
+    /// The first call that finds a commit or fragment dropped records `now`
+    /// against it. A later call that finds `now` at least `retain` past
+    /// that mark forgets it and lists it. Until then the commit stays in
+    /// the index and its record stays stored, so a peer offering it is
+    /// recognised and can be sent the loose commit for its range head.
+    ///
+    /// Afterwards the commit is unknown here. A peer that still holds it
+    /// loose will have it accepted as new, and without the range head's
+    /// loose commit nothing ties it to the fragment again.
+    ///
+    /// `now` and `retain` are in the caller's units (milliseconds, say).
+    pub fn compact<M: DepthMetric>(
+        &mut self,
+        depth_metric: &M,
+        now: u64,
+        retain: u64,
+    ) -> Compaction {
+        self.ensure_minimized(depth_metric);
+        let mut commits = Vec::new();
+        self.subsumed.retain(|commit, entry| {
+            let gone = entry.mark.expired(now, retain);
+            if gone {
+                commits.push(*commit);
+            }
+            !gone
+        });
+        let mut fragments = Vec::new();
+        self.dominated.retain(|fragment, mark| {
+            let gone = mark.expired(now, retain);
+            if gone {
+                fragments.push(*fragment);
+            }
+            !gone
+        });
+        commits.sort_unstable();
+        fragments.sort_unstable();
+        Compaction { commits, fragments }
     }
 
     /// Borrow the underlying tree without minimizing. May be non-minimal if
@@ -78,7 +257,13 @@ impl MinimizedSedimentree {
 
     /// Add a loose commit, marking the tree dirty. Returns `true` if the
     /// commit was newly added (mirrors [`Sedimentree::add_commit`]).
+    ///
+    /// A commit minimizing already dropped is not added back (`false`).
     pub fn add_commit(&mut self, commit: LooseCommit) -> bool {
+        let head = commit.head();
+        if self.subsumed.contains_key(&head) {
+            return false;
+        }
         let added = self.tree.add_commit(commit);
         self.dirty = true;
         added
@@ -95,6 +280,8 @@ impl MinimizedSedimentree {
     /// Merge another tree in, marking the tree dirty.
     pub fn merge(&mut self, other: Sedimentree) {
         self.tree.merge(other);
+        let subsumed = &self.subsumed;
+        self.tree.commits.retain(|id, _| !subsumed.contains_key(id));
         self.dirty = true;
     }
 
@@ -103,7 +290,20 @@ impl MinimizedSedimentree {
     /// No-op (and no allocation / no traversal) when already clean.
     pub fn ensure_minimized<M: DepthMetric>(&mut self, depth_metric: &M) {
         if self.dirty {
-            self.tree.minimize_in_place(depth_metric);
+            let dropped = self.tree.minimize_in_place_indexed(depth_metric);
+            let mark = if core::mem::take(&mut self.from_storage) {
+                Mark::Due
+            } else {
+                Mark::Unseen
+            };
+            for (commit, head) in dropped.subsumed {
+                self.subsumed
+                    .entry(commit)
+                    .or_insert(Subsumed { head, mark });
+            }
+            for fragment in dropped.fragments {
+                self.dominated.entry(fragment).or_insert(mark);
+            }
             self.dirty = false;
         }
     }
@@ -178,9 +378,9 @@ mod tests {
     /// A tree whose `minimize` drops a fragment: a deep fragment dominates a
     /// shallower one (mirrors `minimize_multi_depth_deep_dominates_shallow`).
     fn dominating_tree() -> Sedimentree {
-        let deep_boundary = commit_id_with_depth(1, 100);
+        let deep_boundary = commit_id_with_depth(3, 100);
         let shallow_head = commit_id_with_depth(2, 1);
-        let shallow_boundary = commit_id_with_depth(1, 101);
+        let shallow_boundary = commit_id_with_depth(2, 101);
 
         let deep = make_fragment_at_depth(
             3,
@@ -264,13 +464,13 @@ mod tests {
         let expected = full
             .clone()
             .minimize(&CountLeadingZeroBytes)
-            .fingerprint_summarize(&seed);
+            .fingerprint_summarize(&seed, &CountLeadingZeroBytes);
 
         let mut m = MinimizedSedimentree::new(full);
         assert!(m.is_dirty());
         let actual = m
             .minimized(&CountLeadingZeroBytes)
-            .fingerprint_summarize(&seed);
+            .fingerprint_summarize(&seed, &CountLeadingZeroBytes);
 
         assert_eq!(actual, expected, "minimized read must match minimize");
     }
@@ -294,7 +494,7 @@ mod tests {
 
         let expected = Sedimentree::new(vec![deep.clone(), shallow.clone()], vec![])
             .minimize(&CountLeadingZeroBytes)
-            .fingerprint_summarize(&seed);
+            .fingerprint_summarize(&seed, &CountLeadingZeroBytes);
 
         let mut m = MinimizedSedimentree::already_minimal(Sedimentree::default());
         m.add_fragment(shallow);
@@ -302,7 +502,7 @@ mod tests {
         assert!(m.is_dirty());
         let actual = m
             .minimized(&CountLeadingZeroBytes)
-            .fingerprint_summarize(&seed);
+            .fingerprint_summarize(&seed, &CountLeadingZeroBytes);
 
         assert_eq!(actual, expected);
     }

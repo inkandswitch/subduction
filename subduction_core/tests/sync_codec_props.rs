@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 
 use sedimentree_core::{
     crypto::fingerprint::{Fingerprint, FingerprintSeed},
+    depth::CountLeadingZeroBytes,
     loose_commit::{LooseCommit, id::CommitId},
     sedimentree::Sedimentree,
     test_utils::{TestGraph, seeded_rng},
@@ -64,7 +65,8 @@ fn codec_preserves_boundary_ownership_without_new_wire_fields() {
             requestor: subduction_core::peer::id::PeerId::new([0; 32]),
             nonce: 0,
         },
-        fingerprint_summary: requester.fingerprint_summarize(&FingerprintSeed::new(42, 99)),
+        fingerprint_summary: requester
+            .fingerprint_summarize(&FingerprintSeed::new(42, 99), &CountLeadingZeroBytes),
         subscribe: false,
     };
     let bytes = SyncMessage::BatchSyncRequest(request.clone()).encode();
@@ -89,7 +91,8 @@ fn codec_preserves_boundary_ownership_without_new_wire_fields() {
             ]),
         ),
     ] {
-        let diff = responder.diff_remote_fingerprints(&decoded.fingerprint_summary);
+        let diff = responder
+            .diff_remote_fingerprints(&decoded.fingerprint_summary, &CountLeadingZeroBytes);
         let sent: BTreeSet<_> = diff.local_only_commits.iter().map(|(id, _)| **id).collect();
         assert_eq!(sent, expected);
     }
@@ -106,9 +109,13 @@ fn prop_codec_roundtrip_preserves_diff_result() {
         .for_each(|(responder_commits, request)| {
             let responder = tree_from(responder_commits);
 
-            let direct = responder.diff_remote_fingerprints(&request.fingerprint_summary);
+            let direct = responder
+                .diff_remote_fingerprints(&request.fingerprint_summary, &CountLeadingZeroBytes);
             let after_codec_req = codec_roundtrip(request.clone());
-            let codec = responder.diff_remote_fingerprints(&after_codec_req.fingerprint_summary);
+            let codec = responder.diff_remote_fingerprints(
+                &after_codec_req.fingerprint_summary,
+                &CountLeadingZeroBytes,
+            );
 
             let direct_local: BTreeSet<CommitId> = direct
                 .local_only_commits
@@ -148,7 +155,7 @@ fn prop_decoded_seed_yields_matching_fingerprints_for_shared_commits() {
             let tree = tree_from(commits);
 
             // Encode + decode a summary built from `seed`.
-            let summary = tree.fingerprint_summarize(seed);
+            let summary = tree.fingerprint_summarize(seed, &CountLeadingZeroBytes);
             let dummy_req = BatchSyncRequest {
                 id: sedimentree_core::id::SedimentreeId::new([0; 32]),
                 req_id: subduction_core::connection::message::RequestId {

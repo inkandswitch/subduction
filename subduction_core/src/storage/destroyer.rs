@@ -4,6 +4,7 @@ use super::{
     mutation::{self, MutationError, Operation, Submission},
     traits::Storage,
 };
+use alloc::vec::Vec;
 use future_form::FutureForm;
 use sedimentree_core::{id::SedimentreeId, loose_commit::id::CommitId};
 
@@ -40,6 +41,18 @@ impl<Async: FutureForm, Store: Storage<Async>> Destroyer<Async, Store> {
         head: CommitId,
     ) -> Result<(), MutationError<Store::Error>> {
         self.apply(Operation::DeleteCommit(head)).await
+    }
+    /// Delete records the resident minimized tree has already dropped,
+    /// keeping the resident tree (see `Subduction::compact`).
+    /// # Errors
+    /// Backend failure or interrupted driver; effects may be partial, and a
+    /// failure drops the resident tree.
+    pub(crate) async fn retire(
+        &self,
+        commits: Vec<CommitId>,
+        fragments: Vec<CommitId>,
+    ) -> Result<(), MutationError<Store::Error>> {
+        self.apply(Operation::Retire { commits, fragments }).await
     }
     /// Delete all commits and blobs.
     /// # Errors

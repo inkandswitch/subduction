@@ -39,10 +39,10 @@ fn responder(graph: &TestGraph) -> Sedimentree {
 }
 
 /// Diff directly, allowing callers to test with or without minimization.
-fn sent(responder: &Sedimentree, requester: &Sedimentree) -> BTreeSet<CommitId> {
-    let summary = requester.fingerprint_summarize(&SEED);
+fn sent(graph: &TestGraph, responder: &Sedimentree, requester: &Sedimentree) -> BTreeSet<CommitId> {
+    let summary = requester.fingerprint_summarize(&SEED, graph.depth_metric());
     responder
-        .diff_remote_fingerprints(&summary)
+        .diff_remote_fingerprints(&summary, graph.depth_metric())
         .local_only_commits
         .iter()
         .map(|(id, _)| **id)
@@ -77,7 +77,7 @@ fn empty_requester_receives_history_below_boundary() {
     let graph = graph();
     let minimal = responder(&graph).minimize(graph.depth_metric());
     assert_eq!(
-        sent(&minimal, &Sedimentree::default()),
+        sent(&graph, &minimal, &Sedimentree::default()),
         BTreeSet::from([graph.node_hash("a"), graph.node_hash("z")]),
         "a and z are in no fragment"
     );
@@ -89,7 +89,7 @@ fn requester_holding_fragment_receives_history_below_boundary() {
     let minimal = responder(&graph).minimize(graph.depth_metric());
     let requester = Sedimentree::new(vec![graph.make_fragment("h", &["a"], &[])], vec![]);
     assert_eq!(
-        sent(&minimal, &requester),
+        sent(&graph, &minimal, &requester),
         BTreeSet::from([graph.node_hash("a"), graph.node_hash("z")]),
         "F contains neither a nor z"
     );
@@ -101,7 +101,7 @@ fn unminimized_diff_sends_boundary_missing_from_remote_fragment() {
     let requester = Sedimentree::new(vec![graph.make_fragment("h", &["a"], &[])], vec![]);
     // Bypass minimization to isolate the fingerprint coverage failure.
     assert_eq!(
-        sent(&responder(&graph), &requester),
+        sent(&graph, &responder(&graph), &requester),
         BTreeSet::from([graph.node_hash("a"), graph.node_hash("z")]),
         "F covers h and c, but neither its boundary a nor the older z"
     );
@@ -118,20 +118,25 @@ fn without_fragment_boundary_history_is_kept() {
 #[test]
 fn summaries_distinguish_boundaries_from_ownership() {
     let graph = graph();
-    let tree = Sedimentree::new(vec![graph.make_fragment("h", &["a"], &[])], vec![]);
-    let summary = tree.fingerprint_summarize(&SEED);
-    let resolver = tree.fingerprint_resolver(&SEED);
+    let fragment = graph.make_fragment("h", &["a"], &[]);
+    let fragment_fp = fragment.fingerprint(&SEED, graph.depth_metric());
+    let tree = Sedimentree::new(vec![fragment], vec![]);
+    let summary = tree.fingerprint_summarize(&SEED, graph.depth_metric());
+    let resolver = tree.fingerprint_resolver(&SEED, graph.depth_metric());
     let head = Fingerprint::new(&SEED, &graph.node_hash("h"));
     let boundary = Fingerprint::new(&SEED, &graph.node_hash("a"));
 
     assert_eq!(&summary, resolver.summary());
     assert_eq!(summary.commit_fingerprints(), &BTreeSet::from([head]));
-    assert_eq!(summary.fragment_fingerprints(), &BTreeSet::from([head]));
+    assert_eq!(
+        summary.fragment_fingerprints(),
+        &BTreeSet::from([fragment_fp])
+    );
     assert_eq!(resolver.resolve_commit(&boundary), None);
 
     // Referencing a boundary does not advertise it as standalone data.
     let empty = Sedimentree::default();
-    let diff = empty.diff_remote_fingerprints(&summary);
+    let diff = empty.diff_remote_fingerprints(&summary, graph.depth_metric());
     assert_eq!(diff.remote_only_commit_fingerprints, vec![head]);
 }
 
@@ -140,8 +145,8 @@ fn missing_local_boundary_is_requested_from_remote() {
     let graph = graph();
     let local = Sedimentree::new(vec![graph.make_fragment("h", &["a"], &[])], vec![]);
     let remote = Sedimentree::new(vec![], graph.get_commits(&["a", "z"]));
-    let resolver = remote.fingerprint_resolver(&SEED);
-    let diff = local.diff_remote_fingerprints(resolver.summary());
+    let resolver = remote.fingerprint_resolver(&SEED, graph.depth_metric());
+    let diff = local.diff_remote_fingerprints(resolver.summary(), graph.depth_metric());
     let requested: BTreeSet<_> = diff
         .remote_only_commit_fingerprints
         .iter()
@@ -160,16 +165,19 @@ fn independently_held_loose_boundary_is_advertised_but_not_its_parents() {
         vec![graph.make_fragment("h", &["a"], &[])],
         graph.get_commits(&["a"]),
     );
-    let resolver = remote.fingerprint_resolver(&SEED);
+    let resolver = remote.fingerprint_resolver(&SEED, graph.depth_metric());
     let boundary = Fingerprint::new(&SEED, &graph.node_hash("a"));
-    assert_eq!(resolver.summary(), &remote.fingerprint_summarize(&SEED));
+    assert_eq!(
+        resolver.summary(),
+        &remote.fingerprint_summarize(&SEED, graph.depth_metric())
+    );
     assert!(resolver.summary().commit_fingerprints().contains(&boundary));
     assert_eq!(
         resolver.resolve_commit(&boundary),
         Some(graph.node_hash("a"))
     );
     assert_eq!(
-        sent(&responder(&graph), &remote),
+        sent(&graph, &responder(&graph), &remote),
         BTreeSet::from([graph.node_hash("z")])
     );
 }
@@ -185,12 +193,12 @@ fn boundary_that_is_another_fragment_head_starts_its_own_walk() {
         vec![],
     );
     let boundary = Fingerprint::new(&SEED, &graph.node_hash("a"));
-    let summary = remote.fingerprint_summarize(&SEED);
+    let summary = remote.fingerprint_summarize(&SEED, graph.depth_metric());
     assert!(summary.commit_fingerprints().contains(&boundary));
     // Both fragments are shared, so their boundaries are known locally.
     let local = graph.to_sedimentree_with_fragments(remote.fragments().cloned().collect());
     // The a-headed fragment independently covers both a and z.
-    assert!(sent(&local, &remote).is_empty());
+    assert!(sent(&graph, &local, &remote).is_empty());
 }
 
 #[test]
@@ -198,7 +206,7 @@ fn unknown_remote_fragment_does_not_cover_ancestors_of_matching_loose_head() {
     let graph = graph();
     let remote = Sedimentree::new(vec![graph.make_fragment("h", &["a"], &[])], vec![]);
     assert_eq!(
-        sent(&graph.to_sedimentree(), &remote),
+        sent(&graph, &graph.to_sedimentree(), &remote),
         BTreeSet::from([
             graph.node_hash("z"),
             graph.node_hash("a"),
@@ -222,7 +230,7 @@ fn overlapping_shared_fragments_walk_their_own_ranges() {
     let local = graph.to_sedimentree_with_fragments(fragments.clone());
     let remote = Sedimentree::new(fragments, vec![]);
     assert_eq!(
-        sent(&local, &remote),
+        sent(&graph, &local, &remote),
         BTreeSet::from([graph.node_hash("z")]),
         "the g-headed walk must reach a even if h and c were already covered"
     );
@@ -239,7 +247,7 @@ fn branching_walk_stops_at_every_excluded_boundary() {
     let local = graph.to_sedimentree_with_fragments(vec![fragment.clone()]);
     let remote = Sedimentree::new(vec![fragment], vec![]);
     assert_eq!(
-        sent(&local, &remote),
+        sent(&graph, &local, &remote),
         BTreeSet::from([
             graph.node_hash("a"),
             graph.node_hash("b"),

@@ -593,6 +593,33 @@ impl SubductionApi {
             |node, id| async move { node.get_heads(&id).await },
         )
     }
+    /// Delete stored records that a fragment made redundant at least
+    /// `retainMs` ago. No network.
+    ///
+    /// Covered loose commits, and fragments a deeper fragment covers, are
+    /// kept for `retainMs` after the first call that finds them covered,
+    /// so peers that still hold the loose commits can be recognised and
+    /// sent what they need to drop them.
+    ///
+    /// `retainMs` defaults to 24 hours. `nowMs` defaults to `Date.now()`;
+    /// pass it only to drive the clock yourself, as a test would.
+    ///
+    /// Resolves to the number of records deleted.
+    #[wasm_bindgen(js_name = compact)]
+    pub fn compact(&self, id: &JsValue, retain_ms: &JsValue, now_ms: &JsValue) -> js_sys::Promise {
+        self.admit(
+            || {
+                let id = p::tree(id, "id")?;
+                let retain =
+                    optional_ms(retain_ms, "retainMs")?.unwrap_or(DEFAULT_COMPACT_RETAIN_MS);
+                let now = optional_ms(now_ms, "nowMs")?.unwrap_or_else(js_sys::Date::now);
+                // Saturating float-to-int casts: negative and NaN become 0.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                Ok((id, now as u64, retain as u64))
+            },
+            |node, (id, now, retain)| async move { node.compact(&id, now, retain).await },
+        )
+    }
     /// Read heads for every locally known tree.
     #[wasm_bindgen(js_name = getAllHeads)]
     pub fn get_all_heads(&self) -> js_sys::Promise {
@@ -972,8 +999,28 @@ fn url(value: &JsValue) -> Result<web_sys::Url, JsValue> {
     }
 }
 
+/// How long [`Subduction::compact`] keeps covered records by default:
+/// 24 hours, in milliseconds.
+const DEFAULT_COMPACT_RETAIN_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
+
+/// An optional millisecond count: `undefined` or `null` is `None`.
+fn optional_ms(value: &JsValue, name: &str) -> Result<Option<f64>, JsValue> {
+    if value.is_undefined() || value.is_null() {
+        return Ok(None);
+    }
+    value
+        .as_f64()
+        .map(Some)
+        .ok_or_else(|| js_sys::TypeError::new(&alloc::format!("{name} must be a number")).into())
+}
+
 trait Output {
     fn output(self) -> JsValue;
+}
+impl Output for u32 {
+    fn output(self) -> JsValue {
+        self.into()
+    }
 }
 impl Output for () {
     fn output(self) -> JsValue {

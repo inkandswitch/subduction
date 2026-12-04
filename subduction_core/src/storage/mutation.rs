@@ -44,6 +44,14 @@ pub(crate) enum Operation {
     DeleteFragments,
     DeleteId,
     DeleteTree,
+    /// Delete records the resident minimized tree has already dropped
+    /// (compaction). Unlike the other deletes, this keeps the resident tree:
+    /// it no longer holds these records, and it carries the retention marks
+    /// for the rest.
+    Retire {
+        commits: Vec<CommitId>,
+        fragments: Vec<CommitId>,
+    },
 }
 impl Operation {
     pub(crate) fn items(&self) -> Option<Vec<crate::watch::StoredItem>> {
@@ -62,7 +70,7 @@ impl Operation {
                     .chain(fragments.iter().map(item_size))
                     .fold(0usize, usize::saturating_add),
             ),
-            Self::Register => return Some(Vec::new()),
+            Self::Register | Self::Retire { .. } => return Some(Vec::new()),
             Self::DeleteCommit(_)
             | Self::DeleteCommits
             | Self::DeleteFragment(_)
@@ -91,6 +99,7 @@ impl Operation {
                     .collect(),
             ),
             Self::Register
+            | Self::Retire { .. }
             | Self::DeleteCommit(_)
             | Self::DeleteCommits
             | Self::DeleteFragment(_)
@@ -114,7 +123,8 @@ impl Operation {
                 fragments.iter().map(|v| v.payload().clone()).collect(),
                 commits.iter().map(|v| v.payload().clone()).collect(),
             )),
-            Self::Register => Some(Sedimentree::default()),
+            // An empty update keeps the resident tree.
+            Self::Register | Self::Retire { .. } => Some(Sedimentree::default()),
             Self::DeleteCommit(_)
             | Self::DeleteCommits
             | Self::DeleteFragment(_)
@@ -140,6 +150,15 @@ impl Operation {
             Self::DeleteFragment(head) => storage.delete_fragment(id, head).await?,
             Self::DeleteFragments => storage.delete_fragments(id).await?,
             Self::DeleteId => storage.delete_sedimentree_id(id).await?,
+            Self::Retire { commits, fragments } => {
+                for head in &commits {
+                    storage.delete_loose_commit(id, *head).await?;
+                }
+                for head in &fragments {
+                    storage.delete_fragment(id, *head).await?;
+                }
+                return Ok(commits.len() + fragments.len());
+            }
             Self::DeleteTree => {
                 storage.delete_loose_commits(id).await?;
                 storage.delete_fragments(id).await?;

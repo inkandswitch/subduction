@@ -10,11 +10,8 @@
 
 use future_form::Sendable;
 use sedimentree_core::{
-    blob::Blob,
-    crypto::fingerprint::{Fingerprint, FingerprintSeed},
-    depth::CountLeadingZeroBytes,
-    id::SedimentreeId,
-    loose_commit::id::CommitId,
+    blob::Blob, crypto::fingerprint::FingerprintSeed, depth::CountLeadingZeroBytes, fragment,
+    id::SedimentreeId, loose_commit::id::CommitId,
 };
 use std::{collections::BTreeSet, sync::Arc};
 use subduction_core::{
@@ -99,7 +96,7 @@ async fn add_fragment_prunes_dominated_shallow_fragment() -> TestResult {
 
     // Shallow fragment: depth 2 (head has 2 leading zero bytes)
     let shallow_head = digest_with_leading_zeros(2, 1);
-    let shallow_boundary = digest_with_leading_zeros(1, 100);
+    let shallow_boundary = digest_with_leading_zeros(2, 100);
 
     subduction
         .add_fragment(
@@ -123,7 +120,7 @@ async fn add_fragment_prunes_dominated_shallow_fragment() -> TestResult {
     // Its checkpoints include the shallow fragment's head and boundary,
     // so it fully dominates the shallow fragment.
     let deep_head = digest_with_leading_zeros(3, 2);
-    let deep_boundary = digest_with_leading_zeros(1, 101);
+    let deep_boundary = digest_with_leading_zeros(3, 101);
 
     subduction
         .add_fragment(
@@ -202,7 +199,7 @@ async fn fingerprint_summary_excludes_dominated_fragments() -> TestResult {
 
     // Add shallow then deep (deep dominates shallow)
     let shallow_head = digest_with_leading_zeros(2, 1);
-    let shallow_boundary = digest_with_leading_zeros(1, 100);
+    let shallow_boundary = digest_with_leading_zeros(2, 100);
     subduction
         .add_fragment(
             sed_id,
@@ -214,7 +211,7 @@ async fn fingerprint_summary_excludes_dominated_fragments() -> TestResult {
         .await?;
 
     let deep_head = digest_with_leading_zeros(3, 2);
-    let deep_boundary = digest_with_leading_zeros(1, 101);
+    let deep_boundary = digest_with_leading_zeros(3, 101);
     subduction
         .add_fragment(
             sed_id,
@@ -233,13 +230,23 @@ async fn fingerprint_summary_excludes_dominated_fragments() -> TestResult {
         .expect("sedimentree should exist");
 
     let seed = FingerprintSeed::new(42, 99);
-    let summary = tree.fingerprint_summarize(&seed);
+    let summary = tree.fingerprint_summarize(&seed, &CountLeadingZeroBytes);
 
     // The summary's fragment fingerprints must be exactly the deep fragment's;
     // the dominated shallow fragment's fingerprint must be absent. Check by
     // fingerprint identity, not count.
-    let deep_fp = Fingerprint::new(&seed, &deep_head);
-    let shallow_fp = Fingerprint::new(&seed, &shallow_head);
+    let deep_fp = fragment::fingerprint(
+        &seed,
+        deep_head,
+        &BTreeSet::from([deep_boundary]),
+        &CountLeadingZeroBytes,
+    );
+    let shallow_fp = fragment::fingerprint(
+        &seed,
+        shallow_head,
+        &BTreeSet::from([shallow_boundary]),
+        &CountLeadingZeroBytes,
+    );
     assert_eq!(
         summary.fragment_fingerprints(),
         &BTreeSet::from([deep_fp]),
@@ -267,7 +274,7 @@ async fn independent_fragments_both_survive_minimize() -> TestResult {
         .add_fragment(
             sed_id,
             frag1_head,
-            BTreeSet::from([digest_with_leading_zeros(1, 100)]),
+            BTreeSet::from([digest_with_leading_zeros(2, 100)]),
             &[],
             make_unique_blob(10),
         )
@@ -279,7 +286,7 @@ async fn independent_fragments_both_survive_minimize() -> TestResult {
         .add_fragment(
             sed_id,
             frag2_head,
-            BTreeSet::from([digest_with_leading_zeros(1, 101)]),
+            BTreeSet::from([digest_with_leading_zeros(2, 101)]),
             &[],
             make_unique_blob(20),
         )

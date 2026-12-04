@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use sedimentree_core::{
     collections::Set,
     crypto::fingerprint::{Fingerprint, FingerprintSeed},
+    depth::CountLeadingZeroBytes,
     loose_commit::{LooseCommit, id::CommitId},
     sedimentree::{FingerprintSummary, Sedimentree},
 };
@@ -120,17 +121,17 @@ fn prop_mutual_ingest_converges_in_one_round() {
             let a_initial = Sedimentree::new(vec![], a_commits);
             let b_initial = Sedimentree::new(vec![], b_commits);
 
-            let a_summary1 = a_initial.fingerprint_summarize(seed1);
-            let b_summary1 = b_initial.fingerprint_summarize(seed1);
+            let a_summary1 = a_initial.fingerprint_summarize(seed1, &CountLeadingZeroBytes);
+            let b_summary1 = b_initial.fingerprint_summarize(seed1, &CountLeadingZeroBytes);
 
             let to_a: Vec<LooseCommit> = b_initial
-                .diff_remote_fingerprints(&a_summary1)
+                .diff_remote_fingerprints(&a_summary1, &CountLeadingZeroBytes)
                 .local_only_commits
                 .into_iter()
                 .map(|(_, c)| c.clone())
                 .collect();
             let to_b: Vec<LooseCommit> = a_initial
-                .diff_remote_fingerprints(&b_summary1)
+                .diff_remote_fingerprints(&b_summary1, &CountLeadingZeroBytes)
                 .local_only_commits
                 .into_iter()
                 .map(|(_, c)| c.clone())
@@ -145,11 +146,11 @@ fn prop_mutual_ingest_converges_in_one_round() {
                 b_after.add_commit(c);
             }
 
-            let a_summary2 = a_after.fingerprint_summarize(seed2);
-            let b_summary2 = b_after.fingerprint_summarize(seed2);
+            let a_summary2 = a_after.fingerprint_summarize(seed2, &CountLeadingZeroBytes);
+            let b_summary2 = b_after.fingerprint_summarize(seed2, &CountLeadingZeroBytes);
 
-            let round2_at_a = a_after.diff_remote_fingerprints(&b_summary2);
-            let round2_at_b = b_after.diff_remote_fingerprints(&a_summary2);
+            let round2_at_a = a_after.diff_remote_fingerprints(&b_summary2, &CountLeadingZeroBytes);
+            let round2_at_b = b_after.diff_remote_fingerprints(&a_summary2, &CountLeadingZeroBytes);
 
             assert!(
                 round2_at_a.local_only_commits.is_empty()
@@ -175,7 +176,7 @@ fn prop_summary_contains_every_commits_fingerprint() {
         .with_arbitrary::<(Vec<LooseCommit>, FingerprintSeed)>()
         .for_each(|(commits, seed)| {
             let tree = Sedimentree::new(vec![], close_ancestry(commits));
-            let summary = tree.fingerprint_summarize(seed);
+            let summary = tree.fingerprint_summarize(seed, &CountLeadingZeroBytes);
 
             for commit in tree.loose_commits() {
                 let fp = Fingerprint::new(seed, &commit.head());
@@ -195,7 +196,10 @@ fn prop_self_diff_is_empty() {
         .with_arbitrary::<(Vec<LooseCommit>, FingerprintSeed)>()
         .for_each(|(commits, seed)| {
             let tree = Sedimentree::new(vec![], close_ancestry(commits));
-            let diff = tree.diff_remote_fingerprints(&tree.fingerprint_summarize(seed));
+            let diff = tree.diff_remote_fingerprints(
+                &tree.fingerprint_summarize(seed, &CountLeadingZeroBytes),
+                &CountLeadingZeroBytes,
+            );
 
             assert!(diff.local_only_commits.is_empty());
             assert!(diff.remote_only_commit_fingerprints.is_empty());
@@ -240,7 +244,7 @@ fn prop_ancestry_pruning_drops_exactly_ancestors_of_shared() {
 
             let ancestors = local.ancestors_of(&shared_ids);
 
-            let diff = local.diff_remote_fingerprints(remote_summary);
+            let diff = local.diff_remote_fingerprints(remote_summary, &CountLeadingZeroBytes);
             let post_pruning_local_only: Set<CommitId> =
                 diff.local_only_commits.iter().map(|(id, _)| **id).collect();
 

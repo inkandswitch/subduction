@@ -130,6 +130,135 @@ pub async fn assert_fragment_save_registers_tree_id<Async, Store>(
     }
 }
 
+/// Assert that saving a fragment drops the stored fragment it takes the
+/// place of (see [`Fragment::supersedes`]), through both
+/// [`Storage::save_fragment`] and [`Storage::save_batch`], leaving exactly
+/// the saved one under that head on every read path.
+///
+/// `deep` must supersede both `shallow` and `shallower`, and all three must
+/// belong to one tree.
+///
+/// # Panics
+///
+/// Panics when the implementation violates the contract (or errors).
+pub async fn assert_deeper_fragment_replaces_shallower<Async, Store>(
+    storage: &Store,
+    shallower: VerifiedMeta<Fragment>,
+    shallow: VerifiedMeta<Fragment>,
+    deep: VerifiedMeta<Fragment>,
+) where
+    Async: FutureForm,
+    Store: Storage<Async>,
+{
+    let id = deep.payload().sedimentree_id();
+    let head = deep.payload().head();
+    assert!(
+        deep.payload().supersedes(shallow.payload())
+            && deep.payload().supersedes(shallower.payload()),
+        "precondition: `deep` must supersede the other two"
+    );
+
+    #[allow(clippy::expect_used)]
+    for (via_batch, held) in [(false, shallow), (true, shallower)] {
+        storage
+            .delete_fragment(id, head)
+            .await
+            .expect("delete_fragment failed");
+        storage
+            .save_fragment(id, held)
+            .await
+            .expect("save_fragment failed");
+        if via_batch {
+            storage
+                .save_batch(id, Vec::new(), alloc::vec![deep.clone()])
+                .await
+                .expect("save_batch failed");
+        } else {
+            storage
+                .save_fragment(id, deep.clone())
+                .await
+                .expect("save_fragment failed");
+        }
+
+        let full: Vec<Fragment> = storage
+            .load_fragments(id)
+            .await
+            .expect("load_fragments failed")
+            .into_iter()
+            .map(|verified| verified.payload().clone())
+            .collect();
+        assert_eq!(
+            full,
+            [deep.payload().clone()],
+            "contract violation: the superseded fragment must be gone (via_batch = {via_batch})"
+        );
+        assert_eq!(
+            storage
+                .load_fragment_metas(id)
+                .await
+                .expect("load_fragment_metas failed"),
+            [deep.payload().clone()],
+        );
+        assert_eq!(
+            storage
+                .load_fragment(id, head)
+                .await
+                .expect("load_fragment failed")
+                .map(|verified| verified.payload().clone()),
+            Some(deep.payload().clone()),
+        );
+    }
+}
+
+/// Assert that [`Storage::load_fragment`] returns the fragment a tree keeps
+/// when a shallower one sits under the same head, as in a store written
+/// before saves replaced records, or after an interrupted save.
+///
+/// For backends that can hold more than one record under a head. `deep`
+/// must supersede `shallow`.
+///
+/// # Panics
+///
+/// Panics when the implementation violates the contract (or errors).
+pub async fn assert_load_fragment_prefers_the_deeper<Async, Store>(
+    storage: &Store,
+    shallow: VerifiedMeta<Fragment>,
+    deep: VerifiedMeta<Fragment>,
+) where
+    Async: FutureForm,
+    Store: Storage<Async>,
+{
+    let id = deep.payload().sedimentree_id();
+    let head = deep.payload().head();
+    assert!(deep.payload().supersedes(shallow.payload()));
+
+    #[allow(clippy::expect_used)]
+    {
+        storage
+            .delete_fragment(id, head)
+            .await
+            .expect("delete_fragment failed");
+        // Saved in this order nothing is replaced: both stay.
+        storage
+            .save_fragment(id, deep.clone())
+            .await
+            .expect("save_fragment failed");
+        storage
+            .save_fragment(id, shallow)
+            .await
+            .expect("save_fragment failed");
+
+        assert_eq!(
+            storage
+                .load_fragment(id, head)
+                .await
+                .expect("load_fragment failed")
+                .map(|verified| verified.payload().clone()),
+            Some(deep.payload().clone()),
+        );
+    }
+}
+
 /// Assert that [`Storage::save_batch`] registers the batch's sedimentree
 /// id — the batch-side counterpart of the single-item helpers.
 ///

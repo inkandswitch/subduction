@@ -27,7 +27,7 @@ fn build_doc() -> TestResult<Automerge> {
     doc.commit();
 
     // A second actor with a fork/merge, for non-linear history.
-    let mut fork = doc.fork().with_actor("beef".parse()?);
+    let mut fork = doc.fork().with_actor("beef".parse()?)?;
     fork.put(&ROOT, "forked", true)?;
     fork.commit();
     doc.merge(&mut fork)?;

@@ -78,13 +78,12 @@ async fn run(args: Args) -> Result<()> {
     let sed_id = parse_doc_id(&args.doc_id)?;
     let signer = MemorySigner::generate();
 
-    let (subduction, _handler, listener_fut, manager_fut) =
-        SubductionBuilder::<_, _, _, _, _, _, 256>::new()
-            .signer(signer.clone())
-            .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
-            .spawner(TokioSpawn)
-            .timer(TimeoutTokio)
-            .build::<Sendable, MessageTransport<TokioWebSocketClient<MemorySigner>>>();
+    let (subduction, _handler, listener_fut, manager_fut) = SubductionBuilder::new()
+        .signer(signer.clone())
+        .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
+        .spawner(TokioSpawn)
+        .timer(TimeoutTokio)
+        .build::<Sendable, MessageTransport<TokioWebSocketClient<MemorySigner>>>();
     tokio::spawn(listener_fut);
     tokio::spawn(manager_fut);
 

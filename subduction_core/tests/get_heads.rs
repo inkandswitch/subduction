@@ -249,10 +249,20 @@ fn prop_heads_with_fragments_match_sedimentree_heads() {
                             head,
                             boundary,
                             checkpoints,
-                        } => frags.push(
-                            Fragment::new(TREE, *head, boundary.clone(), checkpoints, meta)
-                                .expect("bounded fragment fixture"),
-                        ),
+                        } => {
+                            let fragment =
+                                Fragment::new(TREE, *head, boundary.clone(), checkpoints, meta)
+                                    .expect("bounded fragment fixture");
+                            // Stored as a loose commit; see `store_fragment`.
+                            if fragment.is_loose(&CountLeadingZeroBytes) {
+                                commits.push(
+                                    LooseCommit::new(TREE, *head, boundary.clone(), meta)
+                                        .expect("bounded commit fixture"),
+                                );
+                            } else {
+                                frags.push(fragment);
+                            }
+                        }
                     }
                     (frags, commits)
                 },

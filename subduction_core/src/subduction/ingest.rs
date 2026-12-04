@@ -20,7 +20,7 @@ use sedimentree_core::{
     fragment::Fragment,
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
-    sedimentree::{Sedimentree, minimized::MinimizedSedimentree},
+    sedimentree::{Sedimentree, Standing, minimized::MinimizedSedimentree},
 };
 use subduction_crypto::{signed::Signed, verified_meta::VerifiedMeta};
 
@@ -48,6 +48,11 @@ pub(crate) struct Ingested {
     pub(crate) stored_content: bool,
     pub(crate) commits: Vec<(Signed<LooseCommit>, Blob)>,
     pub(crate) fragments: Vec<(Signed<Fragment>, Blob)>,
+    /// The sender offered commits this node had already dropped under a
+    /// fragment. These are the heads of the ranges they sit in: the loose
+    /// commits the sender is missing, without which it cannot tie those
+    /// commits to the fragment and prune them.
+    pub(crate) missing_range_heads: Vec<CommitId>,
 }
 
 impl Ingested {
@@ -56,6 +61,7 @@ impl Ingested {
             commits: alloc::vec![(signed, blob)],
             fragments: Vec::new(),
             stored_content: true,
+            missing_range_heads: Vec::new(),
         }
     }
 
@@ -64,6 +70,7 @@ impl Ingested {
             commits: Vec::new(),
             fragments: alloc::vec![(signed, blob)],
             stored_content: true,
+            missing_range_heads: Vec::new(),
         }
     }
 
@@ -86,9 +93,11 @@ pub(crate) async fn recv_batch_sync_response<
     WireMsg: Encode + Decode,
     Auth: StoragePolicy<Async>,
     Trees: MinimizedTreeStore<Async>,
+    M: DepthMetric,
 >(
     sedimentrees: &Trees,
     storage: &StoragePowerbox<Store, Auth, Async>,
+    depth_metric: &M,
     from: &PeerId,
     id: SedimentreeId,
     diff: SyncDiff,
@@ -177,6 +186,11 @@ pub(crate) async fn recv_batch_sync_response<
             }
         };
 
+        if verified_meta.payload().is_loose(depth_metric) {
+            warn_shallow_fragment(id, verified_meta.payload());
+            continue;
+        }
+
         let author = verified_meta.verified_author();
         let author_id = PeerId::from(*author.verifying_key());
 
@@ -233,24 +247,43 @@ pub(crate) async fn recv_batch_sync_response<
         // `seen_*` start as the heads the tree already has; each accepted item
         // is added as we go, so `Set::insert` returns `false` for a head that
         // is in the tree *or* appeared earlier in this response.
-        let (mut seen_commits, mut seen_fragments): (Set<CommitId>, Set<CommitId>) =
-            read_cached(sedimentrees, &putter.as_fetcher(), |tree| {
-                (
-                    commits
-                        .iter()
-                        .map(|v| v.payload().head())
-                        .filter(|h| tree.has_loose_commit(*h))
-                        .collect(),
-                    fragments
-                        .iter()
-                        .map(|v| v.payload().head())
-                        .filter(|h| tree.has_fragment(*h))
-                        .collect(),
-                )
-            })
-            .await
-            .map_err(IoError::Storage)?
-            .unwrap_or_default();
+        //
+        // A commit the tree dropped under a fragment counts as known, and is
+        // not written again. The sender could not tell it was covered,
+        // because it lacks the loose commit for the head of that range; note
+        // the head so the caller can send it. The tree is minimized first so
+        // its index of dropped commits is current.
+        let (mut seen_commits, range_heads, dropped): (
+            Set<CommitId>,
+            Set<CommitId>,
+            Set<CommitId>,
+        ) = read_cached(sedimentrees, &putter.as_fetcher(), |tree| {
+            tree.ensure_minimized(depth_metric);
+            let heads = || commits.iter().map(|v| v.payload().head());
+            (
+                heads()
+                    .filter(|h| tree.has_loose_commit(*h) || tree.subsumed_by(*h).is_some())
+                    .collect(),
+                heads()
+                    .filter_map(|h| tree.subsumed_by(h).filter(|head| *head != h))
+                    .collect(),
+                heads().filter(|h| tree.subsumed_by(*h).is_some()).collect(),
+            )
+        })
+        .await
+        .map_err(IoError::Storage)?
+        .unwrap_or_default();
+
+        let (fragments, fresh) =
+            admit_fragments(sedimentrees, depth_metric, &putter.as_fetcher(), fragments)
+                .await
+                .map_err(IoError::Storage)?;
+
+        ingested.missing_range_heads.extend(
+            range_heads
+                .into_iter()
+                .filter(|head| !commits.iter().any(|v| v.payload().head() == *head)),
+        );
 
         ingested.commits.extend(
             commits
@@ -261,9 +294,12 @@ pub(crate) async fn recv_batch_sync_response<
         ingested.fragments.extend(
             fragments
                 .iter()
-                .filter(|v| seen_fragments.insert(v.payload().head()))
+                .filter(|v| fresh.contains(&v.payload().head()))
                 .map(|v| (v.signed().clone(), v.blob().clone())),
         );
+        let mut commits = commits;
+        commits.retain(|v| !dropped.contains(&v.payload().head()));
+
         putter
             .save_batch(commits, fragments)
             .await
@@ -302,12 +338,21 @@ pub(crate) async fn insert_commit_locally<
     //
     // A loaded tree is checked before it is minimized: minimizing drops
     // commits covered by fragments, so the check would report a stored
-    // commit as new and push it to every subscriber again.
-    let was_added = read_cached(sedimentrees, &putter.as_fetcher(), |tree| {
-        !tree.has_loose_commit(head)
+    // commit as new and push it to every subscriber again. A resident tree
+    // may already be minimal; a commit it dropped under a fragment is known,
+    // not new, and the tree refuses to take it back
+    // (`MinimizedSedimentree::add_commit`).
+    let (was_added, dropped) = read_cached(sedimentrees, &putter.as_fetcher(), |tree| {
+        let dropped = tree.subsumed_by(head).is_some();
+        (!tree.has_loose_commit(head) && !dropped, dropped)
     })
     .await?
-    .unwrap_or(true);
+    .unwrap_or((true, false));
+
+    // Already stored, and not written again.
+    if dropped {
+        return Ok(false);
+    }
 
     putter.save_commit(verified_meta).await?;
 
@@ -316,30 +361,125 @@ pub(crate) async fn insert_commit_locally<
 
 /// Insert a verified fragment into storage and the in-memory tree.
 ///
-/// See [`insert_commit_locally`] for cancel-safety rationale.
+/// A tree holds one fragment per head. A loose commit filed as a fragment,
+/// or a fragment the held one already covers, is not stored. One that runs further back
+/// than the held fragment takes its place in storage and in the tree.
+/// Returns whether the fragment brought anything new.
+///
+/// See [`insert_commit_locally`] for cancel-safety rationale. The save
+/// itself drops the record a deeper fragment replaces (see
+/// `Storage::save_fragment`), so there is no point at which neither is
+/// stored.
 pub(crate) async fn insert_fragment_locally<
     Async: FutureForm,
     Store: Storage<Async>,
     Trees: MinimizedTreeStore<Async>,
+    M: DepthMetric,
 >(
     sedimentrees: &Trees,
+    depth_metric: &M,
     putter: &Putter<Async, Store>,
     verified_meta: VerifiedMeta<Fragment>,
 ) -> Result<bool, crate::storage::mutation::MutationError<Store::Error>> {
-    let fragment = verified_meta.payload().clone();
-    let head = fragment.head();
-
-    // Newness from pre-save tree state (resident or hydrated); see
-    // `insert_commit_locally`.
-    let was_added = read_cached(sedimentrees, &putter.as_fetcher(), |tree| {
-        !tree.has_fragment(head)
-    })
-    .await?
-    .unwrap_or(true);
+    let (admitted, fresh) = admit_fragments(
+        sedimentrees,
+        depth_metric,
+        &putter.as_fetcher(),
+        alloc::vec![verified_meta],
+    )
+    .await?;
+    let Some(verified_meta) = admitted.into_iter().next() else {
+        return Ok(false);
+    };
 
     putter.save_fragment(verified_meta).await?;
 
-    Ok(was_added)
+    Ok(!fresh.is_empty())
+}
+
+/// Decide which of `fragments` to store, for the tree `fetcher` reads.
+///
+/// A tree holds one fragment per head, and storage addresses fragments by
+/// head, so a shallower fragment must never be written over a deeper one:
+///
+/// * a loose commit filed as a fragment ([`Fragment::is_loose`]) is refused;
+/// * of two offered under one head, the one that runs further back is kept;
+/// * a fragment the tree's own already covers is dropped;
+/// * a fragment that runs further back than the tree's own replaces it;
+///   saving it drops the old record (see `Storage::save_fragment`).
+///
+/// Returns the fragments to save and add to the tree, and the heads among
+/// them that bring something new (no fragment held, or a shallower one).
+/// Judged from the tree as it is before the save; see
+/// `insert_commit_locally`.
+pub(crate) async fn admit_fragments<
+    Async: FutureForm,
+    Store: Storage<Async>,
+    M: DepthMetric,
+    Trees: MinimizedTreeStore<Async>,
+>(
+    sedimentrees: &Trees,
+    depth_metric: &M,
+    fetcher: &crate::storage::fetcher::Fetcher<Async, Store>,
+    fragments: Vec<VerifiedMeta<Fragment>>,
+) -> Result<(Vec<VerifiedMeta<Fragment>>, Set<CommitId>), Store::Error> {
+    let id = fetcher.sedimentree_id();
+    let mut offered: Vec<VerifiedMeta<Fragment>> = Vec::with_capacity(fragments.len());
+    for incoming in fragments {
+        if incoming.payload().is_loose(depth_metric) {
+            warn_shallow_fragment(id, incoming.payload());
+            continue;
+        }
+        let same_head = offered
+            .iter_mut()
+            .find(|held| held.payload().head() == incoming.payload().head());
+        match same_head {
+            Some(held) => {
+                if incoming.payload().reaches_past(held.payload())
+                    && !held.payload().reaches_past(incoming.payload())
+                {
+                    *held = incoming;
+                }
+            }
+            None => offered.push(incoming),
+        }
+    }
+    if offered.is_empty() {
+        return Ok((offered, Set::new()));
+    }
+
+    let standings: Vec<Standing> = read_cached(sedimentrees, fetcher, |tree| {
+        offered
+            .iter()
+            .map(|v| tree.tree().fragment_standing(v.payload()))
+            .collect()
+    })
+    .await?
+    .unwrap_or_else(|| offered.iter().map(|_| Standing::New).collect());
+
+    let mut admitted = Vec::with_capacity(offered.len());
+    let mut fresh = Set::new();
+    for (fragment, standing) in offered.into_iter().zip(standings) {
+        let head = fragment.payload().head();
+        match standing {
+            Standing::Covered => continue,
+            // Saving the deeper fragment drops the record it replaces.
+            Standing::Deeper | Standing::New => {
+                fresh.insert(head);
+            }
+            Standing::Rival => {}
+        }
+        admitted.push(fragment);
+    }
+    Ok((admitted, fresh))
+}
+
+fn warn_shallow_fragment(id: SedimentreeId, fragment: &Fragment) {
+    tracing::warn!(
+        tree = ?id,
+        head = ?fragment.head(),
+        "refusing a fragment whose boundary holds an ordinary commit: it is a loose commit"
+    );
 }
 
 /// Re-minimize a sedimentree in the in-memory cache.
@@ -534,7 +674,7 @@ pub(crate) async fn load_tree<Async: FutureForm, Store: Storage<Async>>(
     #[cfg(feature = "metrics")]
     hydration.complete();
     // Full history, not yet minimized: wrap dirty so the next read minimizes.
-    Ok(Some(MinimizedSedimentree::new(Sedimentree::new(
+    Ok(Some(MinimizedSedimentree::loaded(Sedimentree::new(
         fragments,
         loose_commits,
     ))))

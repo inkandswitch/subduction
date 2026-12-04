@@ -10,7 +10,7 @@ use sedimentree_core::{
     codec::{decode::DecodeFields, encode::EncodeFields, schema::Schema},
     collections::{Map, Set},
     crypto::digest::Digest,
-    fragment::Fragment,
+    fragment::{self, Fragment},
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
 };
@@ -372,22 +372,21 @@ impl<Async: FutureForm> Storage<Async> for MemoryStorage {
         verified: VerifiedMeta<Fragment>,
     ) -> Async::Future<'_, Result<(), Self::Error>> {
         Async::from_future(async move {
-            let fragment_head = verified.payload().head();
             let digest = Digest::hash(verified.payload());
             tracing::trace!(?sedimentree_id, ?digest, "MemoryStorage::save_fragment");
 
             // Contract: persisting an item registers its sedimentree id.
             self.ids.lock().await.insert(sedimentree_id);
 
-            let (signed, _payload, blob) = verified.into_full_parts();
-            self.fragments
-                .shard(&sedimentree_id)
-                .write()
-                .await
-                .entry(sedimentree_id)
-                .or_default()
-                .entry(digest)
-                .or_insert((fragment_head, signed, blob));
+            insert_fragment_record(
+                self.fragments
+                    .shard(&sedimentree_id)
+                    .write()
+                    .await
+                    .entry(sedimentree_id)
+                    .or_default(),
+                verified,
+            );
             Ok(())
         })
     }
@@ -403,17 +402,21 @@ impl<Async: FutureForm> Storage<Async> for MemoryStorage {
                 ?fragment_head,
                 "MemoryStorage::load_fragment"
             );
-            let raw = {
+            let raw: Vec<(Signed<Fragment>, Blob)> = {
                 let shard = self.fragments.shard(&sedimentree_id).read().await;
-                shard.get(&sedimentree_id).and_then(|map| {
-                    map.values().find_map(|(id, signed, blob)| {
-                        (*id == fragment_head).then(|| (signed.clone(), blob.clone()))
-                    })
+                shard.get(&sedimentree_id).map_or_else(Vec::new, |map| {
+                    map.values()
+                        .filter(|(id, _, _)| *id == fragment_head)
+                        .map(|(_, signed, blob)| (signed.clone(), blob.clone()))
+                        .collect()
                 })
             };
-            raw.map(|(signed, blob)| VerifiedMeta::try_from_trusted(signed, blob))
-                .transpose()
-                .map_err(MemoryStorageError::from)
+            let held = raw
+                .into_iter()
+                .map(|(signed, blob)| VerifiedMeta::try_from_trusted(signed, blob))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(MemoryStorageError::from)?;
+            Ok(fragment::representative(held, VerifiedMeta::payload))
         })
     }
 
@@ -549,16 +552,31 @@ impl<Async: FutureForm> Storage<Async> for MemoryStorage {
                 let mut shard = self.fragments.shard(&sedimentree_id).write().await;
                 let entry = shard.entry(sedimentree_id).or_default();
                 for verified in fragments {
-                    let fragment_head = verified.payload().head();
-                    let digest = Digest::hash(verified.payload());
-                    let (signed, _payload, blob) = verified.into_full_parts();
-                    entry.entry(digest).or_insert((fragment_head, signed, blob));
+                    insert_fragment_record(entry, verified);
                 }
             }
 
             Ok(num_commits + num_fragments)
         })
     }
+}
+
+/// Insert a fragment record, dropping the records under the same head that
+/// it takes the place of (see [`Fragment::supersedes`]).
+fn insert_fragment_record(
+    records: &mut Map<Digest<Fragment>, (CommitId, Signed<Fragment>, Blob)>,
+    verified: VerifiedMeta<Fragment>,
+) {
+    let head = verified.payload().head();
+    let digest = Digest::hash(verified.payload());
+    let (signed, payload, blob) = verified.into_full_parts();
+    records.retain(|_, (id, held, _)| {
+        *id != head
+            || !held
+                .try_decode_trusted_payload()
+                .is_ok_and(|held| payload.supersedes(&held))
+    });
+    records.entry(digest).or_insert((head, signed, blob));
 }
 
 #[cfg(test)]
@@ -662,6 +680,38 @@ mod tests {
         .await
         .expect("valid metadata");
         conformance::assert_fragment_save_registers_tree_id::<Sendable, _>(&store, fragment).await;
+
+        // One head, three fragments: `deep` holds everything the other two do.
+        let (head, tree) = (CommitId::new([0x31; 32]), sid(0x30));
+        let seal = |boundary: u8, checkpoints: Vec<u8>, blob: u8| {
+            VerifiedMeta::<Fragment>::seal::<Sendable, _>(
+                &signer,
+                (
+                    tree,
+                    head,
+                    BTreeSet::from([CommitId::new([boundary; 32])]),
+                    checkpoints
+                        .into_iter()
+                        .map(|c| CommitId::new([c; 32]))
+                        .collect::<Vec<_>>(),
+                ),
+                VerifiedBlobMeta::new(Blob::new(vec![blob; 16])),
+            )
+        };
+        let shallower = seal(0x32, vec![], 1).await.expect("valid metadata");
+        let shallow = seal(0x33, vec![0x32], 2).await.expect("valid metadata");
+        let deep = seal(0x34, vec![0x32, 0x33], 3)
+            .await
+            .expect("valid metadata");
+        conformance::assert_deeper_fragment_replaces_shallower::<Sendable, _>(
+            &store,
+            shallower,
+            shallow.clone(),
+            deep.clone(),
+        )
+        .await;
+        conformance::assert_load_fragment_prefers_the_deeper::<Sendable, _>(&store, shallow, deep)
+            .await;
 
         let batch_commit = VerifiedMeta::<LooseCommit>::seal::<Sendable, _>(
             &signer,

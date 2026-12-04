@@ -8,7 +8,8 @@
 use core::time::Duration;
 use future_form::Sendable;
 use sedimentree_core::{
-    blob::Blob, crypto::digest::Digest, id::SedimentreeId, loose_commit::id::CommitId,
+    blob::Blob, crypto::digest::Digest, depth::CountLeadingZeroBytes, id::SedimentreeId,
+    loose_commit::id::CommitId,
 };
 use std::{collections::BTreeSet, sync::Arc};
 use subduction_core::{
@@ -176,7 +177,7 @@ async fn fingerprint_summary_includes_all_commits() -> TestResult {
         .expect("sedimentree should exist");
 
     let seed = FingerprintSeed::new(12345, 67890);
-    let summary = sedimentree.fingerprint_summarize(&seed);
+    let summary = sedimentree.fingerprint_summarize(&seed, &CountLeadingZeroBytes);
 
     assert_eq!(
         summary.commit_fingerprints().len(),

@@ -125,11 +125,23 @@ impl CommitDag {
     /// Returns just the membership set rather than rebuilding a fresh
     /// [`CommitDag`]: the only caller ([`Sedimentree::minimize`]) needs
     /// `contains` lookups, not graph structure.
+    #[cfg(test)]
     pub(crate) fn simplify<S: DepthMetric>(
         &self,
         fragments: &[Fragment],
         strategy: &S,
     ) -> Set<CommitId> {
+        self.simplify_indexed(fragments, strategy).0
+    }
+
+    /// [`simplify`](Self::simplify), plus each dropped commit mapped to the
+    /// head of a range it belongs to: the boundary commit whose loose form
+    /// ties the dropped commit to the fragment covering it.
+    pub(crate) fn simplify_indexed<S: DepthMetric>(
+        &self,
+        fragments: &[Fragment],
+        strategy: &S,
+    ) -> (Set<CommitId>, Map<CommitId, CommitId>) {
         // Algorithm: walk parents from each tip, partitioning
         // commits into fragment "ranges" (runs between boundaries — a
         // commit is a boundary when `Depth::is_boundary()`). A commit
@@ -206,22 +218,32 @@ impl CommitDag {
         // so we collect both forms.
         let mut covered_range_heads: Set<CommitId> = Set::new();
         let mut covered_checkpoints: Set<Checkpoint> = Set::new();
-        for f in fragments {
+        // A loose commit filed as a fragment covers no range.
+        for f in fragments.iter().filter(|f| !f.is_loose(strategy)) {
             covered_range_heads.insert(f.head());
             covered_checkpoints.extend(f.checkpoints().iter().copied());
         }
 
-        commits_to_ranges
-            .into_iter()
-            .filter_map(|(commit, ranges)| {
-                let all_covered = ranges.iter().all(|r| {
-                    covered_range_heads.contains(r)
-                        || covered_checkpoints.contains(&Checkpoint::new(*r))
-                });
-                if all_covered { None } else { Some(commit) }
-            })
-            .chain(rangeless_commits)
-            .collect()
+        let mut kept: Set<CommitId> = rangeless_commits;
+        let mut subsumed: Map<CommitId, CommitId> = Map::new();
+        for (commit, ranges) in commits_to_ranges {
+            let all_covered = ranges.iter().all(|r| {
+                covered_range_heads.contains(r)
+                    || covered_checkpoints.contains(&Checkpoint::new(*r))
+            });
+            // Lowest head, so the choice does not depend on visit order.
+            match ranges.iter().min() {
+                Some(head) if all_covered => {
+                    subsumed.insert(commit, *head);
+                }
+                _ => {
+                    kept.insert(commit);
+                }
+            }
+        }
+        subsumed.retain(|commit, _| !kept.contains(commit));
+
+        (kept, subsumed)
     }
 
     fn tips(&self) -> impl Iterator<Item = NodeIdx> + '_ {

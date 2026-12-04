@@ -815,6 +815,22 @@ impl Node {
     pub async fn get_all_heads(&self) -> Result<Vec<(SedimentreeId, Vec<CommitId>)>, JsValue> {
         self.runtime.run_value(self.core.get_all_heads()).await
     }
+    /// Delete stored records a fragment made redundant at least `retain_ms`
+    /// ago; see [`Subduction::compact`](subduction_core::Subduction::compact).
+    /// Returns the number of records deleted.
+    pub async fn compact(
+        &self,
+        id: &SedimentreeId,
+        now_ms: u64,
+        retain_ms: u64,
+    ) -> Result<u32, JsValue> {
+        self.runtime
+            .run::<_, WasmIoError>(async {
+                let stats = self.core.compact(*id, now_ms, retain_ms).await?;
+                Ok(u32::try_from(stats.commits + stats.fragments).unwrap_or(u32::MAX))
+            })
+            .await
+    }
     /// List authenticated peers.
     pub async fn connected_peer_ids(&self) -> Result<Vec<PeerId>, JsValue> {
         self.runtime

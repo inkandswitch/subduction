@@ -76,6 +76,10 @@ required-features = ["tokio_server", "tokio_client"]
 name = "ephemeral_e2e"
 required-features = ["tokio_server", "tokio_client"]
 
+[[test]]
+name = "partial_fragment_pruning"
+required-features = ["tokio_server", "tokio_client"]
+
 [features]
 default = ["std"]
 # Enable `criterion_pprof` flamegraph generation in benches. Off by default

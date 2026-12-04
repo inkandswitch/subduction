@@ -3,6 +3,7 @@
 pub mod checkpoint;
 
 use alloc::{collections::BTreeSet, vec::Vec};
+use core::hash::Hasher;
 
 use checkpoint::Checkpoint;
 
@@ -14,7 +15,10 @@ use crate::{
         error::{Bijou64Error, BufferTooShort, DecodeError, ReadingType},
         schema::{self, Schema},
     },
-    crypto::digest::Digest,
+    crypto::{
+        digest::Digest,
+        fingerprint::{Fingerprint, FingerprintSeed},
+    },
     depth::{Depth, DepthMetric},
     id::SedimentreeId,
     loose_commit::id::CommitId,
@@ -173,10 +177,62 @@ impl Fragment {
         &self.summary
     }
 
-    /// The depth of this stratum, determined by the number of leading zeros.
+    /// The depth of this stratum. See [`FragmentSummary::depth`].
     #[must_use]
     pub fn depth<M: DepthMetric>(&self, hash_metric: &M) -> Depth {
         self.summary.depth(hash_metric)
+    }
+
+    /// Whether this is a loose commit filed as a fragment. See
+    /// [`FragmentSummary::is_loose`].
+    #[must_use]
+    pub fn is_loose<M: DepthMetric>(&self, hash_metric: &M) -> bool {
+        self.summary.is_loose(hash_metric)
+    }
+
+    /// Fingerprint of this fragment's causal identity. See
+    /// [`FragmentSummary::fingerprint`].
+    #[must_use]
+    pub fn fingerprint<M: DepthMetric>(
+        &self,
+        seed: &FingerprintSeed,
+        hash_metric: &M,
+    ) -> Fingerprint<CommitId> {
+        self.summary.fingerprint(seed, hash_metric)
+    }
+
+    /// Whether this fragment's range takes in all of `other`'s, for two
+    /// fragments with the same head.
+    ///
+    /// Both start at the head, so the one that runs further back holds
+    /// everything the other does. A fragment with no boundary reaches the
+    /// root. Otherwise this one runs at least as far as `other` when every
+    /// commit `other` stops at is one this fragment contains or stops at.
+    #[must_use]
+    pub fn reaches_past(&self, other: &Fragment) -> bool {
+        if self.summary.boundary.is_empty() {
+            return true;
+        }
+        !other.summary.boundary.is_empty()
+            && other
+                .summary
+                .boundary
+                .iter()
+                .all(|id| self.supports_block(*id))
+    }
+
+    /// Whether this fragment takes the place of `other`: they share a head
+    /// and this one runs strictly further back, so it holds everything
+    /// `other` does and `other` need not be kept.
+    ///
+    /// Storage uses this when a fragment is saved, to drop the records it
+    /// replaces.
+    #[must_use]
+    pub fn supersedes(&self, other: &Fragment) -> bool {
+        self.summary.head == other.summary.head
+            && self != other
+            && self.reaches_past(other)
+            && !other.reaches_past(self)
     }
 
     /// The head of the fragment.
@@ -295,11 +351,99 @@ impl FragmentSummary {
         self.blob_meta
     }
 
-    /// The depth of this stratum, determined by the number of leading zeros.
+    /// The depth of this stratum: the lowest depth among its head and its
+    /// boundary commits.
+    ///
+    /// A fragment runs from its head down to the first commits at least as
+    /// deep as the fragment itself, so a boundary commit shallower than the
+    /// head marks a fragment that stops short of the range the head's hash
+    /// alone would give. A head of depth 2 over a boundary of depth 1 is a
+    /// depth-1 fragment; over a boundary of depth 0 it holds no more than a
+    /// loose commit does. With no boundary the fragment reaches the root
+    /// and its depth is its head's.
     #[must_use]
     pub fn depth<M: DepthMetric>(&self, hash_metric: &M) -> Depth {
-        hash_metric.to_depth(self.head)
+        self.boundary
+            .iter()
+            .map(|id| hash_metric.to_depth(*id))
+            .fold(hash_metric.to_depth(self.head), Ord::min)
     }
+
+    /// Whether this is a loose commit filed as a fragment: its head could
+    /// head a fragment, but its boundary holds an ordinary commit, so it
+    /// stops before taking in any of the range below the head.
+    ///
+    /// Such a fragment must not be taken to cover that range. (A fragment
+    /// whose head is itself an ordinary commit covers no range either way.)
+    #[must_use]
+    pub fn is_loose<M: DepthMetric>(&self, hash_metric: &M) -> bool {
+        hash_metric.to_depth(self.head).is_boundary() && !self.depth(hash_metric).is_boundary()
+    }
+
+    /// Fingerprint of this fragment's causal identity.
+    ///
+    /// A fragment that runs the full range its head's depth gives is
+    /// identified by its head alone. Fragments of lower depth can share that
+    /// head, and the boundary is what tells them apart, so one that stops
+    /// short is fingerprinted by its head and boundary together. Two peers
+    /// holding different fragments under one head see different
+    /// fingerprints.
+    #[must_use]
+    pub fn fingerprint<M: DepthMetric>(
+        &self,
+        seed: &FingerprintSeed,
+        hash_metric: &M,
+    ) -> Fingerprint<CommitId> {
+        fingerprint(seed, self.head, &self.boundary, hash_metric)
+    }
+}
+
+/// Of several stored items carrying fragments with one head, the one a
+/// tree keeps: the fragment that runs furthest back, and otherwise the
+/// lowest digest. `None` if `items` is empty.
+///
+/// This is the rule [`Sedimentree`](crate::sedimentree::Sedimentree) applies
+/// when fragments share a head, so a store that finds more than one record
+/// under a head returns the same one the tree holds.
+pub fn representative<T>(
+    items: impl IntoIterator<Item = T>,
+    fragment: impl Fn(&T) -> &Fragment,
+) -> Option<T> {
+    items.into_iter().reduce(|held, item| {
+        let (h, f) = (fragment(&held), fragment(&item));
+        let replace = match (f.reaches_past(h), h.reaches_past(f)) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => Digest::hash(f) < Digest::hash(h),
+        };
+        if replace { item } else { held }
+    })
+}
+
+/// Fingerprint of the fragment with the given head and boundary. See
+/// [`FragmentSummary::fingerprint`].
+#[must_use]
+pub fn fingerprint<M: DepthMetric>(
+    seed: &FingerprintSeed,
+    head: CommitId,
+    boundary: &BTreeSet<CommitId>,
+    hash_metric: &M,
+) -> Fingerprint<CommitId> {
+    let head_depth = hash_metric.to_depth(head);
+    if boundary
+        .iter()
+        .all(|id| hash_metric.to_depth(*id) >= head_depth)
+    {
+        return Fingerprint::new(seed, &head);
+    }
+
+    let mut hasher = seed.hasher();
+    hasher.write(b"F");
+    hasher.write(head.as_bytes());
+    for id in boundary {
+        hasher.write(id.as_bytes());
+    }
+    Fingerprint::from_u64(hasher.finish())
 }
 
 /// Fixed fields size _excluding_ the variable-length blob size:
