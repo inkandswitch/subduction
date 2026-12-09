@@ -11,5 +11,5 @@ export PATH="$PWD/subduction_wasm/node_modules/.bin:$PATH"
 (cd subduction_wasm && wasm-bodge build --debug-profile wasm-debug --no-wasm-opt)
 tsc --strict --noEmit --target ES2022 --module ESNext --moduleResolution bundler --skipLibCheck false subduction_wasm/tests/pojo-consumer.ts
 for entry in node debug-node; do
-    POJO_WASM_PATH="$PWD/subduction_wasm/dist/wrapper/cjs/$entry.cjs" node --test subduction_wasm/tests/pojo-api.test.cjs
+    POJO_WASM_PATH="$PWD/subduction_wasm/dist/wrapper/cjs/$entry.cjs" node --test subduction_wasm/tests/*.test.cjs
 done

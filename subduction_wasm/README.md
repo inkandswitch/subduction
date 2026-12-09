@@ -77,6 +77,29 @@ abandon transport cleanup. A custom transport must finish disconnecting.
 If you already have an open transport, use `connectTransport()` or
 `acceptTransport()` instead.
 
+### Hosting a WebSocket endpoint
+
+`listenWebSocket` attaches to a caller-owned Node `ws.WebSocketServer`, including
+one in `noServer` mode. The host controls upgrades, TLS, frame size limits and
+any ping/pong keepalive. The helper authenticates each accepted socket and
+bounds its handshake (10 seconds by default). Use a service name agreed with
+the client; `connectDiscover(url)` defaults to the URL's host, including an
+explicit non-default port.
+
+```javascript
+import { WebSocketServer } from "ws";
+import { listenWebSocket } from "@automerge/subduction";
+
+const server = new WebSocketServer({ port: 8080 });
+const listener = listenWebSocket(node, server, {
+  audience: { serviceName: "localhost:8080" },
+});
+
+// When shutting down, detach and disconnect only the sockets it accepted.
+await listener.close();
+// The host is still responsible for closing `server`.
+```
+
 ### Local writes
 
 `add(id, batch, { sync: "forward" })` opts into background forwarding; the
