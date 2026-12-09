@@ -12,6 +12,16 @@
 //! back; the other starts a sync round with a peer every 10 ms and times it.
 //! Each round start reads the cache, as every inbound keyhive frame does.
 //!
+//! With `--tokio <workers>` it runs on a tokio runtime instead, as the CLI
+//! does: `refresh_loop` rebuilds whenever a grant task wakes it, while a
+//! frame task starts a round every 10 ms. A rebuild that occupies a worker
+//! delays every task scheduled on it, so frames are timed from when they were
+//! due, and the report adds how late the 10 ms timer fired.
+//!
+//! ```text
+//! cargo bench -p subduction_keyhive --features test-utils,runtime --bench refresh_contention -- --tokio 1,2 100 200
+//! ```
+//!
 //! The server is shaped like Patchwork's use: per account one individual, one
 //! person group and six documents; accounts in teams of five sharing a folder
 //! of ten documents.
@@ -24,7 +34,8 @@
     clippy::cast_sign_loss,
     clippy::expect_used,
     clippy::indexing_slicing,
-    clippy::print_stderr
+    clippy::print_stderr,
+    clippy::too_many_lines
 )]
 
 use std::{
@@ -48,6 +59,7 @@ use sedimentree_core::loose_commit::id::CommitId;
 use subduction_keyhive::{
     KeyhiveConnection, KeyhivePeerId, KeyhiveProtocol, MemoryKeyhiveStorage, SignedMessage,
     change_id::ChangeId,
+    refresh::{RefreshOnIngest, RefreshSchedule, refresh_loop},
     runtime::{SendableRuntimeKeyhive, init_sendable_keyhive},
 };
 
@@ -221,16 +233,222 @@ fn probe(accounts: usize) {
     );
 }
 
+fn peers_peer(
+    built: &(
+        Arc<Proto>,
+        SendableRuntimeKeyhive,
+        Vec<KeyhivePeerId>,
+        Vec<GroupId>,
+    ),
+    accounts: usize,
+) -> KeyhivePeerId {
+    built.2[accounts / 2].clone()
+}
+
+/// Where the tokio probe runs each piece of work.
+#[derive(Debug, Clone, Copy)]
+struct Placement {
+    /// Rebuild on the blocking pool (`refresh_loop`) rather than inline on a
+    /// worker.
+    rebuild_blocking: bool,
+    /// Run each grant on the blocking pool rather than on a worker.
+    grant_blocking: bool,
+    /// Time frames from a spawned task rather than from `block_on`'s thread.
+    frames_on_worker: bool,
+}
+
+/// The same load on a tokio runtime with `workers` workers, as `placement`
+/// says.
+fn tokio_probe(
+    built: &(
+        Arc<Proto>,
+        SendableRuntimeKeyhive,
+        Vec<KeyhivePeerId>,
+        Vec<GroupId>,
+    ),
+    accounts: usize,
+    workers: usize,
+    placement: Placement,
+) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (proto, kh, peers, persons) = built.clone();
+    let peer = peers[accounts / 2].clone();
+
+    let grants = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rebuilds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (frames, lateness) = runtime.block_on(async {
+        let trigger = RefreshOnIngest::new();
+        let refresher = {
+            let (proto, trigger, rebuilds) =
+                (Arc::clone(&proto), trigger.clone(), Arc::clone(&rebuilds));
+            if placement.rebuild_blocking {
+                tokio::spawn(async move {
+                    let schedule =
+                        RefreshSchedule::new(Duration::from_secs(2), Duration::from_millis(50))
+                            .expect("non-zero period");
+                    refresh_loop(proto, schedule, trigger).await;
+                })
+            } else {
+                tokio::spawn(async move {
+                    loop {
+                        trigger.woken().await;
+                        if proto.rebuild_cache().await.unwrap_or(false) {
+                            rebuilds.fetch_add(1, Ordering::Relaxed);
+                            proto.sync_changed_peers().await;
+                        }
+                    }
+                })
+            }
+        };
+        let granter = {
+            let (trigger, grants) = (trigger.clone(), Arc::clone(&grants));
+            tokio::spawn(async move {
+                for n in 1_000_000u32.. {
+                    let (kh, persons) = (kh.clone(), persons.clone());
+                    let grant = async move {
+                        let doc = kh
+                            .generate_doc(vec![], nonempty![head(n)])
+                            .await
+                            .expect("doc");
+                        kh.add_member(
+                            Identifier::from(persons[n as usize % persons.len()]),
+                            doc,
+                            Power::Read,
+                        )
+                        .await
+                        .expect("grant");
+                    };
+                    if placement.grant_blocking {
+                        tokio::task::spawn_blocking(move || block_on(grant))
+                            .await
+                            .expect("grant task");
+                    } else {
+                        grant.await;
+                    }
+                    grants.fetch_add(1, Ordering::Relaxed);
+                    trigger.wake();
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+        };
+
+        let time_frames = {
+            let proto = Arc::clone(&proto);
+            async move {
+                let mut frames = Vec::new();
+                let mut lateness = Vec::new();
+                let end = Instant::now() + RUN_FOR;
+                let mut due = Instant::now();
+                while Instant::now() < end {
+                    due += FRAME_EVERY;
+                    tokio::time::sleep_until(due.into()).await;
+                    lateness.push(Instant::now().saturating_duration_since(due));
+                    proto.sync_keyhive(Some(&peer)).await.expect("round start");
+                    frames.push(Instant::now().saturating_duration_since(due));
+                    due = Instant::now();
+                }
+                (frames, lateness)
+            }
+        };
+        let timed = if placement.frames_on_worker {
+            tokio::spawn(time_frames).await.expect("frame task")
+        } else {
+            time_frames.await
+        };
+        refresher.abort();
+        granter.abort();
+        timed
+    });
+    runtime.shutdown_background();
+
+    let report = |mut xs: Vec<Duration>| {
+        xs.sort();
+        format!(
+            "{:7.2} | {:7.2} | {:7.2} | {:7.2}",
+            pct(&xs, 0.5),
+            pct(&xs, 0.95),
+            pct(&xs, 0.99),
+            xs.last().map_or(0.0, |d| d.as_secs_f64() * 1e3)
+        )
+    };
+    let where_ = |blocking: bool| if blocking { "blocking" } else { "worker  " };
+    eprintln!(
+        "{accounts:5} | {workers:2} | rebuild {} | grant {} | frames {} | {:4} grants | {:3} rebuilds | frame {} | timer {}",
+        where_(placement.rebuild_blocking),
+        where_(placement.grant_blocking),
+        if placement.frames_on_worker {
+            "worker  "
+        } else {
+            "block_on"
+        },
+        grants.load(Ordering::Relaxed),
+        if placement.rebuild_blocking {
+            "  ?".to_owned()
+        } else {
+            format!("{:3}", rebuilds.load(Ordering::Relaxed))
+        },
+        report(frames.clone()),
+        report(lateness),
+    );
+}
+
 fn main() {
-    let sizes: Vec<usize> = std::env::args()
-        .skip(1)
-        .filter_map(|a| a.parse().ok())
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let workers: Option<Vec<usize>> = args
+        .iter()
+        .position(|a| a == "--tokio")
+        .and_then(|i| args.get(i + 1))
+        .map(|w| w.split(',').map(|n| n.parse().expect("--tokio")).collect());
+    let sizes: Vec<usize> = args
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| {
+            workers.is_none() || args.get(i.wrapping_sub(1)).is_none_or(|p| p != "--tokio")
+        })
+        .filter_map(|(_, a)| a.parse().ok())
         .collect();
     let sizes = if sizes.is_empty() {
         vec![50, 100, 200]
     } else {
         sizes
     };
+    if let Some(workers) = workers {
+        eprintln!(
+            "accts | workers | placement | counts | frame and timer lateness p50/p95/p99/max ms"
+        );
+        for n in sizes {
+            let built = block_on(build(n));
+            block_on(
+                built
+                    .0
+                    .add_peer(peers_peer(&built, n), Sink(peers_peer(&built, n))),
+            );
+            block_on(built.0.refresh_cache()).expect("warm refresh");
+            for &w in &workers {
+                for rebuild_blocking in [false, true] {
+                    for grant_blocking in [false, true] {
+                        for frames_on_worker in [false, true] {
+                            tokio_probe(
+                                &built,
+                                n,
+                                w,
+                                Placement {
+                                    rebuild_blocking,
+                                    grant_blocking,
+                                    frames_on_worker,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
     eprintln!("accts | refreshes | refresh ms | frames | p50 ms   | p95 ms   | p99 ms   | max ms");
     for n in sizes {
         probe(n);
