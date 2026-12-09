@@ -216,12 +216,18 @@ where
     ///
     /// Subduction removes a peer's last connection before it reports the
     /// disconnect, so the peer can connect again, and be registered, in
-    /// between.
+    /// between. A reconnect can also land between the check and the
+    /// removal, so the check runs again after it and registers the peer
+    /// back if so.
     pub async fn remove_peer(&self, peer: PeerId) {
         if !self.connections.routes(&[peer]).await.is_empty() {
             return;
         }
+
         self.protocol.remove_peer(&keyhive_peer(peer)).await;
+        if !self.connections.routes(&[peer]).await.is_empty() {
+            self.add_peer(peer).await;
+        }
     }
 
     fn peer_connections(&self, peer: PeerId) -> PeerConnections<Conn, Async> {
