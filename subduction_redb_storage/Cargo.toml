@@ -33,7 +33,7 @@ metrics = ["subduction_core/metrics"]
 [dev-dependencies]
 bolero = { workspace = true }
 criterion = { workspace = true }
-nix = { version = "0.26", features = ["fs"] }
+nix = { workspace = true }
 sedimentree_fs_storage = { workspace = true }
 subduction_core = { workspace = true, features = ["std", "test_utils"] }
 tempfile = { workspace = true }
