@@ -43,6 +43,10 @@ pub(crate) struct PeriodicEventCache {
     /// Last keyhive `total_ops` seen, so refresh can skip rebuilds
     /// when nothing has changed.
     last_total_ops: Option<u64>,
+
+    /// How many rebuilds have been swapped in, so a reader can tell whether
+    /// the cache changed since it last looked.
+    rebuilds: u64,
 }
 
 impl PeriodicEventCache {
@@ -52,7 +56,13 @@ impl PeriodicEventCache {
             agent_hashes: BTreeMap::new(),
             event_data: BTreeMap::new(),
             last_total_ops: None,
+            rebuilds: 0,
         }
+    }
+
+    /// How many rebuilds have been swapped in.
+    pub(crate) const fn rebuilds(&self) -> u64 {
+        self.rebuilds
     }
 
     /// Whether the cache has no agent entries.
@@ -141,6 +151,7 @@ impl PeriodicEventCache {
         }
         cache.agent_hashes = all_agent_events.agent_hashes;
         cache.last_total_ops = Some(total);
+        cache.rebuilds += 1;
         Ok(true)
     }
 }

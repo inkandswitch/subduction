@@ -46,6 +46,7 @@ use crate::{
     awaiting_confirmation::AwaitingConfirmation,
     cache::PeriodicEventCache,
     collections::{Map, Set},
+    connected_peers::ConnectedPeers,
     connection::KeyhiveConnection,
     error::{ProtocolError, SigningError, StorageError, VerificationError},
     message::{AgentHashMap, EventHash, Message, PairDigest},
@@ -97,6 +98,21 @@ fn pair_set_digest(pair: &AgentHashMap) -> PairDigest {
     PairDigest::from_bytes(*hasher.finalize().as_bytes())
 }
 
+/// Which peers [`KeyhiveProtocol::changed_peers`] compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Candidates {
+    /// Every connected peer: needed after the cache changed.
+    All,
+
+    /// Only the peers owed a round: enough while the cache is unchanged.
+    Owed,
+}
+
+/// A version of the event cache, as [`KeyhiveProtocol::cache_version`]
+/// reports it. Equal versions mean no rebuild was swapped in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheVersion(u64);
+
 /// How [`KeyhiveProtocol::sync_with_peer`] starts a round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncMode {
@@ -138,7 +154,7 @@ where
     keyhive: Arc<Mutex<K>>,
     storage: Store,
     peer_id: KeyhivePeerId,
-    peers: Mutex<Map<KeyhivePeerId, Conn>>,
+    peers: Mutex<ConnectedPeers<Conn>>,
     /// The `KH` frame of the local peer's contact card.
     contact_card: Vec<u8>,
     archive_config: Option<(usize, StorageHash)>,
@@ -153,6 +169,14 @@ where
     /// Held for a whole refresh, so refreshes run one at a time while the
     /// cache lock stays free for sync rounds.
     refreshing: Mutex<()>,
+    /// Each connected peer's pair digest when this side last started a round
+    /// over it, so a rebuild starts rounds only with the peers whose pair set
+    /// changed.
+    synced_digests: Mutex<Map<KeyhivePeerId, PairDigest>>,
+    /// Connected peers that may be owed a round: added since, or reported by
+    /// [`Self::changed_peers`] and not yet seen with a matching recorded
+    /// digest. Comparing only these is enough while the cache is unchanged.
+    owed: Mutex<Set<KeyhivePeerId>>,
     _marker: core::marker::PhantomData<Async>,
 }
 
@@ -191,7 +215,7 @@ where
             keyhive,
             storage,
             peer_id,
-            peers: Mutex::new(Map::new()),
+            peers: Mutex::new(ConnectedPeers::new()),
             contact_card,
             archive_config: None,
             attempt_storage_recovery: false,
@@ -199,6 +223,8 @@ where
             awaiting_confirmation: Mutex::new(AwaitingConfirmation::new()),
             cache: Mutex::new(PeriodicEventCache::new()),
             refreshing: Mutex::new(()),
+            synced_digests: Mutex::new(Map::new()),
+            owed: Mutex::new(Set::new()),
             _marker: core::marker::PhantomData,
         }
     }
@@ -223,8 +249,14 @@ where
     }
 
     /// Register a peer connection.
+    ///
+    /// A new connection may have missed rounds started over an old one, so
+    /// the peer is owed a round whether or not its pair changed.
     pub async fn add_peer(&self, peer_id: KeyhivePeerId, conn: Conn) {
-        self.peers.lock().await.insert(peer_id, conn);
+        let mut peers = self.peers.lock().await;
+        self.synced_digests.lock().await.remove(&peer_id);
+        self.owed.lock().await.insert(peer_id.clone());
+        peers.insert(peer_id, conn);
     }
 
     /// Unregister a peer connection and drop its syncpoint and its rounds
@@ -232,12 +264,15 @@ where
     pub async fn remove_peer(&self, peer_id: &KeyhivePeerId) {
         self.syncpoints.lock().await.remove(peer_id);
         self.awaiting_confirmation.lock().await.remove(peer_id);
-        self.peers.lock().await.remove(peer_id);
+        let mut peers = self.peers.lock().await;
+        peers.remove(peer_id);
+        self.synced_digests.lock().await.remove(peer_id);
+        self.owed.lock().await.remove(peer_id);
     }
 
     /// Connected peer IDs.
     pub async fn peer_ids(&self) -> Vec<KeyhivePeerId> {
-        self.peers.lock().await.keys().cloned().collect()
+        self.peers.lock().await.ids().cloned().collect()
     }
 
     /// The local peer's keyhive ID.
@@ -254,7 +289,7 @@ where
 
     /// Whether the provided peer is registered.
     pub async fn has_peer(&self, peer_id: &KeyhivePeerId) -> bool {
-        self.peers.lock().await.contains_key(peer_id)
+        self.peers.lock().await.contains(peer_id)
     }
 
     /// Sum of all keyhive op counters.
@@ -941,7 +976,7 @@ where
         let conn = {
             let peers = self.peers.lock().await;
             peers
-                .get(target_peer_id)
+                .conn(target_peer_id)
                 .cloned()
                 .ok_or_else(|| ProtocolError::UnknownPeer(target_peer_id.clone()))?
         };
@@ -1320,6 +1355,130 @@ where
         PeriodicEventCache::refresh(&self.cache, &refreshing, self)
             .await
             .map(|_| ())
+    }
+
+    /// Refresh the event cache, then start a round with each connected peer
+    /// whose pair set the refresh changed.
+    ///
+    /// A peer that only answers rounds (a relay's clients, which poll it)
+    /// otherwise hears of a change only when its own timer next starts one.
+    /// The round opens with a [`Message::SyncCheck`], so a peer already in
+    /// sync answers nothing and one behind continues the round at once. Its
+    /// frames may be lost like any; the peer's own rounds still catch it up.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError`] if the refresh fails. A round that cannot
+    /// be started is logged, not returned.
+    pub async fn refresh_cache_and_sync(&self) -> Result<(), KeyhiveProtocolError<K, Conn, Async>> {
+        if self.rebuild_cache().await? {
+            self.sync_changed_peers().await;
+        }
+        Ok(())
+    }
+
+    /// Refresh the event cache, returning whether it was rebuilt.
+    ///
+    /// The CPU-heavy half of [`Self::refresh_cache_and_sync`], for a caller
+    /// that runs it off its async workers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError`] if any per-agent walk fails.
+    pub async fn rebuild_cache(&self) -> Result<bool, KeyhiveProtocolError<K, Conn, Async>> {
+        let refreshing = self.refreshing.lock().await;
+        PeriodicEventCache::refresh(&self.cache, &refreshing, self).await
+    }
+
+    /// Start a round with each connected peer whose pair set changed since
+    /// this side last started one over it, one peer after another. The half
+    /// of [`Self::refresh_cache_and_sync`] that follows a rebuild.
+    ///
+    /// A peer whose connection does not take the frame holds up the peers
+    /// after it; `refresh_loop` starts each round in its own task instead.
+    pub async fn sync_changed_peers(&self) {
+        for (peer, digest) in self.changed_peers(Candidates::All).await {
+            if let Err(error) = self.sync_changed_peer(&peer, digest).await {
+                tracing::debug!(%peer, %error, "keyhive round with a changed peer failed to start");
+            }
+        }
+    }
+
+    /// The cache's version: it changes with every rebuild swapped in, by any
+    /// caller.
+    pub async fn cache_version(&self) -> CacheVersion {
+        CacheVersion(self.cache.lock().await.rebuilds())
+    }
+
+    /// The `candidates` whose pair digest differs from the one recorded when
+    /// this side last started a round with them, with their new digests.
+    ///
+    /// Every peer returned is owed a round until a later call finds its
+    /// recorded digest matching, so a round that fails, times out, is
+    /// skipped, or records an older digest is retried by the next
+    /// [`Candidates::Owed`] comparison.
+    pub async fn changed_peers(&self, candidates: Candidates) -> Vec<(KeyhivePeerId, PairDigest)> {
+        let local = self.peer_id();
+        let ids: Vec<KeyhivePeerId> = match candidates {
+            Candidates::All => self.peer_ids().await,
+            Candidates::Owed => self.owed.lock().await.iter().cloned().collect(),
+        };
+
+        let mut changed = Vec::new();
+        for peer in ids {
+            if peer.same_identity(&local) || !self.has_peer(&peer).await {
+                self.owed.lock().await.remove(&peer);
+                continue;
+            }
+
+            // One peer per lock, and hashing after it, so frames are served
+            // in between.
+            let pair = self.cache.lock().await.events_for_peer_pair(&local, &peer);
+            let digest = pair_set_digest(&pair);
+            let differs = self.synced_digests.lock().await.get(&peer) != Some(&digest);
+            let mut owed = self.owed.lock().await;
+            if differs {
+                owed.insert(peer.clone());
+                changed.push((peer, digest));
+            } else {
+                owed.remove(&peer);
+            }
+        }
+
+        changed
+    }
+
+    /// Start a round with `peer`, whose pair set now digests to `digest`,
+    /// and record the digest once the round has started, if `peer` is still
+    /// on the connection the round went out on.
+    ///
+    /// A round that fails to start leaves the old digest, and one whose
+    /// connection was replaced or removed meanwhile records nothing, so the
+    /// peer stays owed a round (see [`Self::changed_peers`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError`] if the round cannot be started.
+    pub async fn sync_changed_peer(
+        &self,
+        peer: &KeyhivePeerId,
+        digest: PairDigest,
+    ) -> Result<(), KeyhiveProtocolError<K, Conn, Async>> {
+        let registration = self.peers.lock().await.registration(peer);
+        self.sync_with_peer(peer, SyncMode::Check).await?;
+
+        // Holding `peers` orders this against `add_peer` and `remove_peer`:
+        // a registration that changed meanwhile means the round may have gone
+        // out on a connection the peer no longer has.
+        let peers = self.peers.lock().await;
+        if registration.is_some() && peers.registration(peer) == registration {
+            self.synced_digests
+                .lock()
+                .await
+                .insert(peer.clone(), digest);
+        }
+
+        Ok(())
     }
 }
 
@@ -3463,6 +3622,209 @@ mod tests {
             Message::try_decode(&verified.payload).expect("decode"),
             Message::RequestContactCard { .. }
         ));
+    }
+
+    /// After a rebuild, rounds start only with the peers whose pair set it
+    /// changed, and not again while it stays the same.
+    #[tokio::test(flavor = "current_thread")]
+    async fn sync_changed_peers_starts_rounds_only_on_change() {
+        let TwoPeerHarness {
+            alice_proto,
+            alice_kh,
+            bob_id,
+            bob_conn,
+            ..
+        } = exchange_contact_cards_and_setup().await;
+        while bob_conn.inbound_rx.try_recv().is_ok() {}
+
+        alice_proto.rebuild_cache().await.expect("rebuild");
+        alice_proto.sync_changed_peers().await;
+        assert!(
+            bob_conn.inbound_rx.try_recv().is_ok(),
+            "no round has covered bob's pair yet"
+        );
+        while bob_conn.inbound_rx.try_recv().is_ok() {}
+
+        alice_proto.sync_changed_peers().await;
+        assert!(
+            bob_conn.inbound_rx.try_recv().is_err(),
+            "nothing changed for bob"
+        );
+
+        {
+            let kh = alice_kh.lock().await;
+            create_group_with_read_members(&kh, &[&bob_id]).await;
+        }
+        assert!(alice_proto.rebuild_cache().await.expect("rebuild"));
+        alice_proto.sync_changed_peers().await;
+        assert!(
+            bob_conn.inbound_rx.try_recv().is_ok(),
+            "the grant changed bob's pair"
+        );
+    }
+
+    /// A round that fails to start leaves the peer's digest unrecorded, so
+    /// the next rebuild starts one again over its new connection.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_round_that_fails_to_start_is_started_again() {
+        let TwoPeerHarness {
+            alice_proto,
+            alice_id,
+            bob_id,
+            ..
+        } = exchange_contact_cards_and_setup().await;
+        let (closed, bob_end) = create_channel_pair(alice_id.clone(), &bob_id);
+        drop(bob_end);
+        alice_proto.add_peer(bob_id.clone(), closed).await;
+        alice_proto.rebuild_cache().await.expect("rebuild");
+
+        alice_proto.sync_changed_peers().await;
+        assert_eq!(
+            alice_proto.changed_peers(Candidates::All).await.len(),
+            1,
+            "the failed round recorded nothing"
+        );
+
+        let (open, bob_end) = create_channel_pair(alice_id, &bob_id);
+        alice_proto.add_peer(bob_id, open).await;
+        alice_proto.sync_changed_peers().await;
+        assert!(bob_end.inbound_rx.try_recv().is_ok(), "started again");
+        assert!(alice_proto.changed_peers(Candidates::All).await.is_empty());
+    }
+
+    /// A new connection may have missed rounds over the old one, so it gets
+    /// a round on the next rebuild even though its pair is unchanged.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reconnected_peer_gets_a_round_though_its_pair_is_unchanged() {
+        let TwoPeerHarness {
+            alice_proto,
+            alice_id,
+            bob_id,
+            bob_conn: _bob_end_of_the_old_connection,
+            ..
+        } = exchange_contact_cards_and_setup().await;
+        alice_proto.rebuild_cache().await.expect("rebuild");
+        alice_proto.sync_changed_peers().await;
+        assert!(alice_proto.changed_peers(Candidates::All).await.is_empty());
+
+        let (reconnected, bob_end) = create_channel_pair(alice_id, &bob_id);
+        alice_proto.add_peer(bob_id, reconnected).await;
+        alice_proto.sync_changed_peers().await;
+        assert!(bob_end.inbound_rx.try_recv().is_ok());
+    }
+
+    /// A round that went out on a connection replaced before it finished
+    /// records nothing, so the new connection still gets a round.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_round_on_a_replaced_connection_records_nothing() {
+        let TwoPeerHarness {
+            alice_proto,
+            alice_id,
+            bob_id,
+            bob_conn: _bob_end,
+            ..
+        } = exchange_contact_cards_and_setup().await;
+        alice_proto.rebuild_cache().await.expect("rebuild");
+
+        // A connection whose queue is full, so the next send waits.
+        let (full_tx, full_rx) = async_channel::bounded(1);
+        let (_unused_tx, unused_rx) = async_channel::unbounded();
+        let old = crate::test_utils::ChannelConnection::new(bob_id.clone(), full_tx, unused_rx);
+        alice_proto.add_peer(bob_id.clone(), old).await;
+        alice_proto
+            .sync_with_peer(&bob_id, SyncMode::Full)
+            .await
+            .expect("fills the queue");
+        let (_, digest) = alice_proto
+            .changed_peers(Candidates::All)
+            .await
+            .pop()
+            .expect("bob");
+
+        let (reconnected, _new_end) = create_channel_pair(alice_id, &bob_id);
+        let (round, ()) = futures::join!(alice_proto.sync_changed_peer(&bob_id, digest), async {
+            alice_proto.add_peer(bob_id.clone(), reconnected).await;
+            full_rx.recv().await.expect("frees the queue");
+        });
+        round.expect("the round went out on the old connection");
+
+        assert_eq!(
+            alice_proto.changed_peers(Candidates::All).await.len(),
+            1,
+            "the new connection is still owed a round"
+        );
+    }
+
+    /// Once a peer's round has landed, comparing the owed peers finds no
+    /// one, so a pass with an unchanged cache hashes nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_idle_comparison_of_owed_peers_looks_at_no_one() {
+        let TwoPeerHarness {
+            alice_proto,
+            bob_conn: _bob_end,
+            ..
+        } = exchange_contact_cards_and_setup().await;
+        alice_proto.rebuild_cache().await.expect("rebuild");
+        alice_proto.sync_changed_peers().await;
+
+        assert!(alice_proto.changed_peers(Candidates::Owed).await.is_empty());
+        assert!(alice_proto.owed.lock().await.is_empty(), "nobody is owed");
+    }
+
+    /// A round that started before a change and records its older digest
+    /// leaves the peer owed, so the next comparison of owed peers finds it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_older_recorded_digest_keeps_the_peer_owed() {
+        let TwoPeerHarness {
+            alice_proto,
+            alice_kh,
+            bob_id,
+            bob_conn: _bob_end,
+            ..
+        } = exchange_contact_cards_and_setup().await;
+        alice_proto.rebuild_cache().await.expect("rebuild");
+        let (_, before) = alice_proto
+            .changed_peers(Candidates::All)
+            .await
+            .pop()
+            .expect("bob");
+
+        {
+            let kh = alice_kh.lock().await;
+            create_group_with_read_members(&kh, &[&bob_id]).await;
+        }
+        assert!(alice_proto.rebuild_cache().await.expect("rebuild"));
+        alice_proto
+            .sync_changed_peer(&bob_id, before)
+            .await
+            .expect("the older round lands");
+
+        let owed = alice_proto.changed_peers(Candidates::Owed).await;
+        assert_eq!(owed.len(), 1, "bob is still owed the newer state");
+        assert_ne!(owed[0].1, before);
+    }
+
+    /// A disconnected peer leaves no digest behind.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_removed_peer_leaves_no_digest() {
+        let TwoPeerHarness {
+            alice_proto,
+            bob_id,
+            bob_conn: _bob_end,
+            ..
+        } = exchange_contact_cards_and_setup().await;
+        alice_proto.rebuild_cache().await.expect("rebuild");
+        alice_proto.sync_changed_peers().await;
+        assert!(
+            alice_proto
+                .synced_digests
+                .lock()
+                .await
+                .contains_key(&bob_id)
+        );
+
+        alice_proto.remove_peer(&bob_id).await;
+        assert!(alice_proto.synced_digests.lock().await.is_empty());
     }
 
     /// When the counts cross-match on crossed syncpoints and the digests also
