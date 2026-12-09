@@ -66,7 +66,10 @@ use subduction_ephemeral::{
     policy::OpenEphemeralPolicy,
 };
 
-use subduction_keyhive::runtime::init_sendable_keyhive;
+use subduction_keyhive::{
+    refresh::{RefreshOnIngest, RefreshSchedule, refresh_loop},
+    runtime::init_sendable_keyhive,
+};
 
 use crate::{
     handler::{
@@ -232,7 +235,7 @@ pub(crate) struct ServerArgs {
     /// - `keyhive` (default): keyhive-based access control and sync. The full
     ///   keyhive stack is initialized (storage, identity, protocol, on-disk
     ///   ingest), inbound keyhive (SUK) wire messages are delegated, peers are
-    ///   registered with keyhive, and the periodic cache refresh runs (subject
+    ///   registered with keyhive, and the keyhive cache refresh runs (subject
     ///   to `--keyhive-cache-refresh`).
     /// - `open`: allow-all storage policy with keyhive entirely absent. No
     ///   keyhive storage, identity, protocol, ingest, refresh, or peer
@@ -241,7 +244,14 @@ pub(crate) struct ServerArgs {
     #[arg(long, value_enum, default_value_t = AuthMode::Keyhive)]
     pub(crate) auth: AuthMode,
 
-    /// Run the periodic keyhive cache refresh task.
+    /// Run the keyhive cache refresh task.
+    ///
+    /// It rebuilds the keyhive event cache when a peer's frame changes
+    /// keyhive (and every 2 s), and then starts a sync round with each
+    /// connected peer whose shared events changed, so clients get grants and
+    /// revocations without waiting for their own timers. With it off, each
+    /// round is answered from keyhive directly, which costs more per round,
+    /// and clients only hear of changes when their own rounds ask.
     ///
     /// Only takes effect under `--auth keyhive`; in `open` mode keyhive is
     /// absent so no refresh task exists regardless of this flag.
@@ -283,6 +293,13 @@ impl ServerArgs {
 
 /// Default interval for refreshing storage metrics (1 minute).
 const DEFAULT_METRICS_REFRESH_SECS: u64 = 60;
+
+/// Keyhive event cache refreshes: at least every 2 s and sooner on ingest,
+/// pausing after each at least 50 ms or as long as it took, so a stream of
+/// ingests can't keep a core rebuilding.
+const KEYHIVE_REFRESH: RefreshSchedule =
+    RefreshSchedule::new(Duration::from_secs(2), Duration::from_millis(50))
+        .expect("the period is non-zero");
 
 /// Run the server with both WebSocket and HTTP long-poll transports.
 ///
@@ -329,25 +346,23 @@ async fn run_with_keyhive(args: ServerArgs, token: CancellationToken) -> Result<
     // Keyhive-backed authorization.
     let storage_policy = Arc::new(CliKeyhivePolicyHandle::new(Arc::clone(&shared_keyhive)));
 
-    // Periodic keyhive cache refresh.
+    // Keyhive cache refresh: whenever a frame changes keyhive, and every 2 s.
+    // After each rebuild it starts a round with each peer the rebuild changed
+    // something for, so clients hear of grants without waiting for their own
+    // timers.
+    let refresh_on_ingest = RefreshOnIngest::new();
     if args.keyhive_cache_refresh {
-        let refresh_proto = Arc::clone(&keyhive_protocol);
+        let refresh = refresh_loop(
+            Arc::clone(&keyhive_protocol),
+            KEYHIVE_REFRESH,
+            refresh_on_ingest.clone(),
+        );
+
         let refresh_cancel = token.clone();
         tokio::spawn(async move {
-            let mut tick = time::interval(Duration::from_secs(2));
-            // A rebuild longer than the period must not be followed by a burst
-            // of catch-up rebuilds.
-            tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-            tick.tick().await;
-            loop {
-                tokio::select! {
-                    () = refresh_cancel.cancelled() => break,
-                    _ = tick.tick() => {
-                        if let Err(e) = refresh_proto.refresh_cache().await {
-                            tracing::warn!(error = %e, "refresh_cache failed");
-                        }
-                    }
-                }
+            tokio::select! {
+                () = refresh_cancel.cancelled() => {}
+                () = refresh => {}
             }
             tracing::debug!("keyhive cache refresh task shutting down");
         });
@@ -359,7 +374,8 @@ async fn run_with_keyhive(args: ServerArgs, token: CancellationToken) -> Result<
         common,
         storage_policy,
         move |sync, ephemeral| {
-            let keyhive = CliKeyhiveHandler::new(keyhive_protocol, sync.connections(), ());
+            let keyhive =
+                CliKeyhiveHandler::new(keyhive_protocol, sync.connections(), refresh_on_ingest);
             (
                 Arc::new(CliHandler::new(sync, ephemeral, keyhive.clone())),
                 Some(keyhive),
