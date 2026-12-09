@@ -90,6 +90,11 @@ name = "keyhive_wasm_interop"
 required-features = ["runtime"]
 
 [[bench]]
+name = "grant_latency"
+harness = false
+required-features = ["runtime", "test-utils"]
+
+[[bench]]
 name = "periodic_cache"
 harness = false
 required-features = ["test-utils"]

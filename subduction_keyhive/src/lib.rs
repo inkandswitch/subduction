@@ -33,6 +33,8 @@ pub mod peer_id;
 pub mod policy;
 pub mod protocol;
 #[cfg(feature = "runtime")]
+pub mod refresh;
+#[cfg(feature = "runtime")]
 pub mod runtime;
 pub mod signed_message;
 pub mod storage;
