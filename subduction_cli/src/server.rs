@@ -335,6 +335,9 @@ async fn run_with_keyhive(args: ServerArgs, token: CancellationToken) -> Result<
         let refresh_cancel = token.clone();
         tokio::spawn(async move {
             let mut tick = time::interval(Duration::from_secs(2));
+            // A rebuild longer than the period must not be followed by a burst
+            // of catch-up rebuilds.
+            tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
             tick.tick().await;
             loop {
                 tokio::select! {

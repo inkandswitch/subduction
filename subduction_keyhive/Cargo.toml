@@ -94,5 +94,15 @@ name = "periodic_cache"
 harness = false
 required-features = ["test-utils"]
 
+[[bench]]
+name = "refresh_contention"
+harness = false
+required-features = ["runtime", "test-utils"]
+
+[[bench]]
+name = "sync_parts"
+harness = false
+required-features = ["test-utils"]
+
 [lints]
 workspace = true
