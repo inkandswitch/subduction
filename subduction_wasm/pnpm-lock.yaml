@@ -14,6 +14,9 @@ importers:
       '@types/node':
         specifier: ^22.20.1
         version: 22.20.1
+      '@types/ws':
+        specifier: ^8.18.1
+        version: 8.18.1
       fake-indexeddb:
         specifier: ^6.2.5
         version: 6.2.5
@@ -41,6 +44,9 @@ importers:
       webpack-dev-server:
         specifier: ^5.2.6
         version: 5.2.6(tslib@2.8.1)(webpack-cli@5.1.4)(webpack@5.109.2)
+      ws:
+        specifier: ^8.23.1
+        version: 8.23.1
 
 packages:
 
@@ -1950,6 +1956,18 @@ packages:
 
   ws@8.21.1:
     resolution: {integrity: sha512-+0NTnW77fFN/DjQi6k/Sq/Yvk4Sgajw7urW8V+asjXnRgDs9gyGkdb7EzgfhA4goXsRIZKE28fzIXBHEzhuiWw==}
+    engines: {node: '>=10.0.0'}
+    peerDependencies:
+      bufferutil: ^4.0.1
+      utf-8-validate: '>=5.0.2'
+    peerDependenciesMeta:
+      bufferutil:
+        optional: true
+      utf-8-validate:
+        optional: true
+
+  ws@8.23.1:
+    resolution: {integrity: sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -3870,6 +3888,8 @@ snapshots:
   wildcard@2.0.1: {}
 
   ws@8.21.1: {}
+
+  ws@8.23.1: {}
 
   wsl-utils@0.1.0:
     dependencies:

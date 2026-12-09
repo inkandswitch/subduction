@@ -1,7 +1,9 @@
 // Typechecked against the actual package declarations by scripts/test-pojo-api.sh.
+import { WebSocketServer } from 'ws';
 import {
     Subduction, createMemorySigner, createWebCryptoSigner, createMemoryStorage,
     createIndexedDbStorage, makeMessagePortTransport, type Dialer, type WatchEvent, type WatchStream, type CommitMetadata, type Signer, type PeerState, type PeerSyncState,
+    listenWebSocket,
 } from '../';
 
 const id = 'ab'.repeat(32);
@@ -34,6 +36,8 @@ const unsubscribe = dial.subscribe(status => { status.peerId?.toLowerCase(); });
 dial.retryNow();
 unsubscribe();
 void dial.close();
+const listener = listenWebSocket(node, new WebSocketServer({ noServer: true }), { audience: { serviceName: 'localhost' } });
+void listener.close();
 const watch: WatchStream = node.loadAndWatch(id, { signal: new AbortController().signal, lookup: true, events: true });
 watch.stopLookup();
 const stream: AsyncIterable<WatchEvent> = watch;
