@@ -48,7 +48,7 @@ use crate::{
     collections::{Map, Set},
     connection::KeyhiveConnection,
     error::{ProtocolError, SigningError, StorageError, VerificationError},
-    message::{AgentHashMap, EventHash, Message},
+    message::{AgentHashMap, EventHash, Message, PairDigest},
     peer_id::KeyhivePeerId,
     signed_message::SignedMessage,
     storage::{KeyhiveStorage, StorageHash},
@@ -63,18 +63,38 @@ pub type KeyhiveProtocolError<K, Conn, Async> = ProtocolError<
     <K as KeyhiveAccess<Async>>::Error,
 >;
 
-/// XOR a set of 32-byte op hashes into a single 32-byte digest.
+/// Domain separation for [`pair_set_digest`].
+const PAIR_SET_DIGEST_CONTEXT: &str = "subduction_keyhive 2026-12 pair set digest v1";
+
+/// Digest a peer pair's event set.
 ///
-/// An empty set yields all zeros, matching a peer that has not yet sent a
-/// digest.
-fn pair_set_digest<'a>(hashes: impl IntoIterator<Item = &'a EventHash>) -> EventHash {
-    let mut out = [0u8; 32];
-    for h in hashes {
-        for (o, c) in out.iter_mut().zip(h.iter()) {
-            *o ^= *c;
+/// BLAKE3 over the count and the hashes in ascending order, as
+/// `keyline::contract::set_digest` digests a certificate set. Taking the
+/// [`AgentHashMap`] itself keeps the hashes sorted and distinct, so the
+/// digest depends only on the set.
+///
+/// Not an XOR of the hashes: XOR is linear, so anyone who can mint a
+/// few hundred events two peers both see can solve for subsets that make
+/// different sets digest equal, and so make the peers skip a round that would
+/// carry an event such as a revocation.
+///
+/// Hashes are fed to BLAKE3 in batches of up to 16 KiB: one 32-byte `update`
+/// per hash leaves out its SIMD path and costs about three times as much.
+fn pair_set_digest(pair: &AgentHashMap) -> PairDigest {
+    const BATCH_BYTES: usize = 16 * 1024;
+
+    let mut hasher = blake3::Hasher::new_derive_key(PAIR_SET_DIGEST_CONTEXT);
+    hasher.update(&(pair.len() as u64).to_be_bytes());
+    let mut batch = Vec::with_capacity(BATCH_BYTES.min(pair.len() * 32));
+    for hash in pair.keys() {
+        batch.extend_from_slice(hash);
+        if batch.len() >= BATCH_BYTES {
+            hasher.update(&batch);
+            batch.clear();
         }
     }
-    out
+    hasher.update(&batch);
+    PairDigest::from_bytes(*hasher.finalize().as_bytes())
 }
 
 /// How [`KeyhiveProtocol::sync_with_peer`] starts a round.
@@ -415,7 +435,9 @@ where
     ///
     /// This is called instead of [`sync_keyhive`](Self::sync_keyhive)
     /// when there is an established syncpoint for the target. Computes the local
-    /// total and sends a [`Message::SyncCheck`].
+    /// total and sends a [`Message::SyncCheck`]. If keyhive does not know the
+    /// target, there is nothing to check, so it starts a full round instead,
+    /// which requests the target's contact card.
     ///
     /// # Errors
     ///
@@ -425,7 +447,12 @@ where
         target: &KeyhivePeerId,
         our_syncpoint_for_target: u64,
     ) -> Result<(), KeyhiveProtocolError<K, Conn, Async>> {
-        let (our_total, our_digest) = self.compute_total_and_digest_for_peer(target).await?;
+        let Some((our_total, our_digest)) = self.compute_total_and_digest_for_peer(target).await?
+        else {
+            // Keyhive does not know the target, so there is nothing to check.
+            // A full round requests its contact card.
+            return self.sync_keyhive(Some(target)).await;
+        };
         let msg = Message::SyncCheck {
             sender_id: self.peer_id.clone(),
             target_id: target.clone(),
@@ -441,15 +468,17 @@ where
         peer: &KeyhivePeerId,
         sender_total: u64,
         sender_syncpoint: u64,
-        sender_digest: EventHash,
+        sender_digest: PairDigest,
         local_syncpoint_for_sender: u64,
     ) -> Result<(), KeyhiveProtocolError<K, Conn, Async>> {
-        let (our_total, our_digest) = self.compute_total_and_digest_for_peer(peer).await?;
-
-        let digests_match = sender_digest == our_digest;
-        let in_sync = local_syncpoint_for_sender == sender_total
-            && sender_syncpoint == our_total
-            && digests_match;
+        // A peer keyhive does not know is never in sync: the full round below
+        // requests its contact card.
+        let ours = self.compute_total_and_digest_for_peer(peer).await?;
+        let our_total = ours.map(|(total, _)| total);
+        let digests_match = ours.is_some_and(|(_, digest)| digest == sender_digest);
+        let in_sync = digests_match
+            && local_syncpoint_for_sender == sender_total
+            && our_total == Some(sender_syncpoint);
 
         if in_sync {
             tracing::debug!(
@@ -459,7 +488,7 @@ where
         } else {
             tracing::debug!(
                 peer = %peer,
-                our_total,
+                ?our_total,
                 sender_total,
                 sender_syncpoint,
                 local_syncpoint_for_sender,
@@ -1236,10 +1265,10 @@ where
     }
 
     /// Compute the per-pair total op count and a digest of the pair's op-hash
-    /// set.
+    /// set, or `None` if keyhive does not know `peer`.
     ///
     /// The total is the number of intersection hashes plus pending hashes. The
-    /// digest is an order-independent XOR of the intersection hashes.
+    /// digest is [`pair_set_digest`] of the intersection.
     ///
     /// # Errors
     ///
@@ -1247,17 +1276,17 @@ where
     async fn compute_total_and_digest_for_peer(
         &self,
         peer: &KeyhivePeerId,
-    ) -> Result<(u64, EventHash), KeyhiveProtocolError<K, Conn, Async>> {
+    ) -> Result<Option<(u64, PairDigest)>, KeyhiveProtocolError<K, Conn, Async>> {
         let (hash_count, digest) =
             if let Some(cached) = self.cached_events_for_pair_with_peer(peer).await {
-                (cached.len(), pair_set_digest(cached.keys()))
+                (cached.len(), pair_set_digest(&cached))
             } else if let Some(pair) = self.get_events_for_peer_pair(peer).await? {
-                (pair.len(), pair_set_digest(pair.keys()))
+                (pair.len(), pair_set_digest(&pair))
             } else {
-                (0, [0u8; 32])
+                return Ok(None);
             };
         let pending_count = self.get_pending_hashes().await?.len();
-        Ok(((hash_count + pending_count) as u64, digest))
+        Ok(Some(((hash_count + pending_count) as u64, digest)))
     }
 
     /// Start a round with `peer`, as `mode` says.
@@ -3353,26 +3382,87 @@ mod tests {
             .expect("alice failed to handle fallback message");
     }
 
-    /// `pair_set_digest` must be order-independent, reduce
-    /// an empty set to all zeros, and distinguish different op-sets.
+    fn pair_of(hashes: &[EventHash]) -> AgentHashMap {
+        hashes.iter().map(|h| (*h, Arc::from(&[][..]))).collect()
+    }
+
+    /// Sets of the same size whose XORs agree must still digest differently:
+    /// an XOR digest is linear, so such sets are easy to build.
     #[test]
-    fn pair_set_digest_properties() {
-        let mut a: EventHash = [0u8; 32];
-        a[0] = 1;
-        let mut b: EventHash = [0u8; 32];
-        b[1] = 1;
+    fn pair_set_digest_separates_sets_with_equal_xor() {
+        let x: EventHash = [1; 32];
+        let y: EventHash = [2; 32];
+        let k: EventHash = [0x5A; 32];
+        let xor =
+            |a: EventHash, b: EventHash| -> EventHash { core::array::from_fn(|i| a[i] ^ b[i]) };
 
-        // An empty set yields all zeros, matching a peer that sends no digest.
-        assert_eq!(
-            pair_set_digest(core::iter::empty::<&EventHash>()),
-            [0u8; 32]
+        assert_ne!(
+            pair_set_digest(&pair_of(&[x, y])),
+            pair_set_digest(&pair_of(&[xor(x, k), xor(y, k)]))
         );
+    }
 
-        // Iteration order does not change the digest.
-        assert_eq!(pair_set_digest([&a, &b]), pair_set_digest([&b, &a]));
+    #[test]
+    fn pair_set_digest_separates_a_set_from_its_subsets() {
+        let (a, b): (EventHash, EventHash) = ([1; 32], [2; 32]);
+        let both = pair_set_digest(&pair_of(&[a, b]));
+        assert_ne!(both, pair_set_digest(&pair_of(&[a])));
+        assert_ne!(both, pair_set_digest(&pair_of(&[])));
+    }
 
-        // Different op-sets produce different digests.
-        assert_ne!(pair_set_digest([&a, &b]), pair_set_digest([&a]));
+    /// Two event sets digest alike exactly when they are the same set.
+    #[cfg(feature = "bolero")]
+    #[test]
+    fn prop_pair_set_digest_is_injective_on_sets() {
+        bolero::check!()
+            .with_type::<(BTreeSet<EventHash>, BTreeSet<EventHash>)>()
+            .for_each(|(a, b)| {
+                let digest = |set: &BTreeSet<EventHash>| {
+                    pair_set_digest(&set.iter().map(|h| (*h, Arc::from(&[][..]))).collect())
+                };
+                assert_eq!(digest(a) == digest(b), a == b);
+            });
+    }
+
+    /// Sharing most hashes does not make two sets digest alike: a set and the
+    /// same set with one more hash differ.
+    #[cfg(feature = "bolero")]
+    #[test]
+    fn prop_pair_set_digest_separates_one_extra_hash() {
+        bolero::check!()
+            .with_type::<(BTreeSet<EventHash>, EventHash)>()
+            .for_each(|(set, extra)| {
+                let mut bigger = set.clone();
+                if bigger.insert(*extra) {
+                    let digest = |s: &BTreeSet<EventHash>| {
+                        pair_set_digest(&s.iter().map(|h| (*h, Arc::from(&[][..]))).collect())
+                    };
+                    assert_ne!(digest(set), digest(&bigger));
+                }
+            });
+    }
+
+    /// Keyhive cannot digest a pair with a peer it does not know, so a check
+    /// from one falls back to a full round, which asks for its contact card.
+    #[tokio::test(flavor = "current_thread")]
+    async fn resolve_sync_check_with_an_unknown_peer_requests_its_contact_card() {
+        let (protocol, _keyhive) = make_protocol().await;
+        let peer_id = protocol.peer_id.clone();
+        let other_id = keyhive_peer_id(&make_keyhive().await);
+        let (conn_to_other, conn_to_us) = create_channel_pair(peer_id.clone(), &other_id);
+        protocol.add_peer(other_id.clone(), conn_to_other).await;
+
+        protocol
+            .resolve_sync_check(&other_id, 0, 0, PairDigest::from_bytes([0; 32]), 0)
+            .await
+            .expect("resolve_sync_check");
+
+        let signed = conn_to_us.inbound_rx.recv().await.expect("a message");
+        let verified = signed.verify(&peer_id).expect("verify");
+        assert!(matches!(
+            Message::try_decode(&verified.payload).expect("decode"),
+            Message::RequestContactCard { .. }
+        ));
     }
 
     /// When the counts cross-match on crossed syncpoints and the digests also
@@ -3397,7 +3487,8 @@ mod tests {
         let (our_total, our_digest) = alice_proto
             .compute_total_and_digest_for_peer(&bob_id)
             .await
-            .expect("compute total and digest");
+            .expect("compute total and digest")
+            .expect("alice knows bob");
 
         // local_syncpoint_for_sender == sender_total and sender_syncpoint ==
         // our_total, so the counts pass; the digest matches too.
@@ -3432,12 +3523,14 @@ mod tests {
         let (our_total, our_digest) = alice_proto
             .compute_total_and_digest_for_peer(&bob_id)
             .await
-            .expect("compute total and digest");
+            .expect("compute total and digest")
+            .expect("alice knows bob");
 
         // Identical crossed-syncpoint counts as the in-sync case, but a digest
         // that differs by one byte.
-        let mut wrong_digest = our_digest;
-        wrong_digest[0] ^= 0xFF;
+        let mut wrong_bytes = *our_digest.as_bytes();
+        wrong_bytes[0] ^= 0xFF;
+        let wrong_digest = PairDigest::from_bytes(wrong_bytes);
 
         alice_proto
             .resolve_sync_check(&bob_id, our_total, our_total, wrong_digest, our_total)
