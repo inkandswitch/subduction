@@ -130,6 +130,9 @@ where
     syncpoints: Mutex<SyncpointMap>,
     awaiting_confirmation: Mutex<AwaitingConfirmation>,
     cache: Mutex<PeriodicEventCache>,
+    /// Held for a whole refresh, so refreshes run one at a time while the
+    /// cache lock stays free for sync rounds.
+    refreshing: Mutex<()>,
     _marker: core::marker::PhantomData<Async>,
 }
 
@@ -175,6 +178,7 @@ where
             syncpoints: Mutex::new(SyncpointMap::new()),
             awaiting_confirmation: Mutex::new(AwaitingConfirmation::new()),
             cache: Mutex::new(PeriodicEventCache::new()),
+            refreshing: Mutex::new(()),
             _marker: core::marker::PhantomData,
         }
     }
@@ -1283,8 +1287,10 @@ where
     ///
     /// Returns [`ProtocolError`] if any per-agent walk fails.
     pub async fn refresh_cache(&self) -> Result<(), KeyhiveProtocolError<K, Conn, Async>> {
-        let mut cache = self.cache.lock().await;
-        cache.refresh(self).await.map(|_| ())
+        let refreshing = self.refreshing.lock().await;
+        PeriodicEventCache::refresh(&self.cache, &refreshing, self)
+            .await
+            .map(|_| ())
     }
 }
 
