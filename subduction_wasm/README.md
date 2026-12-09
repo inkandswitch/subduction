@@ -88,6 +88,29 @@ authenticates. If the service later presents a different key, the dial closes
 with `handshake rejected: InvalidAudience`; close it and dial again to accept
 the new peer. The `rediscoverOnReconnect` option has been removed.
 
+### Hosting a WebSocket endpoint
+
+`listenWebSocket` attaches to a caller-owned Node `ws.WebSocketServer`, including
+one in `noServer` mode. The host controls upgrades, TLS, frame size limits and
+any ping/pong keepalive. The helper authenticates each accepted socket and
+bounds its handshake (10 seconds by default). Use a service name agreed with
+the client; `connectDiscover(url)` defaults to the URL's host, including an
+explicit non-default port.
+
+```javascript
+import { WebSocketServer } from "ws";
+import { listenWebSocket } from "@automerge/subduction";
+
+const server = new WebSocketServer({ port: 8080 });
+const listener = listenWebSocket(node, server, {
+  audience: { serviceName: "localhost:8080" },
+});
+
+// When shutting down, detach and disconnect only the sockets it accepted.
+await listener.close();
+// The host is still responsible for closing `server`.
+```
+
 ### Local writes
 
 `add(id, { commits, fragments }, options?)` accepts raw records or built metadata with blobs and returns after local persistence. An empty batch is a no-op (unless `ifAbsent: true` is set), and any key other than `commits` and `fragments` is rejected, so a record passed without its `{ commits: [record] }` wrapper fails instead of storing nothing.
