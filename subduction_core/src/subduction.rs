@@ -56,8 +56,8 @@
 pub mod builder;
 pub mod error;
 pub mod fragment_batch_item;
+pub mod links;
 pub mod listener_future;
-mod multiplexer_map;
 pub mod per_peer_sync;
 pub mod request;
 
@@ -77,12 +77,11 @@ use crate::{
     authenticated::Authenticated,
     connection::{
         Connection,
-        id::ConnectionId,
         managed::{CallError, ManagedCall, ManagedConnection},
         manager::{Command, ConnectionManager, ManagerFuture, QueuedDispatch, RunManager},
         message::{
-            BatchSyncRequest, DataRequestRejected, RequestedData, SyncDiff, SyncMessage,
-            SyncResult, TryAsBatchSyncResponse, TryAsSubscribeRequest,
+            DataRequestRejected, RequestedData, SyncDiff, SyncMessage, SyncResult,
+            TryAsBatchSyncResponse, TryAsSubscribeRequest,
         },
         stats::{SendCount, SyncStats},
     },
@@ -92,7 +91,6 @@ use crate::{
     handler::Handler,
     handshake::audience::DiscoveryId,
     minimized_tree_store::MinimizedTreeStore,
-    multiplexer::Multiplexer,
     nonce_cache::NonceCache,
     peer::{counter::PeerCounter, id::PeerId},
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
@@ -124,18 +122,15 @@ use futures::{
     future::{Either, join_all, select},
     stream::{AbortHandle, AbortRegistration, Abortable, FuturesUnordered},
 };
+use links::{DetachedLink, Link, LinkId, LinkRegistry};
 use listener_future::ListenerFuture;
-use multiplexer_map::MultiplexerMap;
 use nonempty::NonEmpty;
 use per_peer_sync::PerPeerSync;
 use request::FragmentRequested;
 use sedimentree_core::{
     blob::{Blob, verified::VerifiedBlobMeta},
     codec::{decode::Decode, encode::Encode},
-    collections::{
-        Map, Set,
-        nonempty_ext::{NonEmptyExt, RemoveResult},
-    },
+    collections::{Map, Set},
     crypto::{digest::Digest, fingerprint::FingerprintSeed},
     depth::{CountLeadingZeroBytes, Depth, DepthMetric},
     fragment::Fragment,
@@ -173,38 +168,11 @@ pub struct Subduction<
     minimized_tree_store: E::MinimizedTreeStore,
     storage: StoragePowerbox<E::Storage, E::Policy, Async>,
 
-    /// Active connections, keyed by peer ID.
-    ///
-    /// Lock ordering: outer lock relative to
-    /// [`multiplexers`](Self::multiplexers) and
-    /// [`outgoing_subscriptions`](Self::outgoing_subscriptions) — always
-    /// take `connections` first. [`register_connection`] and the teardown
-    /// paths mutate connections + multiplexers (and clear stale claims)
-    /// under one `connections` critical section so those invariants are
-    /// never observed half-applied.
-    ///
-    /// [`register_connection`]: Self::register_connection
-    connections: Arc<Mutex<Map<PeerId, NonEmpty<Authenticated<Conn, Async>>>>>,
-
-    /// Broadcast wakeups for active loaders to reconcile connection generations.
-    connections_changed: Arc<event_listener::Event>,
-
-    /// Per-connection multiplexers for request-response correlation.
-    ///
-    /// Keyed by peer ID, with one [`Multiplexer`] per connection. Used by
-    /// [`sync_with_peer`](Self::sync_with_peer) to make roundtrip calls
-    /// and by the listen loop to route [`BatchSyncResponse`] messages.
-    ///
-    /// Lock ordering: inner lock relative to
-    /// [`connections`](Self::connections). Read paths that need only this
-    /// lock (response routing, mux lookup) may take it alone; paths that
-    /// also need `connections` must take `connections` first.
-    multiplexers: Arc<Mutex<MultiplexerMap<Conn, Async>>>,
+    /// One registry shared read-only with handlers. Acquire before subscription bookkeeping.
+    links: Arc<LinkRegistry<Conn, Async>>,
 
     /// Default per-call deadline for roundtrip calls (`BatchSyncRequest` →
-    /// `BatchSyncResponse`) when a caller passes `timeout: None`. This is
-    /// caller-side policy applied over a cancel-safe wait; the multiplexer
-    /// holds no clock. See [`DEFAULT_ROUNDTRIP_TIMEOUT`](crate::multiplexer::DEFAULT_ROUNDTRIP_TIMEOUT).
+    /// `BatchSyncResponse`) when a caller requests [`CallTimeout::Default`].
     default_roundtrip_timeout: Duration,
 
     subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>>,
@@ -232,8 +200,8 @@ pub struct Subduction<
 
     manager_channel: Sender<Command<Authenticated<Conn, Async>>>,
     msg_queue: async_channel::Receiver<QueuedDispatch<Authenticated<Conn, Async>, Hdl::Message>>,
-    response_queue: async_channel::Receiver<(Authenticated<Conn, Async>, Hdl::Message)>,
-    connection_closed: async_channel::Receiver<(ConnectionId, Authenticated<Conn, Async>)>,
+    response_queue: async_channel::Receiver<(LinkId, PeerId, Hdl::Message)>,
+    connection_closed: async_channel::Receiver<(LinkId, PeerId)>,
 
     abort_manager_handle: AbortHandle,
     abort_listener_handle: AbortHandle,
@@ -296,7 +264,7 @@ where
     /// type Cfg = Config<MemoryStorage, OpenPolicy, MemorySigner, InstantTimeout, TokioSpawn>;
     ///
     /// let minimized_tree_store = MemoryMinimizedTreeStore::new();
-    /// let connections = Arc::new(Mutex::new(Map::new()));
+    /// let connections = subduction_core::subduction::links::LinkRegistry::default();
     /// let subscriptions = Arc::new(Mutex::new(Map::new()));
     /// let storage = <Sendable as StorageTasks<MemoryStorage, OpenPolicy, MemoryMinimizedTreeStore>>::storage_powerbox(
     ///     MemoryStorage::new(), Arc::new(OpenPolicy), minimized_tree_store.clone(), spawner.clone(),
@@ -307,7 +275,7 @@ where
     ///
     /// let handler: Arc<Hdl> = Arc::new(SyncHandler::new(
     ///     minimized_tree_store.clone(),
-    ///     connections.clone(),
+    ///     connections.view(),
     ///     subscriptions.clone(),
     ///     storage.clone(),
     ///     depth_metric.clone(),
@@ -336,7 +304,7 @@ where
         discovery_id: Option<DiscoveryId>,
         signer: Sign,
         minimized_tree_store: Trees,
-        connections: Arc<Mutex<Map<PeerId, NonEmpty<Authenticated<Conn, Async>>>>>,
+        connections: LinkRegistry<Conn, Async>,
         subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>>,
         storage: StoragePowerbox<Store, Policy, Async>,
         send_counter: PeerCounter,
@@ -398,7 +366,7 @@ where
         discovery_id: Option<DiscoveryId>,
         signer: E::Signer,
         minimized_tree_store: E::MinimizedTreeStore,
-        connections: Arc<Mutex<Map<PeerId, NonEmpty<Authenticated<Conn, Async>>>>>,
+        connections: LinkRegistry<Conn, Async>,
         subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>>,
         storage: StoragePowerbox<E::Storage, E::Policy, Async>,
         send_counter: PeerCounter,
@@ -441,9 +409,7 @@ where
             default_roundtrip_timeout,
             depth_metric,
             minimized_tree_store,
-            connections,
-            connections_changed: Arc::new(event_listener::Event::new()),
-            multiplexers: Arc::new(Mutex::new(MultiplexerMap::new())),
+            links: Arc::new(connections),
             subscriptions,
             storage,
             nonce_tracker: Arc::new(nonce_cache),
@@ -515,11 +481,7 @@ where
     /// connection once and reuse it for multiple operations, avoiding repeated
     /// lock acquisition on the connections map.
     pub async fn get_connection(&self, peer_id: &PeerId) -> Option<Authenticated<Conn, Async>> {
-        self.connections
-            .lock()
-            .await
-            .get(peer_id)
-            .map(|ne| ne.head.clone())
+        self.links.first_route(peer_id).await
     }
 
     /// Get the outgoing-subscription claims held toward a peer: the
@@ -583,6 +545,7 @@ where
     /// responsible for joining any other tasks submitted to their spawner.
     /// Repeated calls are harmless.
     pub fn shutdown(&self) {
+        self.links.seal();
         self.storage.state.close();
         self.manager_channel.close();
         self.msg_queue.close();
@@ -597,37 +560,30 @@ where
         &self,
         conn: &Authenticated<Conn, Async>,
     ) -> Result<bool, Conn::DisconnectionError> {
-        if self.unregister_connection(conn, None).await.is_none() {
+        let Some(link) = self.links.current_link(conn).await else {
+            return Ok(false);
+        };
+        if self.unregister_link(&link, None).await.is_none() {
             return Ok(false);
         }
-        conn.disconnect().await.map(|()| true)
+        link.connection().disconnect().await.map(|()| true)
     }
 
-    /// Drain the registry after sealing admission. Detach links and muxes
-    /// atomically, but don't hold their locks while running external code.
+    /// Drain after sealing admission. No transport or handler runs under the registry lock.
     async fn drain_connections(&self) -> Vec<PeerId> {
-        let (connections, muxes) = {
-            let mut connections = self.connections.lock().await;
-            let mut muxes = self.multiplexers.lock().await;
-            let drained = (core::mem::take(&mut *connections), muxes.detach_all());
-            self.connections_changed.notify(usize::MAX);
-            drained
-        };
-
-        Self::cancel_detached_muxes(muxes).await;
-        let departed = connections.keys().copied().collect();
-        self.refresh_connection_gauge().await;
-
-        // Don't short-circuit: one transport failing to close must not
-        // cancel another transport's disconnect.
-        join_all(connections.into_values().flatten().map(|conn| async move {
+        let links = self.links.drain().await;
+        let departed = links.keys().copied().collect();
+        let links: Vec<_> = links.into_values().flatten().collect();
+        for link in &links {
+            link.close_pending().await;
+        }
+        join_all(links.into_iter().map(|link| async move {
             #[cfg(feature = "metrics")]
             crate::metrics::connection_closed();
-            if let Err(error) = conn.disconnect().await {
-                tracing::warn!(peer = %conn.peer_id(), %error, "disconnect during shutdown failed");
+            if let Err(error) = link.connection().disconnect().await {
+                tracing::warn!(peer = %link.connection().peer_id(), %error, "disconnect during shutdown failed");
             }
-        }))
-        .await;
+        })).await;
         departed
     }
 
@@ -645,34 +601,16 @@ where
         &self,
         peer_id: &PeerId,
     ) -> Result<bool, Conn::DisconnectionError> {
-        // Remove the peer's connections and detach its muxes in one
-        // `connections` critical section (outer before inner) so a
-        // concurrent reconnect can't be clobbered.
-        let removed = {
-            let mut connections = self.connections.lock().await;
-            let mut multiplexers = self.multiplexers.lock().await;
-            connections.remove(peer_id).map(|conns| {
-                let muxes = multiplexers.detach_peer(peer_id);
-                self.connections_changed.notify(usize::MAX);
-                (conns, muxes)
-            })
-        };
-
-        if let Some((conns, muxes)) = removed {
-            // Removing every connection is by definition removing the last.
-            self.teardown_peer(peer_id, muxes, conns.len()).await;
-            self.refresh_connection_gauge().await;
-
-            for conn in conns {
-                if let Err(e) = conn.disconnect().await {
-                    tracing::error!(peer = %peer_id, error = %e, "failed to disconnect connection");
-                    return Err(e);
-                }
-            }
-            Ok(true)
-        } else {
-            Ok(false)
+        let links = self.links.remove_peer(peer_id).await;
+        if links.is_empty() {
+            return Ok(false);
         }
+        self.teardown_peer(peer_id, &links).await;
+        let results = join_all(links.iter().map(|link| link.connection().disconnect())).await;
+        for result in results {
+            result?;
+        }
+        Ok(true)
     }
 
     /// Add a connection to tracking.
@@ -689,11 +627,33 @@ where
     /// # Errors
     ///
     /// * Returns `ConnectionDisallowed` if the connection is not allowed by the policy.
-    /// * Returns `SendToClosedChannel` after shutdown or if the manager is gone.
+    /// * Returns `ShuttingDown` if shutdown has sealed link admission.
+    /// * Returns `SendToClosedChannel` if the manager channel closes before handoff.
+    ///
+    /// # Panics
+    /// Panics if the node exhausts its `u64` link IDs.
     pub async fn add_connection(
         &self,
         conn: Authenticated<Conn, Async>,
     ) -> Result<bool, AddConnectionError<ConnectionDisallowed<Async, E>>> {
+        let Some((entry, reader)) = self.admit_connection(&conn).await? else {
+            return Ok(false);
+        };
+        if let Err(error) = self.handoff(&entry, reader).await {
+            self.unregister_link(&entry, Some(Async::disconnect_task(conn)))
+                .await;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    async fn admit_connection(
+        &self,
+        conn: &Authenticated<Conn, Async>,
+    ) -> Result<
+        Option<links::ReaderHandoff<Conn, Async>>,
+        AddConnectionError<ConnectionDisallowed<Async, E>>,
+    > {
         let peer_id = conn.peer_id();
         tracing::info!(peer = %peer_id, "adding connection from peer");
 
@@ -702,10 +662,21 @@ where
             .authorize_connect(peer_id)
             .await
             .map_err(AddConnectionError::ConnectionDisallowed)?;
-
-        if !self.register_connection(&conn).await? {
-            return Ok(false);
+        let Some(admission) = self.links.begin_admission(conn).await? else {
+            return Ok(None);
+        };
+        if admission.is_first_for_peer() {
+            self.clear_peer_subscriptions(peer_id).await;
         }
+        Ok(Some(admission.commit()?))
+    }
+
+    async fn handoff(
+        &self,
+        link: &Link<Conn, Async>,
+        reader: futures::future::AbortRegistration,
+    ) -> Result<(), AddConnectionError<ConnectionDisallowed<Async, E>>> {
+        let peer_id = link.connection().peer_id();
 
         // Before the manager handoff, so no message on `conn` is dispatched
         // against state from the peer's previous session.
@@ -713,145 +684,68 @@ where
 
         #[cfg(feature = "metrics")]
         crate::metrics::connection_opened();
-        self.refresh_connection_gauge().await;
 
         if self
             .manager_channel
-            .send(Command::Add(conn.clone(), peer_id))
+            .send(Command {
+                id: link.id(),
+                conn: link.connection().clone(),
+                peer: peer_id,
+                reader,
+            })
             .await
             .is_err()
         {
-            // Without rollback the connection is tracked forever: closure
-            // events come from the reader it will never get.
-            self.remove_connection(&conn).await;
             return Err(AddConnectionError::SendToClosedChannel);
         }
-
-        Ok(true)
+        Ok(())
     }
 
-    /// Insert a connection and a fresh multiplexer for it, under one
-    /// `connections` critical section (outer before inner) so the
-    /// connection/mux invariant is never observed half-applied.
-    ///
-    /// Must complete *before* the manager handoff: closure events are
-    /// emitted by the reader the manager spawns, and one arriving before
-    /// the insert is consumed as a no-op, leaving the connection tracked
-    /// forever with no reader. Callers roll back if the handoff fails.
-    ///
-    /// Returns `false` (without inserting) if this exact connection is
-    /// already tracked.
-    async fn register_connection(
-        &self,
-        conn: &Authenticated<Conn, Async>,
-    ) -> Result<bool, AddConnectionError<ConnectionDisallowed<Async, E>>> {
-        let peer_id = conn.peer_id();
-        let mut connections = self.connections.lock().await;
-        // Check under the same lock as the shutdown drain, including after
-        // a slow policy decision. No insert can land behind the drain.
-        if self.storage.state.closed() {
-            return Err(AddConnectionError::SendToClosedChannel);
-        }
-
-        if connections
-            .get(&peer_id)
-            .is_some_and(|peer_conns| peer_conns.iter().any(|c| c == conn))
-        {
-            return Ok(false);
-        }
-
-        let newly_present = if let Some(peer_conns) = connections.get_mut(&peer_id) {
-            peer_conns.push(conn.clone());
-            false
-        } else {
-            connections.insert(peer_id, NonEmpty::new(conn.clone()));
-            true
-        };
-
-        // While `connections` is held: the peer only becomes visible to
-        // `propagate_subscription` when the guard drops, so a stale claim
-        // cannot suppress a propagation for this arrival.
-        if newly_present {
-            self.clear_stale_outgoing_claims(&peer_id).await;
-            peers::remove_peer_from_subscriptions(&self.subscriptions, peer_id).await;
-        }
-
-        let mux = Arc::new(Multiplexer::new(peer_id, self.default_roundtrip_timeout));
-        self.multiplexers.lock().await.insert(conn.clone(), mux);
-        self.connections_changed.notify(usize::MAX);
-
-        Ok(true)
+    async fn lost(&self, id: LinkId, peer: PeerId) -> Option<bool> {
+        let (last, link) = self.links.remove_if_current(&peer, id).await?;
+        // Only the winner of detachment owns the failed transport. Transfer
+        // cleanup before the next await, including if the listener is cancelled.
+        self.spawner
+            .spawn(Async::disconnect_task(link.connection().clone()));
+        self.finish_removal(peer, last, link).await;
+        Some(last)
     }
 
-    /// Remove a failed connection and schedule its async disconnection.
-    ///
-    /// Returns `Some(true)` if this was the last connection for the peer,
-    /// `Some(false)` if the peer still has connections,
-    /// `None` if the connection wasn't found.
-    ///
-    /// Crate-internal: driven by the listen loop and broadcast-failure
-    /// paths. Tests reach it via
-    /// [`remove_connection_for_test`](Self::remove_connection_for_test).
-    pub(crate) async fn remove_connection(
-        &self,
-        conn: &Authenticated<Conn, Async>,
-    ) -> Option<bool> {
-        self.unregister_connection(conn, Some(Async::disconnect_task(conn.clone())))
-            .await
+    #[cfg(any(feature = "test_utils", test))]
+    async fn remove_connection(&self, conn: &Authenticated<Conn, Async>) -> Option<bool> {
+        let link = self.links.current_link(conn).await?;
+        self.lost(link.id(), conn.peer_id()).await
     }
 
-    /// Remove the connection from tracking and schedule its async disconnection
-    ///
-    /// The important point here is that if the `cleanup` argument is `Some`
-    /// then it will be spawned immediately after the connection and
-    /// multiplexer are removed. This ensures that even if the
-    /// `unregister_connection` task is cancelled, the cleanup
-    /// (i.e. disconnection) will be scheduled.
-    async fn unregister_connection(
+    async fn unregister_link(
         &self,
-        conn: &Authenticated<Conn, Async>,
+        link: &Link<Conn, Async>,
         cleanup: Option<Async::Future<'static, ()>>,
     ) -> Option<bool> {
-        let peer_id = conn.peer_id();
-
-        let (last, detached) = {
-            let mut connections = self.connections.lock().await;
-            // Acquire both locks before mutating either map. After removal,
-            // there must be no suspension before the cleanup handoff.
-            let mut multiplexers = self.multiplexers.lock().await;
-            let last = match connections.remove(&peer_id)?.remove_item(conn) {
-                RemoveResult::Removed(remaining) => {
-                    connections.insert(peer_id, remaining);
-                    false
-                }
-                RemoveResult::WasLast(_) => true,
-                RemoveResult::NotFound(original) => {
-                    connections.insert(peer_id, original);
-                    return None;
-                }
-            };
-            let detached = if last {
-                multiplexers.detach_peer(&peer_id)
-            } else {
-                multiplexers.detach_connection(conn)
-            };
-            self.connections_changed.notify(usize::MAX);
-            (last, detached)
-        };
-
-        // No map locks are held while spawning or polling transport cleanup.
-        if let Some(cleanup) = cleanup {
-            self.spawner.spawn(cleanup);
+        let peer = link.connection().peer_id();
+        let (last, detached) = self.links.remove_if_current(&peer, link.id()).await?;
+        // Transfer transport cleanup before another suspension point.
+        if let Some(task) = cleanup {
+            self.spawner.spawn(task);
         }
+        self.finish_removal(peer, last, detached).await;
+        Some(last)
+    }
+
+    async fn finish_removal(
+        &self,
+        peer_id: PeerId,
+        last: bool,
+        detached: DetachedLink<Conn, Async>,
+    ) {
         if last {
-            self.teardown_peer(&peer_id, detached, 1).await;
+            self.teardown_peer(&peer_id, core::slice::from_ref(&detached))
+                .await;
         } else {
-            Self::cancel_detached_muxes(detached).await;
+            detached.close_pending().await;
             #[cfg(feature = "metrics")]
             crate::metrics::connection_closed();
         }
-        self.refresh_connection_gauge().await;
-        Some(last)
     }
 
     /// Test-only public access to the crate-internal
@@ -865,74 +759,31 @@ where
         self.remove_connection(conn).await
     }
 
-    /// Find the mux belonging to this physical connection, not another
-    /// connection or replacement with the same peer identity.
-    async fn mux_for_connection(
-        &self,
-        conn: &Authenticated<Conn, Async>,
-    ) -> Option<Arc<Multiplexer>> {
-        self.multiplexers.lock().await.get(conn)
-    }
-
-    /// Cancel the pending calls on a set of detached multiplexers.
-    ///
-    /// Resolves any awaiting `sync_with_*` callers with
-    /// [`CallError::ResponseDropped`]
-    /// immediately rather than letting them wait out the per-call timeout.
-    /// Call this *after* the connections and mux-map locks have been released.
-    /// The map's synchronous detach helpers only transfer ownership; closing
-    /// the detached muxes is separate because it awaits their pending-call locks.
-    async fn cancel_detached_muxes(muxes: Vec<Arc<Multiplexer>>) {
-        for mux in muxes {
-            mux.close().await;
-        }
-    }
-
-    /// Invalidate outgoing-subscription claims from a previous connection
-    /// era, on the peer's absent → present transition. The remote forgot
-    /// our subscriptions when the old connection died; a surviving claim
-    /// would suppress re-propagation, silently unsubscribing this node
-    /// upstream. Clearing on arrival (not only teardown) survives skipped
-    /// or interrupted teardowns.
-    ///
-    /// Callers must hold the `connections` guard that inserts the peer.
-    /// The `connections → outgoing_subscriptions` nesting edge is acyclic.
-    ///
-    /// Two windows remain open (candidates for per-peer era tagging): a
-    /// crash + reconnect before the old closure event drains never goes
-    /// absent, and an in-flight `propagate_subscription` can re-insert a
-    /// claim after the era was cleared.
-    async fn clear_stale_outgoing_claims(&self, peer_id: &PeerId) {
-        self.outgoing_subscriptions.lock().await.remove(peer_id);
+    /// Clear claims from the previous session before publishing a first link or
+    /// after losing the last one. The registry keeps the peer absent throughout.
+    /// A continuously connected peer (overlapping links) does not change sessions.
+    async fn clear_peer_subscriptions(&self, peer: PeerId) {
+        self.outgoing_subscriptions.lock().await.remove(&peer);
+        peers::remove_peer_from_subscriptions(&self.subscriptions, peer).await;
     }
 
     /// Finish per-peer teardown after the peer's last connection is gone
-    /// and its muxes have been detached under the connections and mux-map locks.
+    /// and its muxes have been detached under the registry lock.
     ///
     /// Shared post-lock cleanup for [`disconnect`](Self::disconnect),
     /// [`disconnect_from_peer`](Self::disconnect_from_peer), and
     /// [`remove_connection`](Self::remove_connection); fires
     /// [`Handler::on_peer_disconnect`](crate::handler::Handler::on_peer_disconnect)
-    /// and emits `conn_count` `connection_closed` metrics.
+    /// and counts each detached link as a closed connection.
     /// Shutdown does the same in bulk.
-    async fn teardown_peer(
-        &self,
-        peer_id: &PeerId,
-        muxes: Vec<Arc<Multiplexer>>,
-        conn_count: usize,
-    ) {
-        Self::cancel_detached_muxes(muxes).await;
-        let gone = {
-            // It's possible that a new connection to the same peer was added
-            // just before the caller called us, in that case we do nothing
-            let connections = self.connections.lock().await;
-            let gone = !connections.contains_key(peer_id);
-            if gone {
-                peers::remove_peer_from_subscriptions(&self.subscriptions, *peer_id).await;
-                self.outgoing_subscriptions.lock().await.remove(peer_id);
-            }
-            gone
-        };
+    async fn teardown_peer(&self, peer_id: &PeerId, detached: &[DetachedLink<Conn, Async>]) {
+        for link in detached {
+            link.close_pending().await;
+        }
+        let gone = self
+            .links
+            .if_absent(peer_id, self.clear_peer_subscriptions(*peer_id))
+            .await;
 
         // The send counter is deliberately not cleared; see `PeerCounter`.
 
@@ -944,12 +795,9 @@ where
         }
 
         #[cfg(feature = "metrics")]
-        for _ in 0..conn_count {
+        for _ in detached {
             crate::metrics::connection_closed();
         }
-
-        #[cfg(not(feature = "metrics"))]
-        let _ = conn_count;
     }
 
     /// Add a subscription for a peer to a sedimentree.
@@ -968,13 +816,12 @@ where
         peers::get_authorized_subscriber_conns(
             &self.subscriptions,
             &self.storage,
-            &self.connections,
+            &self.links.view(),
             sedimentree_id,
             exclude_peer,
         )
         .await
     }
-
     /*********
      * BLOBS *
      *********/
@@ -1900,25 +1747,13 @@ where
     ///
     /// # Lifecycle
     ///
-    /// Claims live for the target peer's connection era: invalidated on
-    /// its next absent → present transition
-    /// ([`clear_stale_outgoing_claims`]), dropped at teardown as GC, and
-    /// re-established by a later inbound subscribe. There is no
-    /// replay-on-reconnect.
-    ///
-    /// [`clear_stale_outgoing_claims`]: Self::clear_stale_outgoing_claims
+    /// Claims are cleared at teardown and again before committing the first link
+    /// of a new session (see [`Self::clear_peer_subscriptions`]). A later inbound
+    /// subscribe re-establishes them; there is no replay-on-reconnect.
     ///
     /// [`outgoing_subscriptions`]: Self::outgoing_subscriptions
     pub(crate) async fn propagate_subscription(&self, id: SedimentreeId, originator: PeerId) {
-        let peers: Vec<PeerId> = {
-            let conns = self.connections.lock().await;
-            peers::upstream_peers(
-                conns
-                    .iter()
-                    .map(|(peer, conns)| (*peer, conns.iter().map(Authenticated::direction))),
-                originator,
-            )
-        };
+        let peers = self.links.upstream_peers(originator).await;
 
         if peers.is_empty() {
             return;
@@ -2051,14 +1886,7 @@ where
         let mut had_success = false;
         let mut supplied = false;
 
-        let peer_conns: Vec<Authenticated<Conn, Async>> = {
-            self.connections
-                .lock()
-                .await
-                .get(to_ask)
-                .map(|ne| ne.iter().cloned().collect())
-                .unwrap_or_default()
-        };
+        let peer_conns = self.links.snapshot_peer(to_ask).await;
 
         let mut conn_errs = Vec::new();
 
@@ -2067,10 +1895,10 @@ where
             // An unknown tree advertises an empty inventory.
             let tree = self.get_or_hydrate(id).await?.unwrap_or_default();
             match self
-                .sync_connection(&conn, id, &tree, subscribe, timeout, &mut stats)
+                .sync_link(&conn, id, &tree, subscribe, timeout, &mut stats)
                 .await?
             {
-                Err(error) => conn_errs.push((conn, error)),
+                Err(error) => conn_errs.push((conn.connection().clone(), error)),
                 Ok(RoundOutcome::NotFound | RoundOutcome::Unavailable | RoundOutcome::Excluded) => {
                 }
                 Ok(RoundOutcome::Synced(stored_content)) => {
@@ -2144,14 +1972,7 @@ where
         let timeout = timeout.resolve(self.default_roundtrip_timeout);
 
         tracing::info!(tree = ?id, "requesting batch sync for sedimentree from all peers");
-        let peers: Map<PeerId, Vec<Authenticated<Conn, Async>>> = {
-            self.connections
-                .lock()
-                .await
-                .iter()
-                .map(|(peer_id, conns)| (*peer_id, conns.iter().cloned().collect()))
-                .collect()
-        };
+        let peers = self.links.snapshot().await;
         tracing::debug!(count = peers.len(), "found peer(s)");
 
         // Hydrate the tree once (from the tree store or storage) and share it
@@ -2176,10 +1997,10 @@ where
 
                     for conn in peer_conns {
                         match self
-                            .sync_connection(conn, id, &shared_tree, subscribe, timeout, &mut stats)
+                            .sync_link(conn, id, &shared_tree, subscribe, timeout, &mut stats)
                             .await?
                         {
-                            Err(error) => conn_errs.push((conn.clone(), error)),
+                            Err(error) => conn_errs.push((conn.connection().clone(), error)),
                             Ok(
                                 RoundOutcome::NotFound
                                 | RoundOutcome::Unavailable
@@ -2219,12 +2040,10 @@ where
         Ok(PerPeerSync::new(out))
     }
 
-    /// Sync the exact connection generation observed by a live loader, rather
-    /// than retrying an older (possibly stalled) connection to the same peer.
-    async fn sync_stored_connection(
+    /// Run one sync-and-subscribe round for this watch on the observed registration.
+    async fn sync_watched_tree_on_link(
         &self,
-        conn: Authenticated<Conn, Async>,
-        mux: Arc<Multiplexer>,
+        link: &Link<Conn, Async>,
         id: SedimentreeId,
     ) -> Result<RoundOutcome, crate::watch::LoadError> {
         #[cfg(feature = "metrics")]
@@ -2232,7 +2051,7 @@ where
         let mut stats = SyncStats::new();
         let result = async {
             let tree = self.get_or_hydrate(id).await?.unwrap_or_default();
-            self.sync_connection_on_mux(&conn, mux, id, &tree, true, None, &mut stats)
+            self.sync_link(link, id, &tree, true, None, &mut stats)
                 .await
         }
         .await;
@@ -2267,10 +2086,10 @@ where
     /// Process one connection's round. The outer result covers local I/O;
     /// the inner result preserves per-connection call errors and refusals.
     /// Callers retain their own inventory lifetime and aggregation policy.
-    #[allow(clippy::type_complexity)]
-    async fn sync_connection(
+    #[allow(clippy::type_complexity, clippy::too_many_lines)]
+    async fn sync_link(
         &self,
-        conn: &Authenticated<Conn, Async>,
+        link: &Link<Conn, Async>,
         id: SedimentreeId,
         tree: &Sedimentree,
         subscribe: bool,
@@ -2280,34 +2099,7 @@ where
         Result<RoundOutcome, CallError<Conn::SendError>>,
         IoError<Async, E::Storage, Conn, Hdl::Message>,
     > {
-        let Some(mux) = self.mux_for_connection(conn).await else {
-            tracing::debug!(peer = %conn.peer_id(), "multiplexer gone during sync; skipping connection");
-            return Ok(Err(CallError::ResponseDropped));
-        };
-        self.sync_connection_on_mux(conn, mux, id, tree, subscribe, timeout, stats)
-            .await
-    }
-
-    /// A captured mux identifies one registration even if the same connection
-    /// object is later re-registered. Never route an old attempt via a new mux.
-    #[allow(
-        clippy::type_complexity,
-        clippy::too_many_lines,
-        clippy::too_many_arguments
-    )]
-    async fn sync_connection_on_mux(
-        &self,
-        conn: &Authenticated<Conn, Async>,
-        mux: Arc<Multiplexer>,
-        id: SedimentreeId,
-        tree: &Sedimentree,
-        subscribe: bool,
-        timeout: Option<Duration>,
-        stats: &mut SyncStats,
-    ) -> Result<
-        Result<RoundOutcome, CallError<Conn::SendError>>,
-        IoError<Async, E::Storage, Conn, Hdl::Message>,
-    > {
+        let conn = link.connection();
         let peer = conn.peer_id();
         // A sync request discloses the document ID and local inventory even
         // when no content is sent. Gate every outgoing round, including loader
@@ -2318,18 +2110,15 @@ where
         }
         let seed = FingerprintSeed::random();
         let resolver = tree.fingerprint_resolver(&seed);
-        let managed = ManagedConnection::new(conn.clone(), mux, self.timer.clone());
-        let response = ManagedCall::<Async, Hdl::Message>::call(
-            &managed,
-            BatchSyncRequest {
+        let response = link
+            .request_sync::<_, Hdl::Message, _>(
+                self.timer.clone(),
                 id,
-                req_id: managed.next_request_id(),
-                fingerprint_summary: resolver.summary().clone(),
+                resolver.summary().clone(),
                 subscribe,
-            },
-            timeout,
-        )
-        .await;
+                timeout,
+            )
+            .await;
         let response = match response {
             Ok(response) => response,
             Err(error) => return Ok(Err(error)),
@@ -2374,7 +2163,6 @@ where
         // Existing statistics count offered items, not acceptance.
         stats.commits_received += commits_to_receive;
         stats.fragments_received += fragments_to_receive;
-
         if !requesting.is_empty() {
             match self
                 .send_requested_data(conn, id, &resolver, &requesting)
@@ -2492,7 +2280,6 @@ where
             }
         }
     }
-
     /// Get all commits for a given sedimentree ID.
     ///
     /// Hydrates from storage on a minimized tree store miss, so an evicted tree
@@ -2585,31 +2372,12 @@ where
 
     /// Get the set of all connected peer IDs.
     pub async fn connected_peer_ids(&self) -> Set<PeerId> {
-        self.connections.lock().await.keys().copied().collect()
+        self.links.peer_ids().await
     }
 
     /// The total number of active connections across all peers.
     pub async fn total_connection_count(&self) -> usize {
-        self.connections
-            .lock()
-            .await
-            .values()
-            .map(NonEmpty::len)
-            .sum()
-    }
-
-    /// Publish the `connections_active` gauge from the map itself. Called
-    /// after every connection-map mutation; each call sets observed truth.
-    /// Counting and publishing happen under the `connections` guard so
-    /// racing refreshes cannot publish out of order.
-    #[cfg_attr(not(feature = "metrics"), allow(clippy::unused_async))]
-    async fn refresh_connection_gauge(&self) {
-        #[cfg(feature = "metrics")]
-        {
-            let connections = self.connections.lock().await;
-            let count = connections.values().map(NonEmpty::len).sum();
-            crate::metrics::set_connections_active(count);
-        }
+        self.links.count().await
     }
 
     /*******************
@@ -2724,7 +2492,6 @@ where
         // dropping a requested FP because the local thinks the remote
         // already has its ancestors can silently strand the remote in
         // a "missing-ancestor" state from which it cannot recover.
-
         let requested_fragment_ids: Vec<CommitId> = requesting
             .fragment_fingerprints
             .iter()
@@ -2834,7 +2601,6 @@ where
                 }
             }
         }
-
         Ok(SendCount {
             commits: commits_sent,
             fragments: fragments_sent,
@@ -3076,8 +2842,8 @@ where
 
         #[allow(clippy::type_complexity)]
         let (done_tx, done_rx): (
-            async_channel::Sender<DispatchOutcome<Conn, Async, Hdl::HandlerError>>,
-            async_channel::Receiver<DispatchOutcome<Conn, Async, Hdl::HandlerError>>,
+            async_channel::Sender<DispatchOutcome<Hdl::HandlerError>>,
+            async_channel::Receiver<DispatchOutcome<Hdl::HandlerError>>,
         ) = async_channel::unbounded();
 
         // Dispatch admission is per-peer, enforced upstream in the connection
@@ -3092,18 +2858,17 @@ where
                         crate::metrics::dispatch_inflight_dec();
 
                         match outcome {
-                            DispatchOutcome::Completed { conn, result: Err(e) } => {
+                            DispatchOutcome::Completed { id, peer: peer_id, result: Err(e) } => {
                                 #[cfg(feature = "metrics")]
                                 crate::metrics::dispatch_completed("err");
 
-                                let peer_id = conn.peer_id();
                                 tracing::error!(
                                     peer = %peer_id,
                                     error = %e,
                                     "error dispatching message"
                                 );
 
-                                self.remove_connection(&conn).await;
+                                self.lost(id, peer_id).await;
                                 tracing::debug!(peer = %peer_id, "removed failed connection");
                             }
                             DispatchOutcome::Completed { result: Ok(()), .. } => {
@@ -3119,13 +2884,9 @@ where
                 }
 
                 resp_result = self.response_queue.recv().fuse() => {
-                    if let Ok((conn, msg)) = resp_result {
-                        let peer_id = conn.peer_id();
+                    if let Ok((id, peer_id, msg)) = resp_result {
                         if let Some(resp) = msg.try_as_batch_sync_response() {
-                            let consumed = match self.mux_for_connection(&conn).await {
-                                Some(mux) => mux.resolve_pending(resp).await,
-                                None => false,
-                            };
+                            let consumed = self.links.resolve(peer_id, id, resp).await;
                             if consumed {
                                 tracing::debug!(peer = %peer_id, "routed BatchSyncResponse to pending caller");
                             } else {
@@ -3154,10 +2915,9 @@ where
                 // Completions and responses stay first — they release
                 // permits and resolve waiting callers.
                 closed_result = self.connection_closed.recv().fuse() => {
-                    if let Ok((conn_id, conn)) = closed_result {
-                        let peer_id = conn.peer_id();
-                        tracing::warn!(conn = %conn_id, peer = %peer_id, "connection closed, removing");
-                        self.remove_connection(&conn).await;
+                    if let Ok((id, peer_id)) = closed_result {
+                        tracing::warn!(conn = %id, peer = %peer_id, "connection closed, removing");
+                        self.lost(id, peer_id).await;
                     } else {
                         // Must break: a permanently-ready arm above
                         // `msg_queue` would starve dispatch forever.
@@ -3173,7 +2933,10 @@ where
                     if let Ok(queued) = received {
                         #[cfg(feature = "metrics")]
                         crate::metrics::msg_queue_dwell(queued.enqueued_at.elapsed().as_secs_f64());
-                        let QueuedDispatch { conn, msg, permit, .. } = queued;
+                        let QueuedDispatch { id, conn, msg, permit, .. } = queued;
+                        if !self.links.contains(&conn.peer_id(), id).await {
+                            continue; // Already detached while the message was queued.
+                        }
                         let peer_id = conn.peer_id();
                         // Don't Debug-format `msg` — it can embed commit/blob bytes.
                         tracing::trace!(peer = %peer_id, "listener received message");
@@ -3183,10 +2946,7 @@ where
                                 peer = %peer_id,
                                 "BatchSyncResponse arrived via msg_queue (expected response_queue) — routing to multiplexer"
                             );
-                            let consumed = match self.mux_for_connection(&conn).await {
-                                Some(mux) => mux.resolve_pending(resp).await,
-                                None => false,
-                            };
+                            let consumed = self.links.resolve(peer_id, id, resp).await;
                             if !consumed {
                                 tracing::warn!(
                                     peer = %peer_id,
@@ -3212,7 +2972,7 @@ where
                         self.spawner.spawn(Async::dispatch_task(
                             Arc::clone(&self),
                             handler.clone(),
-                            conn.clone(),
+                            (id, conn),
                             msg,
                             propagate,
                             done_tx.clone(),
@@ -3238,12 +2998,13 @@ where
 
         while let Ok(outcome) = done_rx.recv().await {
             if let DispatchOutcome::Completed {
-                conn,
+                peer,
                 result: Err(e),
+                ..
             } = outcome
             {
                 tracing::error!(
-                    peer = %conn.peer_id(),
+                    peer = %peer,
                     error = %e,
                     "error dispatching message during shutdown"
                 );
@@ -3418,31 +3179,17 @@ impl<
     /// One multiplexer is created per connection, so at a quiescent point
     /// this equals [`connection_count`](Self::connection_count).
     pub async fn mux_count(&self, peer_id: &PeerId) -> usize {
-        self.multiplexers.lock().await.count(peer_id)
+        self.connection_count(peer_id).await
     }
 
     /// Number of connections currently registered for `peer_id`.
     pub async fn connection_count(&self, peer_id: &PeerId) -> usize {
-        self.connections
-            .lock()
-            .await
-            .get(peer_id)
-            .map_or(0, NonEmpty::len)
+        self.links.snapshot_peer(peer_id).await.len()
     }
 
-    /// Whether the connection/multiplexer invariant holds for `peer_id`:
-    /// a connected peer has at least one multiplexer, and a disconnected
-    /// peer has none.
-    ///
-    /// This is the presence/absence form the `expect("multiplexer
-    /// exists...")` sites depend on, not strict per-connection equality:
-    /// the non-last [`remove_connection`](Self::remove_connection) path
-    /// drops a connection without dropping its mux, so `mux_count` can
-    /// exceed `connection_count` while the peer is still connected.
+    /// Each registered link owns a live reader and a mux for its authenticated peer.
     pub async fn conn_mux_invariant_holds(&self, peer_id: &PeerId) -> bool {
-        let conns = self.connection_count(peer_id).await;
-        let muxes = self.mux_count(peer_id).await;
-        if conns > 0 { muxes > 0 } else { muxes == 0 }
+        self.links.invariant_holds(peer_id).await
     }
 
     /// Current per-peer send-counter value without incrementing it, or
@@ -3620,7 +3367,7 @@ pub type DocSyncResult<Async, Store, Conn, WireMsg> = (
 /// specialized for a handler `Hdl`. A module-local alias (like [`DocSyncResult`])
 /// so the `#[future_form]` macro can name it in the generated signatures.
 pub type DispatchOutcomeFor<Conn, Async, Hdl> =
-    DispatchOutcome<Conn, Async, <Hdl as Handler<Async, Conn>>::HandlerError>;
+    DispatchOutcome<<Hdl as Handler<Async, Conn>>::HandlerError>;
 
 /// Construct a node's [`StoragePowerbox`] with the appropriate Local or
 /// Sendable future bounds.
@@ -3802,7 +3549,7 @@ pub trait NodeTasks<
     fn dispatch_task(
         subduction: Arc<Subduction<'static, Self, E, Conn, Hdl, Metric>>,
         handler: Arc<Hdl>,
-        conn: Authenticated<Conn, Self>,
+        source: (LinkId, Authenticated<Conn, Self>),
         msg: WireMsg,
         propagate: Option<(SedimentreeId, PeerId)>,
         sender: async_channel::Sender<DispatchOutcomeFor<Conn, Self, Hdl>>,
@@ -3873,17 +3620,9 @@ where
             let result = {
                 let node = &node;
                 let rounds = watch_driver::connection_rounds(
-                    node.connections_changed.clone(),
-                    || async {
-                        node.multiplexers
-                            .lock()
-                            .await
-                            .snapshot()
-                            .into_iter()
-                            .map(|(conn, mux)| (conn.peer_id(), conn, mux))
-                            .collect()
-                    },
-                    |conn, mux| async move { node.sync_stored_connection(conn, mux, id).await },
+                    || node.links.listen(),
+                    || node.links.watch_routes(),
+                    |link| async move { node.sync_watched_tree_on_link(&link, id).await },
                 );
 
                 let work = watch_driver::follow(&fetcher, &watch, &sender, rounds);
@@ -3902,7 +3641,6 @@ where
         }));
         WatchStream::new(receiver, abort, terminal)
     }
-
     #[allow(clippy::type_complexity)]
     fn finite_fetch<'n>(
         node: &'n Subduction<'a, Self, E, Conn, Hdl, Metric>,
@@ -3991,13 +3729,14 @@ where
     fn dispatch_task(
         subduction: Arc<Subduction<'static, Self, E, Conn, Hdl, Metric>>,
         handler: Arc<Hdl>,
-        conn: Authenticated<Conn, Self>,
+        source: (LinkId, Authenticated<Conn, Self>),
         msg: WireMsg,
         propagate: Option<(SedimentreeId, PeerId)>,
         sender: async_channel::Sender<DispatchOutcomeFor<Conn, Self, Hdl>>,
         permit: SemaphoreGuardArc,
     ) -> Self::Future<'static, ()> {
         Async::from_future(async move {
+            let (link_id, conn) = source;
             let _permit = permit;
 
             let mut completion = DispatchCompletion::new(sender);
@@ -4021,7 +3760,7 @@ where
                     .await;
             }
 
-            completion.complete(conn, result);
+            completion.complete(link_id, conn.peer_id(), result);
         })
     }
 
@@ -4100,11 +3839,11 @@ mod tests {
         for removal in 0..4 {
             let (node, listener, _manager) = new_test_subduction();
             let conn = MockConnection::new().authenticated();
-            let registered = node.connections_changed.listen();
+            let registered = node.links.listen();
             assert!(node.add_connection(conn.clone()).await?);
             assert!(registered.now_or_never().is_some());
 
-            let removed = node.connections_changed.listen();
+            let removed = node.links.listen();
             match removal {
                 0 => assert!(node.disconnect(&conn).await?),
                 1 => assert!(node.disconnect_from_peer(&conn.peer_id()).await?),
@@ -4118,7 +3857,7 @@ mod tests {
                 removed.now_or_never().is_some(),
                 "removal path {removal} must wake connection observers"
             );
-            assert!(node.multiplexers.lock().await.snapshot().is_empty());
+            assert_eq!(node.total_connection_count().await, 0);
         }
         Ok(())
     }
@@ -4129,21 +3868,71 @@ mod tests {
         use futures::FutureExt;
 
         let (node, _listener, _manager) = new_test_subduction();
-        let connections = node.connections.lock().await;
-        let changed = node.connections_changed.listen();
+        let claims = node.outgoing_subscriptions.lock().await;
+        let changed = node.links.listen();
         let mut adding = Box::pin(node.add_connection(MockConnection::new().authenticated()));
         assert!(futures::poll!(&mut adding).is_pending());
         node.shutdown();
-        drop(connections);
+        drop(claims);
 
         assert!(matches!(
             adding.await,
-            Err(AddConnectionError::SendToClosedChannel)
+            Err(AddConnectionError::ShuttingDown)
+        ));
+        assert!(matches!(
+            node.add_connection(MockConnection::new().authenticated())
+                .await,
+            Err(AddConnectionError::ShuttingDown)
         ));
         assert!(
             changed.now_or_never().is_none(),
             "no transient registration"
         );
+    }
+
+    #[tokio::test]
+    async fn rollback_only_releases_the_entry_issued_to_its_attempt() -> TestResult {
+        use crate::connection::test_utils::{MockConnection, new_test_subduction};
+        let (node, _listener, _manager) = new_test_subduction();
+        let conn = MockConnection::new().authenticated();
+        // Cancellation while waiting to register must not leave a
+        // connection visible without its registration token.
+        let claims = node.outgoing_subscriptions.lock().await;
+        let mut admission = Box::pin(node.admit_connection(&conn));
+        assert!(futures::poll!(&mut admission).is_pending());
+        // A snapshot cannot interleave with first-link bookkeeping.
+        let mut peers = Box::pin(node.connected_peer_ids());
+        assert!(futures::poll!(&mut peers).is_pending());
+        drop(admission);
+        assert!(peers.await.is_empty());
+        drop(claims);
+        let old = node.admit_connection(&conn).await?.ok_or("no entry")?;
+        assert!(node.admit_connection(&conn).await?.is_none());
+        node.disconnect(&conn).await?;
+        let replacement = node
+            .admit_connection(&conn)
+            .await?
+            .ok_or("no replacement")?;
+        assert_ne!(old.0.id(), replacement.0.id());
+        // Late reader loss and failed dispatches carry the old registration.
+        assert_eq!(node.lost(old.0.id(), conn.peer_id()).await, None);
+        assert_eq!(node.unregister_link(&old.0, None).await, None);
+        assert_eq!(node.connection_count(&conn.peer_id()).await, 1);
+        assert_eq!(node.unregister_link(&replacement.0, None).await, Some(true));
+        assert_eq!(node.connection_count(&conn.peer_id()).await, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn closing_storage_coordination_does_not_seal_link_admission() -> TestResult {
+        use crate::connection::test_utils::{MockConnection, new_test_subduction};
+        let (node, _listener, _manager) = new_test_subduction();
+        node.storage.state.close();
+        assert!(
+            node.add_connection(MockConnection::new().authenticated())
+                .await?
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -4159,13 +3948,15 @@ mod tests {
         let conn = MockConnection::new().authenticated();
         node.add_connection(conn.clone()).await?;
 
-        // Cancellation while acquiring the second map lock cannot detach the
+        // Cancellation while acquiring the registry lock cannot detach the
         // connection before cleanup has somewhere to go.
-        let muxes = node.multiplexers.lock().await;
+        let other = PeerId::new([1; 32]);
+        let mut bookkeeping = Box::pin(node.links.if_absent(&other, core::future::pending()));
+        assert!(futures::poll!(&mut bookkeeping).is_pending());
         let mut removal = Box::pin(node.remove_connection(&conn));
         assert!(futures::poll!(&mut removal).is_pending());
         drop(removal);
-        drop(muxes);
+        drop(bookkeeping);
         assert_eq!(node.connection_count(&conn.peer_id()).await, 1);
         assert!(
             spawner
@@ -4232,7 +4023,7 @@ mod tests {
     async fn tree_is_reconstructable_from_storage_alone() -> TestResult {
         let minimized_tree_store =
             MemoryMinimizedTreeStore::from_map(BoundedShardedMap::with_key(0, 0));
-        let connections = Arc::new(Mutex::new(Map::new()));
+        let connections = LinkRegistry::default();
         let subscriptions = Arc::new(Mutex::new(Map::new()));
         let storage = <Sendable as StorageTasks<
             MemoryStorage,
@@ -4246,7 +4037,7 @@ mod tests {
         );
         let handler: Arc<ReconstructionHandler> = Arc::new(SyncHandler::new(
             minimized_tree_store.clone(),
-            connections.clone(),
+            connections.view(),
             subscriptions.clone(),
             storage.clone(),
             CountLeadingZeroBytes,

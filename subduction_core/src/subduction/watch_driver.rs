@@ -13,7 +13,7 @@ use crate::{
     storage::{fetcher::Fetcher, state::Watch, traits::Storage},
     watch::{LoadError, PeerState, PeerSyncState, StoredItem, WatchEvent},
 };
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use future_form::FutureForm;
 use futures::future::{Either, select};
 
@@ -102,7 +102,7 @@ impl RoundOutcome {
 }
 
 struct Generation<Key> {
-    key: Arc<Key>,
+    key: Key,
     peer: PeerId,
     abort: futures::future::AbortHandle,
     status: PeerSyncState,
@@ -140,14 +140,15 @@ const fn combine_status(a: PeerSyncState, b: PeerSyncState) -> PeerSyncState {
 /// Dropping this stream drops its listener and every in-flight round.
 #[allow(clippy::too_many_lines)]
 pub(super) fn connection_rounds<Conn, Key, Snapshot, SnapshotFuture, Sync, Round>(
-    changed: Arc<event_listener::Event>,
+    listen: impl Fn() -> event_listener::EventListener + Clone,
     snapshot: Snapshot,
     sync: Sync,
 ) -> impl futures::Stream<Item = Result<Vec<PeerState>, LoadError>>
 where
+    Key: Copy + Eq,
     Snapshot: Fn() -> SnapshotFuture,
-    SnapshotFuture: core::future::Future<Output = Vec<(PeerId, Conn, Arc<Key>)>>,
-    Sync: Fn(Conn, Arc<Key>) -> Round,
+    SnapshotFuture: core::future::Future<Output = Vec<(PeerId, Conn, Key)>>,
+    Sync: Fn(Conn) -> Round,
     Round: core::future::Future<Output = Result<RoundOutcome, LoadError>>,
 {
     use futures::{
@@ -160,17 +161,14 @@ where
     futures::stream::unfold(
         (snapshot, sync, known, rounds, None),
         move |(snapshot, sync, mut known, mut rounds, mut last)| {
-            let changed = changed.clone();
+            let listen = listen.clone();
             async move {
-                let mut completed: Option<(Arc<Key>, Result<RoundOutcome, LoadError>)> = None;
+                let mut completed: Option<(Key, Result<RoundOutcome, LoadError>)> = None;
                 loop {
-                    let listener = changed.listen();
+                    let listener = listen();
                     let current = snapshot().await;
                     known.retain(|generation| {
-                        if current
-                            .iter()
-                            .any(|(_, _, key)| Arc::ptr_eq(&generation.key, key))
-                        {
+                        if current.iter().any(|(_, _, key)| &generation.key == key) {
                             true
                         } else {
                             generation.abort.abort();
@@ -178,15 +176,11 @@ where
                         }
                     });
                     for (peer, conn, key) in current {
-                        if !known
-                            .iter()
-                            .any(|generation| Arc::ptr_eq(&generation.key, &key))
-                        {
+                        if !known.iter().any(|generation| generation.key == key) {
                             let (abort, registration) = AbortHandle::new_pair();
-                            let round = sync(conn, key.clone());
-                            let round_key = key.clone();
+                            let round = sync(conn);
                             rounds.push(Abortable::new(
-                                async move { (round_key, round.await) },
+                                async move { (key, round.await) },
                                 registration,
                             ));
                             known.push(Generation {
@@ -206,9 +200,8 @@ where
                         };
                         // Reconcile after completion too: an old registration's
                         // result must not certify a replacement connection.
-                        if let Some(generation) = known
-                            .iter_mut()
-                            .find(|generation| Arc::ptr_eq(&generation.key, &key))
+                        if let Some(generation) =
+                            known.iter_mut().find(|generation| generation.key == key)
                         {
                             generation.status = outcome.status();
                         }

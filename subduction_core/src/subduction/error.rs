@@ -159,6 +159,10 @@ where
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[cfg_attr(feature = "bolero", derive(bolero::generator::TypeGenerator))]
 pub enum AddConnectionError<D> {
+    /// Shutdown has sealed the node against new links.
+    #[error("cannot add connection: node is shutting down")]
+    ShuttingDown,
+
     /// The connection was disallowed by the [`ConnectionPolicy`].
     #[error("connection disallowed: {0}")]
     ConnectionDisallowed(D),
