@@ -77,7 +77,13 @@ impl RemoteHeadsNotifier<Sendable> for CountingDisconnects {
     }
 }
 
-fn node(seed: u8) -> (Node, Arc<AtomicUsize>) {
+fn node(
+    seed: u8,
+) -> (
+    Node,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<Result<(), futures::future::Aborted>>,
+) {
     let disconnects = Arc::new(AtomicUsize::new(0));
     let (sd, listener, manager, ()) = SubductionBuilder::new()
         .signer(MemorySigner::from_bytes(&[seed; 32]))
@@ -95,9 +101,9 @@ fn node(seed: u8) -> (Node, Arc<AtomicUsize>) {
             )
         });
 
-    tokio::spawn(listener);
+    let listener = tokio::spawn(listener);
     tokio::spawn(manager);
-    (sd, disconnects)
+    (sd, disconnects, listener)
 }
 
 const fn peer(n: u8) -> PeerId {
@@ -125,7 +131,7 @@ async fn wait_until(mut predicate: impl FnMut() -> bool, failure: &str) {
 
 #[tokio::test]
 async fn disconnect_from_peer_fires_once() -> TestResult {
-    let (sd, disconnects) = node(1);
+    let (sd, disconnects, _listener) = node(1);
     let (_conn, _far) = connect(&sd, peer(2)).await?;
 
     sd.disconnect_from_peer(&peer(2)).await?;
@@ -136,7 +142,7 @@ async fn disconnect_from_peer_fires_once() -> TestResult {
 
 #[tokio::test]
 async fn disconnect_connection_fires_once() -> TestResult {
-    let (sd, disconnects) = node(3);
+    let (sd, disconnects, _listener) = node(3);
     let (conn, _far) = connect(&sd, peer(4)).await?;
 
     sd.disconnect(&conn).await?;
@@ -146,13 +152,14 @@ async fn disconnect_connection_fires_once() -> TestResult {
 }
 
 #[tokio::test]
-async fn disconnect_all_fires_once_per_peer() -> TestResult {
-    let (sd, disconnects) = node(5);
+async fn shutdown_fires_once_per_peer() -> TestResult {
+    let (sd, disconnects, listener) = node(5);
     let (_c1, _f1) = connect(&sd, peer(6)).await?;
     let (_c2, _f2) = connect(&sd, peer(6)).await?;
     let (_c3, _f3) = connect(&sd, peer(7)).await?;
 
-    sd.disconnect_all().await?;
+    sd.shutdown();
+    listener.await??;
 
     assert_eq!(
         disconnects.load(Ordering::SeqCst),
@@ -165,7 +172,7 @@ async fn disconnect_all_fires_once_per_peer() -> TestResult {
 /// A peer with two connections is still present after losing one.
 #[tokio::test]
 async fn not_fired_while_another_connection_is_live() -> TestResult {
-    let (sd, disconnects) = node(8);
+    let (sd, disconnects, _listener) = node(8);
     let (first, _f1) = connect(&sd, peer(9)).await?;
     let (second, _f2) = connect(&sd, peer(9)).await?;
 
@@ -181,7 +188,7 @@ async fn not_fired_while_another_connection_is_live() -> TestResult {
 /// in both layers would fire twice.
 #[tokio::test]
 async fn dropped_connection_fires_once() -> TestResult {
-    let (sd, disconnects) = node(10);
+    let (sd, disconnects, _listener) = node(10);
     let (_conn, far) = connect(&sd, peer(11)).await?;
 
     drop(far);

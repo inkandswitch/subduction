@@ -15,7 +15,7 @@ export function networkSuite(protocol: 'websocket' | 'longpoll') {
           ? await b.connect(new URL(address), peer)
           : await b.connectLongPoll(address, peer);
         const peers = [await a.getConnectedPeerIds(), await b.getConnectedPeerIds()];
-        await a.disconnectFromPeer(peer); await b.disconnectAll();
+        await a.disconnectFromPeer(peer); await b.disconnectFromPeer(known);
         return { peer, known, peers, after: [await a.getConnectedPeerIds(), await b.getConnectedPeerIds()] };
       } finally { await Promise.all([a.close(), b.close()]); a.free(); b.free(); }
     }, { protocol, serverAddress });

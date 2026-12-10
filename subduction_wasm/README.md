@@ -81,6 +81,12 @@ predicates true; it does not establish document absence. There is no built-in
 peer deadline: timeouts/cancellation and interpreting the document contents are
 consumer responsibilities.
 
+### Connection teardown
+
+Use `await node.close()` to shut down. It stops admission and waits for teardown;
+no preliminary `disconnectAll()` call is needed or supported. To remove links
+to one peer while keeping the node usable, call `await node.disconnectFromPeer(peerId)`.
+
 ### Migration from wrapper classes
 
 This is a breaking API change; there is no implicit legacy-wrapper conversion.

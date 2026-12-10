@@ -6,9 +6,7 @@
 //! - **Parallelism**: On multi-threaded runtimes, connections can run on different threads
 //! - **Active removal**: Connections can be aborted immediately
 //!
-//! The manager tracks connections using two separate ID types:
-//! - [`ConnectionId`]: Logical identifier that survives reconnects (returned to caller)
-//! - `TaskId`: Internal identifier for the spawned task (changes on reconnect)
+//! Each reader registration gets a fresh [`ConnectionId`], including replacements.
 
 use alloc::{
     sync::{Arc, Weak},
@@ -63,11 +61,6 @@ fn slots_for(peer: PeerId, registry: &mut Map<PeerId, Weak<Semaphore>>) -> Arc<S
     slots
 }
 
-/// Internal task identifier for abort handle tracking.
-///
-/// Changes each time a new task is spawned for a connection.
-type TaskId = usize;
-
 /// Commands that can be sent to the [`ConnectionManager`].
 #[derive(Debug)]
 pub enum Command<Conn> {
@@ -76,12 +69,6 @@ pub enum Command<Conn> {
     /// The manager assigns a new [`ConnectionId`] and returns it via the closed channel
     /// when the connection drops.
     Add(Conn, PeerId),
-
-    /// Re-add a reconnected connection, preserving its [`ConnectionId`].
-    ///
-    /// Used after a successful reconnection to restore the connection to the manager
-    /// with the same logical identity.
-    ReAdd(ConnectionId, Conn, PeerId),
 
     /// Remove a connection by its [`ConnectionId`] (aborts its task immediately).
     RemoveById(ConnectionId),
@@ -132,17 +119,13 @@ pub struct ConnectionManager<
 > {
     spawner: Spawner,
 
-    /// Counter for generating internal task IDs.
-    next_task_id: AtomicUsize,
-
-    /// Counter for generating logical connection IDs.
+    /// Counter for generating reader registration IDs.
     next_connection_id: AtomicUsize,
 
-    /// Active tasks: maps (`ConnectionId`, `TaskId`) to (`AbortHandle`, `Connection`).
-    ///
+    /// Active readers and their abort handles.
     /// The connection is stored to enable `Remove(Conn)` lookup via `PartialEq`.
     #[allow(clippy::type_complexity)]
-    tasks: Arc<Mutex<Vec<(ConnectionId, TaskId, AbortHandle, Conn)>>>,
+    tasks: Arc<Mutex<Vec<(ConnectionId, AbortHandle, Conn)>>>,
 
     /// Inbound commands (add/remove connections).
     commands: async_channel::Receiver<Command<Conn>>,
@@ -191,7 +174,6 @@ impl<Async: FutureForm, Conn, WireMsg: Encode + Decode, Spawner: Spawn<Async>>
     ) -> Self {
         Self {
             spawner,
-            next_task_id: AtomicUsize::new(0),
             next_connection_id: AtomicUsize::new(0),
             tasks: Arc::new(Mutex::new(Vec::new())),
             commands,
@@ -218,9 +200,9 @@ impl<
 {
     async fn remove_connection_by_ref(&self, conn: &Conn) {
         let mut tasks = self.tasks.lock().await;
-        if let Some(pos) = tasks.iter().position(|(_, _, _, c)| c == conn) {
-            let (conn_id, task_id, handle, _) = tasks.swap_remove(pos);
-            tracing::debug!(conn = %conn_id, task = %task_id, "removing connection");
+        if let Some(pos) = tasks.iter().position(|(_, _, c)| c == conn) {
+            let (conn_id, handle, _) = tasks.swap_remove(pos);
+            tracing::debug!(conn = %conn_id, "removing connection");
             handle.abort();
         } else {
             tracing::debug!("connection not found for removal");
@@ -229,9 +211,9 @@ impl<
 
     async fn remove_connection_by_id(&self, conn_id: ConnectionId) {
         let mut tasks = self.tasks.lock().await;
-        if let Some(pos) = tasks.iter().position(|(id, _, _, _)| *id == conn_id) {
-            let (conn_id, task_id, handle, _) = tasks.swap_remove(pos);
-            tracing::debug!(conn = %conn_id, task = %task_id, "removing connection");
+        if let Some(pos) = tasks.iter().position(|(id, _, _)| *id == conn_id) {
+            let (conn_id, handle, _) = tasks.swap_remove(pos);
+            tracing::debug!(conn = %conn_id, "removing connection");
             handle.abort();
         } else {
             tracing::debug!(conn = %conn_id, "connection not found for removal");
@@ -305,7 +287,6 @@ impl<Async: FutureForm, Conn, WireMsg: Encode + Decode> RunManager<Conn, WireMsg
                         );
                         tracing::debug!(conn = %conn_id, peer = %peer_id, "adding connection");
 
-                        let task_id = manager.next_task_id.fetch_add(1, Ordering::Relaxed);
                         let tasks = manager.tasks.clone();
                         let messages = manager.messages.clone();
                         let responses = manager.responses.clone();
@@ -332,12 +313,9 @@ impl<Async: FutureForm, Conn, WireMsg: Encode + Decode> RunManager<Conn, WireMsg
                             // the command loop above.
                             {
                                 let mut tasks_guard = tasks.lock().await;
-                                let target_id: TaskId = task_id;
-                                if let Some(pos) = tasks_guard.iter().position(
-                                    |(_, id, _, _): &(ConnectionId, TaskId, AbortHandle, Conn)| {
-                                        *id == target_id
-                                    },
-                                ) {
+                                if let Some(pos) =
+                                    tasks_guard.iter().position(|(id, _, _)| *id == conn_id)
+                                {
                                     tasks_guard.swap_remove(pos);
                                 }
                             }
@@ -349,52 +327,7 @@ impl<Async: FutureForm, Conn, WireMsg: Encode + Decode> RunManager<Conn, WireMsg
                         // cleanup can run, including on another worker thread.
                         let mut tasks = manager.tasks.lock().await;
                         let handle = manager.spawner.spawn(fut);
-                        tasks.push((conn_id, task_id, handle, conn));
-                    }
-                    Command::ReAdd(conn_id, conn, peer_id) => {
-                        tracing::debug!(conn = %conn_id, peer = %peer_id, "re-adding connection");
-
-                        let task_id = manager.next_task_id.fetch_add(1, Ordering::Relaxed);
-                        let tasks = manager.tasks.clone();
-                        let messages = manager.messages.clone();
-                        let responses = manager.responses.clone();
-                        let is_response = manager.is_response;
-                        let closed = manager.closed.clone();
-                        let conn_clone = conn.clone();
-                        let dispatch_slots = slots_for(peer_id, &mut dispatch_registry);
-
-                        let fut = Async::from_future(async move {
-                            connection_loop(
-                                conn_clone.clone(),
-                                peer_id,
-                                messages,
-                                responses,
-                                is_response,
-                                dispatch_slots,
-                            )
-                            .await;
-
-                            // Normal completion cleanup - remove from tasks
-                            // list. Guard scoped for the same deadlock reason
-                            // as the `Command::Add` cleanup above.
-                            {
-                                let mut tasks_guard = tasks.lock().await;
-                                let target_id: TaskId = task_id;
-                                if let Some(pos) = tasks_guard.iter().position(
-                                    |(_, id, _, _): &(ConnectionId, TaskId, AbortHandle, Conn)| {
-                                        *id == target_id
-                                    },
-                                ) {
-                                    tasks_guard.swap_remove(pos);
-                                }
-                            }
-                            drop(closed.send((conn_id, conn_clone)).await);
-                            tracing::debug!(conn = %conn_id, peer = %peer_id, "connection closed normally");
-                        });
-
-                        let mut tasks = manager.tasks.lock().await;
-                        let handle = manager.spawner.spawn(fut);
-                        tasks.push((conn_id, task_id, handle, conn));
+                        tasks.push((conn_id, handle, conn));
                     }
                     Command::RemoveById(conn_id) => {
                         manager.remove_connection_by_id(conn_id).await;
@@ -413,7 +346,7 @@ impl<Async: FutureForm, Conn, WireMsg: Encode + Decode> RunManager<Conn, WireMsg
             let n = tasks_guard.len();
             if n > 0 {
                 tracing::debug!(count = n, "aborting connection_loop tasks");
-                for (_, _, handle, _) in tasks_guard.iter() {
+                for (_, handle, _) in tasks_guard.iter() {
                     handle.abort();
                 }
                 tasks_guard.clear();

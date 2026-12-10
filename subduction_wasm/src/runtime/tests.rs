@@ -48,7 +48,7 @@ async fn close_deadline_aborts_and_joins_tasks_and_has_a_cached_error() {
         }
         .boxed_local(),
     );
-    runtime.close(|| {}, async {}.boxed_local(), Duration::from_millis(1));
+    runtime.close(|| {}, Duration::from_millis(1));
     let first = runtime.closed().await.unwrap_err();
     assert!(dropped.get());
     assert!(runtime.0.spawner.tasks().handles.is_empty());
@@ -84,7 +84,7 @@ async fn graceful_close_drains_descendants_spawned_during_shutdown() {
         }
         .boxed_local(),
     );
-    runtime.close(|| {}, async {}.boxed_local(), Duration::from_secs(1));
+    runtime.close(|| {}, Duration::from_secs(1));
     send.send(()).unwrap();
     runtime.closed().await.unwrap();
     assert!(completed.get());
@@ -100,7 +100,7 @@ async fn every_transport_is_disconnected_even_when_one_throws_or_rejects() {
     for t in [&a, &b, &c] {
         runtime.own(t.clone()).disarm_cleanup();
     }
-    runtime.close(|| {}, async {}.boxed_local(), Duration::from_secs(1));
+    runtime.close(|| {}, Duration::from_secs(1));
     assert!(runtime.closed().await.is_err());
     assert!(runtime.0.transports.borrow().is_empty());
     for t in [&a, &b, &c] {
@@ -120,7 +120,7 @@ async fn dropping_a_duplicate_lease_leaves_the_original_guard_armed() {
     drop(original);
     managed.disconnect().await.unwrap();
     assert_eq!(calls(&t), 1.0);
-    runtime.close(|| {}, async {}.boxed_local(), Duration::from_secs(1));
+    runtime.close(|| {}, Duration::from_secs(1));
     runtime.closed().await.unwrap();
 }
 
@@ -139,7 +139,7 @@ async fn disconnect_is_shared_with_close_and_does_not_run_twice() {
         }
         .boxed_local(),
     );
-    runtime.close(|| {}, async {}.boxed_local(), Duration::from_secs(1));
+    runtime.close(|| {}, Duration::from_secs(1));
     managed.disconnect().await.unwrap();
     runtime.closed().await.unwrap();
     assert_eq!(calls(&t), 1.0);
@@ -152,7 +152,7 @@ async fn hanging_disconnect_is_bounded_and_other_transports_still_close() {
     let ok = transport("ok");
     runtime.own(hung.clone()).disarm_cleanup();
     runtime.own(ok.clone()).disarm_cleanup();
-    runtime.close(|| {}, async {}.boxed_local(), Duration::from_millis(1));
+    runtime.close(|| {}, Duration::from_millis(1));
     let error = runtime.closed().await.unwrap_err();
     assert_eq!(
         error.unchecked_ref::<js_sys::Error>().name(),

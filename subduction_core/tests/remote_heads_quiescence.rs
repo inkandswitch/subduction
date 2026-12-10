@@ -277,7 +277,6 @@ async fn changed_heads_still_notify() -> TestResult {
 #[derive(Debug, Clone, Copy)]
 enum Disconnect {
     FromPeer,
-    All,
     Connection,
 }
 
@@ -306,7 +305,6 @@ async fn reported_again_after(how: Disconnect, doc: SedimentreeId) -> TestResult
         Disconnect::FromPeer => {
             a.disconnect_from_peer(&peer_id(6)).await?;
         }
-        Disconnect::All => a.disconnect_all().await?,
         Disconnect::Connection => {
             a.disconnect(&a_side).await?;
         }
@@ -326,11 +324,6 @@ async fn reported_again_after(how: Disconnect, doc: SedimentreeId) -> TestResult
 #[tokio::test]
 async fn disconnect_from_peer_clears_filter_state() -> TestResult {
     reported_again_after(Disconnect::FromPeer, SedimentreeId::new([3u8; 32])).await
-}
-
-#[tokio::test]
-async fn disconnect_all_clears_filter_state() -> TestResult {
-    reported_again_after(Disconnect::All, SedimentreeId::new([4u8; 32])).await
 }
 
 #[tokio::test]

@@ -285,16 +285,7 @@ impl Node {
     }
     fn start_close(&self) {
         self.ephemeral_task.abort();
-        let core = self.core.clone();
-        let shutdown_core = core.clone();
-        self.runtime.close(
-            move || shutdown_core.shutdown(),
-            async move {
-                drop(core.disconnect_all().await);
-            }
-            .boxed_local(),
-            CLOSE_TIMEOUT,
-        );
+        self.runtime.close(|| self.core.shutdown(), CLOSE_TIMEOUT);
     }
     /// Start bounded shutdown immediately, sharing its completion across callers.
     pub fn close(&self) -> js_sys::Promise {
@@ -489,12 +480,6 @@ impl Node {
                 lease_b.disarm_cleanup();
                 Ok(())
             }))
-            .await
-    }
-    /// Disconnect every peer without closing the node.
-    pub async fn disconnect_all(&self) -> Result<(), JsValue> {
-        self.runtime
-            .run::<_, WasmDisconnectionError>(async { Ok(self.core.disconnect_all().await?) })
             .await
     }
     /// Disconnect all connections to a peer.
