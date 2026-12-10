@@ -98,7 +98,6 @@ export class Subduction {
     connectTransport(transport: Transport, audience: TransportAudience): Promise<PeerId>;
     acceptTransport(transport: Transport, audience: TransportAudience): Promise<PeerId>;
     static link(a: Subduction, b: Subduction): Promise<void>;
-    disconnectAll(): Promise<void>;
     disconnectFromPeer(peer: PeerId): Promise<boolean>;
     publishEphemeral(topic: Topic, payload: Uint8Array): Promise<void>;
     subscribeEphemeral(topics: readonly Topic[]): Promise<void>;

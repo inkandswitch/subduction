@@ -147,13 +147,13 @@ pub trait Handler<Async: FutureForm, Conn: Clone> {
     ///
     /// Fires exactly once per departure, whether the listen loop removed a
     /// failed connection or the application called [`disconnect`],
-    /// [`disconnect_from_peer`], or [`disconnect_all`]; not while another
+    /// [`disconnect_from_peer`], or [`shutdown`]; not while another
     /// connection to the peer is live. May fire for a peer whose handshake
     /// was rolled back before any message was seen, so implementations
     /// should tolerate unknown peers.
     ///
     /// [`disconnect`]: crate::subduction::Subduction::disconnect
     /// [`disconnect_from_peer`]: crate::subduction::Subduction::disconnect_from_peer
-    /// [`disconnect_all`]: crate::subduction::Subduction::disconnect_all
+    /// [`shutdown`]: crate::subduction::Subduction::shutdown
     fn on_peer_disconnect(&self, peer: PeerId) -> Async::Future<'_, ()>;
 }

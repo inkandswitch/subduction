@@ -15,7 +15,7 @@ use futures::{FutureExt, future::BoxFuture};
 
 use subduction_core::{
     authenticated::Authenticated,
-    connection::{Connection, Reconnect, message::SyncMessage},
+    connection::{Connection, message::SyncMessage},
     handshake::{self, AuthenticateError, audience::Audience},
     timestamp::TimestampSeconds,
     transport::Transport,
@@ -35,47 +35,37 @@ pub enum ClientConnectError {
     Handshake(#[from] AuthenticateError<WebSocketHandshakeError>),
 }
 
-/// A Tokio-flavoured [`WebSocket`] client implementation.
+/// A single authenticated Tokio [`WebSocket`] session. To connect again,
+/// construct a fresh client and drive its returned tasks.
 #[derive(Debug, Clone)]
-pub struct TokioWebSocketClient<R: Signer<Sendable> + Clone> {
+pub struct TokioWebSocketClient {
     address: Uri,
-    signer: R,
-    audience: Audience,
     socket: WebSocket<ConnectStream, Sendable>,
-    /// Carried across reconnects via [`Reconnect`]. Defaults to
-    /// [`KeepAlive::balanced`]; use [`Self::with_keepalive`] to
-    /// override.
-    keepalive: KeepAlive,
 }
 
-impl<R: Signer<Sendable> + Clone + Send + Sync> TokioWebSocketClient<R> {
+impl TokioWebSocketClient {
     /// Create a new [`TokioWebSocketClient`] connection with
     /// [`KeepAlive::balanced`] settings.
     ///
     /// Performs the handshake protocol to authenticate both sides and
-    /// spawns a keepalive task that pings the server every 30 s. The
-    /// `keepalive_task` element of the returned tuple must be spawned
-    /// for the keepalive to fire.
+    /// returns listener, sender, and keepalive tasks for the caller to drive.
     ///
     /// # Errors
     ///
     /// Returns an error if the connection could not be established or handshake fails.
-    pub async fn new<'a>(
+    pub async fn new(
         address: Uri,
-        signer: R,
+        signer: impl Signer<Sendable>,
         audience: Audience,
     ) -> Result<
         (
             Authenticated<Self, Sendable>,
-            ListenerTask<'a>,
-            SenderTask<'a>,
+            ListenerTask<'static>,
+            SenderTask<'static>,
             KeepAliveTask<Sendable>,
         ),
         ClientConnectError,
-    >
-    where
-        R: 'a,
-    {
+    > {
         Self::with_options(
             address,
             signer,
@@ -92,23 +82,20 @@ impl<R: Signer<Sendable> + Clone + Send + Sync> TokioWebSocketClient<R> {
     /// # Errors
     ///
     /// Returns an error if the connection could not be established or handshake fails.
-    pub async fn with_max_message_size<'a>(
+    pub async fn with_max_message_size(
         address: Uri,
-        signer: R,
+        signer: impl Signer<Sendable>,
         audience: Audience,
         max_message_size: usize,
     ) -> Result<
         (
             Authenticated<Self, Sendable>,
-            ListenerTask<'a>,
-            SenderTask<'a>,
+            ListenerTask<'static>,
+            SenderTask<'static>,
             KeepAliveTask<Sendable>,
         ),
         ClientConnectError,
-    >
-    where
-        R: 'a,
-    {
+    > {
         Self::with_options(
             address,
             signer,
@@ -125,23 +112,20 @@ impl<R: Signer<Sendable> + Clone + Send + Sync> TokioWebSocketClient<R> {
     /// # Errors
     ///
     /// Returns an error if the connection could not be established or handshake fails.
-    pub async fn with_keepalive<'a>(
+    pub async fn with_keepalive(
         address: Uri,
-        signer: R,
+        signer: impl Signer<Sendable>,
         audience: Audience,
         keepalive: KeepAlive,
     ) -> Result<
         (
             Authenticated<Self, Sendable>,
-            ListenerTask<'a>,
-            SenderTask<'a>,
+            ListenerTask<'static>,
+            SenderTask<'static>,
             KeepAliveTask<Sendable>,
         ),
         ClientConnectError,
-    >
-    where
-        R: 'a,
-    {
+    > {
         Self::with_options(
             address,
             signer,
@@ -157,24 +141,21 @@ impl<R: Signer<Sendable> + Clone + Send + Sync> TokioWebSocketClient<R> {
     /// # Errors
     ///
     /// Returns an error if the connection could not be established or handshake fails.
-    pub async fn with_options<'a>(
+    pub async fn with_options(
         address: Uri,
-        signer: R,
+        signer: impl Signer<Sendable>,
         audience: Audience,
         max_message_size: usize,
         keepalive: KeepAlive,
     ) -> Result<
         (
             Authenticated<Self, Sendable>,
-            ListenerTask<'a>,
-            SenderTask<'a>,
+            ListenerTask<'static>,
+            SenderTask<'static>,
             KeepAliveTask<Sendable>,
         ),
         ClientConnectError,
-    >
-    where
-        R: 'a,
-    {
+    > {
         tracing::info!(addr = %address, keepalive = true, "connecting to WebSocket server");
         let mut ws_config = WebSocketConfig::default();
         ws_config.max_message_size = Some(max_message_size);
@@ -207,18 +188,10 @@ impl<R: Signer<Sendable> + Clone + Send + Sync> TokioWebSocketClient<R> {
         let server_id = authenticated.peer_id();
         tracing::info!(peer = %server_id, "handshake complete: connected");
 
-        let socket = authenticated.inner().clone();
-        let listener_socket = socket.clone();
+        let listener_socket = authenticated.inner().clone();
         let listener = ListenerTask::new(async move { listener_socket.listen().await }.boxed());
         let sender = SenderTask::new(sender_fut);
-
-        let authenticated_client = authenticated.map(|_socket| TokioWebSocketClient {
-            address,
-            signer,
-            audience,
-            socket,
-            keepalive,
-        });
+        let authenticated_client = authenticated.map(|socket| Self { address, socket });
 
         Ok((authenticated_client, listener, sender, keepalive_task))
     }
@@ -235,7 +208,7 @@ impl<R: Signer<Sendable> + Clone + Send + Sync> TokioWebSocketClient<R> {
     }
 }
 
-impl<R: Signer<Sendable> + Clone + Send + Sync> Transport<Sendable> for TokioWebSocketClient<R> {
+impl Transport<Sendable> for TokioWebSocketClient {
     type SendError = SendError;
     type RecvError = RecvError;
     type DisconnectionError = DisconnectionError;
@@ -259,14 +232,9 @@ impl<R: Signer<Sendable> + Clone + Send + Sync> Transport<Sendable> for TokioWeb
     }
 }
 
-/// Bridging impl: delegates to [`Transport`] with encode/decode so that
-/// [`Reconnect`] (which requires `Connection`) is satisfied. Downstream
-/// code should prefer [`MessageTransport`] for new integrations.
-///
-/// [`MessageTransport`]: subduction_core::transport::message::MessageTransport
-impl<R: Signer<Sendable> + Clone + Send + Sync> Connection<Sendable, SyncMessage>
-    for TokioWebSocketClient<R>
-{
+/// Typed sync messages over the byte transport. For other message types,
+/// wrap the client in a [`MessageTransport`](subduction_core::transport::message::MessageTransport).
+impl Connection<Sendable, SyncMessage> for TokioWebSocketClient {
     type SendError = SendError;
     type RecvError = RecvError;
     type DisconnectionError = DisconnectionError;
@@ -299,85 +267,7 @@ impl<R: Signer<Sendable> + Clone + Send + Sync> Connection<Sendable, SyncMessage
     }
 }
 
-impl<R: 'static + Signer<Sendable> + Clone + Send + Sync> Reconnect<Sendable, SyncMessage>
-    for TokioWebSocketClient<R>
-{
-    type ReconnectionError = ClientConnectError;
-
-    fn reconnect(&mut self) -> BoxFuture<'_, Result<(), Self::ReconnectionError>> {
-        async move {
-            // Build the new connection first so a failure leaves the
-            // old one intact.
-            let (authenticated, listener, sender, keepalive_task) =
-                TokioWebSocketClient::<R>::with_options(
-                    self.address.clone(),
-                    self.signer.clone(),
-                    self.audience,
-                    DEFAULT_MAX_MESSAGE_SIZE,
-                    self.keepalive,
-                )
-                .await?;
-
-            if let Err(error) = Transport::<Sendable>::disconnect(&self.socket).await {
-                tracing::warn!(%error, "old WebSocket disconnect failed after cancellation");
-            }
-
-            // Extract the inner client from the Authenticated wrapper
-            *self = authenticated.into_inner();
-            tokio::spawn(async move {
-                if let Err(e) = listener.await {
-                    tracing::info!(error = ?e, "WebSocket client listener disconnected after reconnect");
-                }
-            });
-            tokio::spawn(async move {
-                if let Err(e) = sender.await {
-                    tracing::info!(error = ?e, "WebSocket client sender disconnected after reconnect");
-                }
-            });
-            tokio::spawn(async move {
-                let outcome = keepalive_task.await;
-                tracing::debug!(
-                    ?outcome,
-                    "WebSocket client keepalive exited after reconnect"
-                );
-            });
-
-            Ok(())
-        }
-        .boxed()
-    }
-
-    fn should_retry(&self, error: &Self::ReconnectionError) -> bool {
-        match error {
-            // Network errors are generally retryable
-            ClientConnectError::WebSocket(_) => true,
-
-            // Handshake errors depend on the specific type
-            ClientConnectError::Handshake(auth_err) => match auth_err {
-                // Transport errors - check the underlying WebSocket error
-                AuthenticateError::Transport(ws_err) => match ws_err {
-                    WebSocketHandshakeError::WebSocket(_)
-                    | WebSocketHandshakeError::ConnectionClosed => true,
-                    WebSocketHandshakeError::UnexpectedMessageType(_) => false,
-                },
-
-                // Connection closed during handshake - retry
-                AuthenticateError::ConnectionClosed => true,
-
-                // Protocol violations or explicit rejection - don't retry
-                AuthenticateError::Decode(_)
-                | AuthenticateError::Handshake(_)
-                | AuthenticateError::Rejected { .. }
-                | AuthenticateError::UnexpectedMessage
-                | AuthenticateError::ReflectedChallenge
-                | AuthenticateError::ReflectionAttack
-                | AuthenticateError::SimultaneousOpenPeerMismatch => false,
-            },
-        }
-    }
-}
-
-impl<R: Signer<Sendable> + Clone + Send + Sync> PartialEq for TokioWebSocketClient<R> {
+impl PartialEq for TokioWebSocketClient {
     fn eq(&self, other: &Self) -> bool {
         self.address == other.address && self.socket.peer_id() == other.socket.peer_id()
     }

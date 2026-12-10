@@ -227,12 +227,7 @@ impl Runtime {
         }
     }
     /// Starts shutdown synchronously; the supervisor outlives every waiter.
-    pub(crate) fn close(
-        &self,
-        shutdown: impl FnOnce() + 'static,
-        cleanup: LocalBoxFuture<'static, ()>,
-        timeout: Duration,
-    ) {
+    pub(crate) fn close(&self, shutdown: impl FnOnce(), timeout: Duration) {
         if self.0.closing.replace(true) {
             return;
         }
@@ -245,7 +240,6 @@ impl Runtime {
         for transport in transports {
             drop(transport.start_disconnect());
         }
-        self.0.spawner.spawn(cleanup);
         let runtime = self.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let timed_out = JsTimeout
