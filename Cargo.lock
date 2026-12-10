@@ -5083,6 +5083,7 @@ dependencies = [
  "reqwest 0.13.5",
  "sedimentree_core",
  "sedimentree_fs_storage",
+ "socket2",
  "subduction_core",
  "subduction_crypto",
  "subduction_ephemeral",

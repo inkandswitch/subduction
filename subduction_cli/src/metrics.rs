@@ -6,7 +6,6 @@
 use axum::{Router, routing::get};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use std::net::SocketAddr;
-use tokio::net::TcpListener;
 
 // Histogram buckets must be configured, or `metrics-exporter-prometheus`
 // renders histograms as summaries (quantile series, no `_bucket`), which the
@@ -186,7 +185,7 @@ pub fn init_metrics() -> PrometheusHandle {
 /// # Errors
 ///
 /// Returns an error if the server fails to bind to the address.
-pub async fn start_metrics_server(addr: SocketAddr, handle: PrometheusHandle) -> eyre::Result<()> {
+pub fn start_metrics_server(addr: SocketAddr, handle: PrometheusHandle) -> eyre::Result<()> {
     let app = Router::new().route(
         "/metrics",
         get(move || {
@@ -195,8 +194,8 @@ pub async fn start_metrics_server(addr: SocketAddr, handle: PrometheusHandle) ->
         }),
     );
 
-    let listener = TcpListener::bind(addr).await?;
-    tracing::info!(addr = %addr, "Metrics server listening");
+    let listener = crate::listen::bind(addr)?;
+    tracing::info!(addr = %listener.local_addr()?, "Metrics server listening");
 
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {

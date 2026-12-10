@@ -3,7 +3,7 @@
 mod request_detection;
 
 use std::{
-    net::SocketAddr,
+    net::{Ipv6Addr, SocketAddr},
     path::PathBuf,
     sync::{
         Arc,
@@ -94,8 +94,11 @@ type CliSubduction<H> =
 #[derive(Debug, clap::Parser)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct ServerArgs {
-    /// Socket address to bind to
-    #[arg(short, long, default_value = "0.0.0.0:8080")]
+    /// Socket address to bind to.
+    ///
+    /// `[::]` listens on IPv6 and IPv4 alike, or on IPv4 only (`0.0.0.0`)
+    /// when the host has no IPv6.
+    #[arg(short, long, default_value = "[::]:8080")]
     pub(crate) socket: String,
 
     /// Data directory for filesystem storage
@@ -142,9 +145,14 @@ pub(crate) struct ServerArgs {
     #[arg(long = "max-frame-size", value_name = "MAX_FRAME_SIZE")]
     pub(crate) max_frame_size_override: Option<usize>,
 
-    /// Metrics server port (Prometheus endpoint)
+    /// Metrics server port (Prometheus endpoint), on all interfaces (`[::]`)
     #[arg(long, default_value = "9090")]
     pub(crate) metrics_port: u16,
+
+    /// Metrics server address, e.g. `127.0.0.1:9090` to keep it local.
+    /// Overrides --metrics-port.
+    #[arg(long, value_name = "ADDR", conflicts_with = "metrics_port")]
+    pub(crate) metrics_addr: Option<SocketAddr>,
 
     /// Enable the Prometheus metrics server
     #[arg(long, default_value_t = false)]
@@ -381,6 +389,16 @@ async fn run_open(args: ServerArgs, token: CancellationToken) -> Result<()> {
     .await
 }
 
+/// Start the Prometheus endpoint and publish build info.
+fn start_metrics(args: &ServerArgs) -> Result<()> {
+    let addr = args
+        .metrics_addr
+        .unwrap_or_else(|| (Ipv6Addr::UNSPECIFIED, args.metrics_port).into());
+    metrics::start_metrics_server(addr, metrics::init_metrics())?;
+    subduction_core::metrics::set_build_info(env!("CARGO_PKG_VERSION"), env!("SUBDUCTION_GIT_SHA"));
+    Ok(())
+}
+
 /// Common setup shared by [`run_with_keyhive`] and [`run_open`]: parses
 /// addresses, starts the metrics endpoint and refresh task, opens redb
 /// storage, and derives the signing identity.
@@ -405,15 +423,8 @@ impl SetupCommon {
             .clone()
             .unwrap_or_else(|| PathBuf::from("./data"));
 
-        // Initialize and start metrics server if enabled
         if args.metrics {
-            let metrics_handle = metrics::init_metrics();
-            let metrics_addr: SocketAddr = ([0, 0, 0, 0], args.metrics_port).into();
-            metrics::start_metrics_server(metrics_addr, metrics_handle).await?;
-            subduction_core::metrics::set_build_info(
-                env!("CARGO_PKG_VERSION"),
-                env!("SUBDUCTION_GIT_SHA"),
-            );
+            start_metrics(args)?;
         }
 
         tracing::info!(dir = ?data_dir, "Initializing redb storage");
@@ -423,8 +434,7 @@ impl SetupCommon {
         // handle (Arc-cheap clone); queries run as MVCC read txns concurrent
         // with the live writer.
         if let Some(admin_addr) = args.admin_addr {
-            crate::admin::start_admin_server(admin_addr, redb_storage.clone(), token.clone())
-                .await?;
+            crate::admin::start_admin_server(admin_addr, redb_storage.clone(), token.clone())?;
         }
 
         let storage = MetricsStorage::new(redb_storage);
@@ -630,7 +640,7 @@ where
     );
 
     // Bind the TCP listener
-    let tcp_listener = TcpListener::bind(addr).await?;
+    let tcp_listener = crate::listen::bind(addr)?;
     let assigned_address = tcp_listener.local_addr()?;
 
     let ws_enabled = args.websocket;

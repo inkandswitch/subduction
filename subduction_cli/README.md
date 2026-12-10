@@ -57,6 +57,10 @@ subduction_cli server --socket 0.0.0.0:8080 --ephemeral-key
 
 </details>
 
+### Using Docker or Podman
+
+See [Container Image](#container-image).
+
 ### Using Cargo
 
 ```bash
@@ -96,6 +100,8 @@ python3 -c "import secrets; print(secrets.token_hex(32))"
 
 These are mutually exclusive. Exactly one must be provided.
 
+Add `--create-key-file` to `--key-file` to generate the file on first start: 32 random raw bytes, mode `0400`, with missing parent directories created. If the file already exists, the server loads it and never replaces it, so the peer ID stays the same across restarts. The container image uses this.
+
 `--key-file` is recommended for production. The file must contain either:
 - 64 hex characters (with optional trailing newline), or
 - Exactly 32 raw bytes
@@ -126,7 +132,7 @@ subduction_cli server --socket 0.0.0.0:8080 --key-file ./key
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-s, --socket <ADDR>` | `0.0.0.0:8080` | Socket address to bind to |
+| `-s, --socket <ADDR>` | `[::]:8080` | Socket address to bind to. `[::]` accepts IPv6 and IPv4; on a host without IPv6 it falls back to `0.0.0.0` |
 | `-d, --data-dir <PATH>` | `./data` | Data directory for filesystem storage |
 | `-t, --timeout <SECS>` | `5` | Request timeout in seconds |
 | `--handshake-max-drift <SECS>` | `600` | Maximum clock drift allowed during handshake |
@@ -169,7 +175,8 @@ By default, iroh routes traffic through [iroh's public relay infrastructure](htt
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--metrics` | disabled | Enable the Prometheus metrics server |
-| `--metrics-port <PORT>` | `9090` | Port for Prometheus metrics endpoint |
+| `--metrics-port <PORT>` | `9090` | Port for Prometheus metrics endpoint, on all interfaces (`[::]`) |
+| `--metrics-addr <ADDR>` | | Address for the metrics endpoint, e.g. `127.0.0.1:9090`. Overrides `--metrics-port` |
 | `--metrics-refresh-interval <SECS>` | `60` | Interval for refreshing storage metrics |
 
 #### Other Options
@@ -353,6 +360,135 @@ services.caddy = {
 Caddy automatically handles WebSocket upgrades and TLS certificates.
 
 </details>
+
+## Container Image
+
+If you don't use Nix, you can run the server from `ghcr.io/inkandswitch/subduction`. It is built with Nix from this repository for amd64 and arm64, and is tagged with the `subduction_cli` version (e.g. `:0.23.0`) and `latest`. The image contains only the server: TLS, metrics collection, and log shipping are up to you.
+
+### Quick Start
+
+```bash
+docker run -d --name subduction \
+  --restart unless-stopped \
+  -p 8080:8080 \
+  -v subduction-data:/data \
+  ghcr.io/inkandswitch/subduction:latest \
+  --service-name sync.example.com
+```
+
+On first start the server generates a signing key and logs its peer ID:
+
+```bash
+docker logs subduction | grep 'Peer ID'
+```
+
+The server speaks WebSocket and HTTP long-poll on `:8080` without TLS. For anything beyond local testing, put it behind a TLS proxy, as in the Compose example below.
+
+> [!IMPORTANT]
+> Keep `/data` on a persistent volume. It holds the synced data _and_ the signing-key seed (`/data/key-seed`). If the volume is lost, the server comes back with a new peer ID, and peers that knew the old one won't recognise it.
+
+### With TLS: Docker Compose and Caddy
+
+[Caddy](https://caddyserver.com) obtains a Let's Encrypt certificate and proxies WebSocket traffic to Subduction. Point your domain's DNS at the host first, and open ports 80 and 443.
+
+`compose.yml`:
+
+```yaml
+services:
+  subduction:
+    image: ghcr.io/inkandswitch/subduction:latest
+    command: ["--service-name", "sync.example.com"]
+    restart: unless-stopped
+    volumes:
+      - subduction-data:/data
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  caddy-config:
+  caddy-data:
+  subduction-data:
+```
+
+`Caddyfile`:
+
+```caddyfile
+{
+	key_type p384
+}
+
+sync.example.com {
+	reverse_proxy subduction:8080 {
+		flush_interval -1
+		stream_close_delay 5m
+	}
+}
+```
+
+Then run `docker compose up -d`.
+
+- `key_type p384` issues a P-384 certificate instead of Caddy's default P-256, which the December 2026 NSA guidance on post-quantum migration flags. Current Caddy releases already prefer post-quantum key exchange (X25519MLKEM768).
+- `flush_interval -1` streams WebSocket frames without buffering.
+- `stream_close_delay 5m` keeps open WebSocket connections alive across Caddy config reloads.
+
+### Configuration
+
+Arguments after the image name, or in Compose's `command:`, are appended to `subduction_cli server`. For the full list:
+
+```bash
+docker run --rm ghcr.io/inkandswitch/subduction:latest --help
+```
+
+The image sets these:
+
+| Setting    | Image default                                          | Change with                                  |
+|------------|--------------------------------------------------------|----------------------------------------------|
+| Listen on  | `[::]:8080` (`0.0.0.0:8080` if the host has no IPv6)   | `--socket`                                   |
+| Data dir   | `/data`                                                | Mount a volume there                         |
+| Key seed   | `/data/key-seed`, generated if missing                 | Mount your own 32-byte seed file there       |
+| Log format | `json` (the CLI's own default is `text`)               | `SUBDUCTION_LOG_FORMAT`, or `--log-format`   |
+| Log level  | `info`                                                 | `RUST_LOG`                                   |
+
+Common flags:
+
+| Flag                             | Purpose                                                                    |
+|----------------------------------|----------------------------------------------------------------------------|
+| `--service-name <host>`          | Name clients connect by without knowing the peer ID, e.g. `sync.example.com` (no `wss://`). It defaults to the socket address, so always set it |
+| `--auth keyhive` / `--auth open` | Keyhive access control (the default), or allow all peers (testing only)    |
+| `--metrics`                      | Serve Prometheus metrics at `:9090/metrics`; publish the port to scrape them |
+| `--max-message-size <bytes>`     | Largest accepted message (default 50 MiB)                                  |
+| `--ws-peer <url>`                | Sync with another Subduction server; repeatable                            |
+
+The image has no shell. For other subcommands, override the entrypoint, e.g. `docker run --rm --entrypoint subduction_cli ghcr.io/inkandswitch/subduction:latest --help`.
+
+The container runs as uid `65532`, not as root. If you bind-mount a host directory instead of using a named volume, make it writable by that uid: `chown 65532:65532 /path/to/data`.
+
+### Upgrading and Backups
+
+- _Upgrade:_ `docker compose pull && docker compose up -d`. Data and key carry over on the volume. Pin a version tag (e.g. `:0.23.0`) instead of `latest` to choose when to upgrade.
+- _Back up_ the whole `subduction-data` volume. The key seed is 32 raw bytes, the same format as `head -c 32 /dev/urandom`, so a server can move between a container and a NixOS host by copying `/data/key-seed`.
+
+### Building the Image Yourself
+
+With Nix, on Linux:
+
+```bash
+nix build .#docker-image
+docker load < result      # or: podman load < result
+scripts/docker-smoke-test.sh ghcr.io/inkandswitch/subduction:0.23.0
+```
+
+The loaded image is tagged with the `subduction_cli` version, not `latest`. CI adds `latest` when it publishes a release.
 
 ## Monitoring
 
