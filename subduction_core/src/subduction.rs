@@ -61,12 +61,14 @@ pub mod listener_future;
 pub mod per_peer_sync;
 pub mod request;
 
+pub mod dial;
 pub mod dispatch_completion;
 pub(crate) mod ingest;
 #[cfg(test)]
 mod mutation;
 pub(crate) mod peers;
 mod snapshot;
+mod startup;
 mod watch_driver;
 pub use peers::{SendPushes, upstream_peers};
 use watch_driver::RoundOutcome;
@@ -89,7 +91,7 @@ use crate::{
         Effects, LocalEffects, SendableEffects, config::Config, policy::ConnectionDisallowed,
     },
     handler::Handler,
-    handshake::audience::DiscoveryId,
+    handshake::audience::{Audience, DiscoveryId},
     minimized_tree_store::MinimizedTreeStore,
     nonce_cache::NonceCache,
     peer::{counter::PeerCounter, id::PeerId},
@@ -111,6 +113,7 @@ use alloc::{collections::BTreeSet, string::ToString, sync::Arc, vec::Vec};
 use async_channel::{Sender, bounded};
 use async_lock::{Mutex, SemaphoreGuardArc};
 use core::{fmt::Debug, marker::PhantomData, time::Duration};
+use dial::{DialError, DialHandle, DialOptions, Dialer};
 use dispatch_completion::{DispatchCompletion, DispatchOutcome};
 use error::{
     AddConnectionError, IoError, ListenError, SendRequestedDataError, Unauthorized, WriteError,
@@ -170,6 +173,7 @@ pub struct Subduction<
 
     /// One registry shared read-only with handlers. Acquire before subscription bookkeeping.
     links: Arc<LinkRegistry<Conn, Async>>,
+    dials: Arc<dial::Registry>,
 
     /// Default per-call deadline for roundtrip calls (`BatchSyncRequest` →
     /// `BatchSyncResponse`) when a caller requests [`CallTimeout::Default`].
@@ -410,6 +414,7 @@ where
             depth_metric,
             minimized_tree_store,
             links: Arc::new(connections),
+            dials: Arc::default(),
             subscriptions,
             storage,
             nonce_tracker: Arc::new(nonce_cache),
@@ -541,11 +546,12 @@ where
     ///
     /// Drive the manager and listener futures to completion: the manager
     /// stops its readers, and the listener disconnects remaining transports
-    /// and joins outstanding handler dispatches. Runtime owners are
+    /// and waits for dial supervisors and handler dispatches. Runtime owners are
     /// responsible for joining any other tasks submitted to their spawner.
     /// Repeated calls are harmless.
     pub fn shutdown(&self) {
         self.links.seal();
+        self.dials.stop(None);
         self.storage.state.close();
         self.manager_channel.close();
         self.msg_queue.close();
@@ -563,7 +569,11 @@ where
         let Some(link) = self.links.current_link(conn).await else {
             return Ok(false);
         };
-        if self.unregister_link(&link, None).await.is_none() {
+        if self
+            .unregister_link(&link, None, dial::Removal::Explicit)
+            .await
+            .is_none()
+        {
             return Ok(false);
         }
         link.connection().disconnect().await.map(|()| true)
@@ -601,7 +611,7 @@ where
         &self,
         peer_id: &PeerId,
     ) -> Result<bool, Conn::DisconnectionError> {
-        let links = self.links.remove_peer(peer_id).await;
+        let links = self.links.remove_peer(peer_id, &self.dials).await;
         if links.is_empty() {
             return Ok(false);
         }
@@ -611,6 +621,32 @@ where
             result?;
         }
         Ok(true)
+    }
+
+    /// Admit an outbound logical connection and schedule its first attempt.
+    /// The node owns retries and cleanup even if the handle is dropped.
+    ///
+    /// # Errors
+    /// Returns an error if the node is closed or the options are invalid.
+    pub fn dial<D>(
+        self: &Arc<Self>,
+        dialer: D,
+        audience: Audience,
+        options: DialOptions,
+    ) -> Result<DialHandle, DialError>
+    where
+        D: Dialer<Async> + 'static,
+        Async: dial::DialTask<Self, D>,
+    {
+        let (handle, task) = Async::prepare_dial(self, dialer, audience, options)?;
+        self.spawner.spawn(task);
+        Ok(handle)
+    }
+
+    /// Number of outbound dials currently in a bounded startup or recovery window.
+    #[must_use]
+    pub fn pending_dial_windows(&self) -> usize {
+        self.dials.pending()
     }
 
     /// Add a connection to tracking.
@@ -636,12 +672,16 @@ where
         &self,
         conn: Authenticated<Conn, Async>,
     ) -> Result<bool, AddConnectionError<ConnectionDisallowed<Async, E>>> {
-        let Some((entry, reader)) = self.admit_connection(&conn).await? else {
+        let Some((entry, reader)) = self.admit_connection(&conn, None).await? else {
             return Ok(false);
         };
         if let Err(error) = self.handoff(&entry, reader).await {
-            self.unregister_link(&entry, Some(Async::disconnect_task(conn)))
-                .await;
+            self.unregister_link(
+                &entry,
+                Some(Async::disconnect_task(conn)),
+                dial::Removal::Rollback,
+            )
+            .await;
             return Err(error);
         }
         Ok(true)
@@ -650,6 +690,7 @@ where
     async fn admit_connection(
         &self,
         conn: &Authenticated<Conn, Async>,
+        dial: Option<Arc<dial::Session>>,
     ) -> Result<
         Option<links::ReaderHandoff<Conn, Async>>,
         AddConnectionError<ConnectionDisallowed<Async, E>>,
@@ -662,7 +703,7 @@ where
             .authorize_connect(peer_id)
             .await
             .map_err(AddConnectionError::ConnectionDisallowed)?;
-        let Some(admission) = self.links.begin_admission(conn).await? else {
+        let Some(admission) = self.links.begin_admission(conn, dial).await? else {
             return Ok(None);
         };
         if admission.is_first_for_peer() {
@@ -698,11 +739,33 @@ where
         {
             return Err(AddConnectionError::SendToClosedChannel);
         }
+        if let Some(ready) = self.handler.on_connection_ready(peer_id) {
+            ready.await;
+        }
         Ok(())
     }
 
+    // A stale rollback must not disconnect an equal transport's replacement.
+    async fn release_registration(&self, link: Arc<Link<Conn, Async>>) {
+        let peer = link.connection().peer_id();
+        if let Some((last, detached)) = self
+            .links
+            .remove_if_current(&peer, link.id(), dial::Removal::Rollback)
+            .await
+        {
+            futures::join!(self.finish_removal(peer, last, detached), async {
+                if let Err(error) = link.connection().disconnect().await {
+                    tracing::warn!(%error, "disconnect during rollback failed");
+                }
+            });
+        }
+    }
+
     async fn lost(&self, id: LinkId, peer: PeerId) -> Option<bool> {
-        let (last, link) = self.links.remove_if_current(&peer, id).await?;
+        let (last, link) = self
+            .links
+            .remove_if_current(&peer, id, dial::Removal::Unexpected)
+            .await?;
         // Only the winner of detachment owns the failed transport. Transfer
         // cleanup before the next await, including if the listener is cancelled.
         self.spawner
@@ -721,9 +784,10 @@ where
         &self,
         link: &Link<Conn, Async>,
         cleanup: Option<Async::Future<'static, ()>>,
+        why: dial::Removal,
     ) -> Option<bool> {
         let peer = link.connection().peer_id();
-        let (last, detached) = self.links.remove_if_current(&peer, link.id()).await?;
+        let (last, detached) = self.links.remove_if_current(&peer, link.id(), why).await?;
         // Transfer transport cleanup before another suspension point.
         if let Some(task) = cleanup {
             self.spawner.spawn(task);
@@ -2994,6 +3058,7 @@ where
         self.response_queue.close();
         self.connection_closed.close();
         let departed = self.drain_connections().await;
+        self.dials.drained().await;
         drop(done_tx);
 
         while let Ok(outcome) = done_rx.recv().await {
@@ -3243,6 +3308,7 @@ impl<
 > Drop for Subduction<'a, Async, E, Conn, Hdl, Metric>
 {
     fn drop(&mut self) {
+        self.dials.stop(None);
         self.storage.state.close();
         self.abort_manager_handle.abort();
         self.abort_listener_handle.abort();
@@ -3898,7 +3964,7 @@ mod tests {
         // Cancellation while waiting to register must not leave a
         // connection visible without its registration token.
         let claims = node.outgoing_subscriptions.lock().await;
-        let mut admission = Box::pin(node.admit_connection(&conn));
+        let mut admission = Box::pin(node.admit_connection(&conn, None));
         assert!(futures::poll!(&mut admission).is_pending());
         // A snapshot cannot interleave with first-link bookkeeping.
         let mut peers = Box::pin(node.connected_peer_ids());
@@ -3906,19 +3972,22 @@ mod tests {
         drop(admission);
         assert!(peers.await.is_empty());
         drop(claims);
-        let old = node.admit_connection(&conn).await?.ok_or("no entry")?;
-        assert!(node.admit_connection(&conn).await?.is_none());
+        let old = node
+            .admit_connection(&conn, None)
+            .await?
+            .ok_or("no entry")?;
+        assert!(node.admit_connection(&conn, None).await?.is_none());
         node.disconnect(&conn).await?;
         let replacement = node
-            .admit_connection(&conn)
+            .admit_connection(&conn, None)
             .await?
             .ok_or("no replacement")?;
         assert_ne!(old.0.id(), replacement.0.id());
         // Late reader loss and failed dispatches carry the old registration.
         assert_eq!(node.lost(old.0.id(), conn.peer_id()).await, None);
-        assert_eq!(node.unregister_link(&old.0, None).await, None);
+        node.release_registration(old.0).await;
         assert_eq!(node.connection_count(&conn.peer_id()).await, 1);
-        assert_eq!(node.unregister_link(&replacement.0, None).await, Some(true));
+        node.release_registration(replacement.0).await;
         assert_eq!(node.connection_count(&conn.peer_id()).await, 0);
         Ok(())
     }

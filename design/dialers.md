@@ -1,0 +1,52 @@
+# Managed outbound dialers
+
+A **dial** represents the node's intent to connect to an endpoint. It exists before a socket opens and survives loss of the socket when retries are enabled. A **link** is one authenticated registration to a peer. A new attempt opens a new transport; it does not reconnect a link in place. Dials use the same handshake and wire protocol as one-shot connections.
+
+## Requirements
+
+- **The node owns the connection.** A transport-specific dialer opens one wire per attempt. The node authenticates it, registers it, and owns retries and cancellation. Dropping the caller's handle does not stop this work.
+- **Pending work is visible even without a link.** For example, after a laptop wakes, the old socket may be gone and the next attempt may be waiting for Wi-Fi. Counting only live links or in-flight opens misses the time spent in backoff.
+- **The wait is bounded independently of retries.** A caller can give a dial time to connect at startup or recover after loss without waiting indefinitely for an offline peer. Expiring that budget does not cancel the dial.
+
+## Starting a dial
+
+[`Subduction::dial`](../subduction_core/src/subduction.rs) takes a dialer, an audience (a known peer or a service to discover), and options for that logical connection:
+
+```rust
+let handle = node.dial(dialer, audience, DialOptions {
+    retry: Some(BackoffPolicy::default()),
+    attempt_timeout: Duration::from_secs(5),
+    settle_after: Some(Duration::from_secs(15)),
+    ..Default::default()
+})?;
+```
+
+[`Dialer::connect`](../subduction_core/src/subduction/dial.rs) returns a future for one fresh byte transport or an open error. The wire type matches the node's `MessageTransport`. Callers with an already-authenticated connection use `add_connection` instead. Unlike [Tokio's `Connector`](../subduction_tokio/src/connector.rs), the core dialer does not perform the handshake.
+
+`dial` validates the options, admits the dial, and records any startup window **before returning**. Its return value means the node has scheduled the supervisor, not that the peer is connected. Invalid options or a closed node leave no pending work. `Local` and `Sendable` nodes use the same lifecycle with their own spawners and [clocks](../subduction_core/src/clock.rs).
+
+## Attempts and links
+
+The supervisor runs one attempt at a time. `attempt_timeout` covers opening the wire, authenticating the peer, and handing the registered link to the connection manager. Discovery pins the first successfully registered identity for subsequent attempts unless `rediscover_on_reconnect` is set.
+
+Each registration gets a fresh `LinkId`, reader, and request multiplexer in the [link registry](../subduction_core/src/subduction/links.rs). Registration order determines route preference. Responses and loss notifications carry the link ID, so a late reader cannot deliver a response to a replacement link or tear it down. Inbound and one-shot links use the same registry but have no dial to retry them.
+
+With no `retry` policy the node makes one attempt. With a policy, open errors, transport loss, and attempt timeouts lead to exponential backoff with jitter and a cap. An identity mismatch or incompatible handshake is terminal. `handle.retry_now()` ends a current backoff early; it neither interrupts an active attempt nor renews the window.
+
+## Startup and recovery windows
+
+`settle_after` bounds how long **this dial** counts as pending in a startup or recovery window. `None` means it never counts, regardless of its retry policy. The [window](../subduction_core/src/subduction/startup.rs) holds a guard against a monotonic deadline:
+
+- **Startup:** Admission acquires the guard synchronously, before the supervisor's first poll. It stays held across retryable failures and backoff while the window is open.
+- **Connection:** After reader handoff, the node confirms that the same link is still registered, marks the dial `Connected`, and releases the guard under the registry lock.
+- **Loss:** On unexpected loss of a confirmed link with retries enabled, the node arms recovery under that same lock. An observer cannot see the removal before the recovery window is accounted for. An explicit disconnect does not start recovery.
+- **Flapping:** A replacement that drops before `BackoffPolicy::healthy_after` reuses the original recovery deadline. A link that lasts at least that long resets backoff and gives the next loss a fresh budget.
+- **Expiry:** The supervisor polls the deadline independently of attempts and cleanup. On expiry it releases the guard without changing the retry schedule. Cancellation and terminal failure also release the guard.
+
+`pending_dial_windows()` counts held guards, not connected peers or documents. `handle.status()` reports the dial's state, current or last peer, last failure, and `blocks_lookup_settlement`; `changed(revision)` waits for an update. A dial can be in `Backoff` with that flag **false**. Core exposes this information but does not decide when a document lookup is settled. Ordinary watches follow registered links; neither an inbound listener nor waiting to discover an endpoint creates a dial window.
+
+## Cancellation and shutdown
+
+`handle.close().await` stops the dial and waits for the cleanup it owns. Dropping a pending open cancels its future; the opener is responsible for resources it has not handed over. Once the node owns the transport, it disconnects it on failure or cancellation. A registered attempt rolls back only its own link ID. The supervisor waits for disconnects it owns before retrying; the attempt timeout does not cut that cleanup short.
+
+`disconnect_from_peer` also stops dials bound to that identity, even in backoff; it leaves an unbound discovery dial alone. Node shutdown seals admission and stops all dials. The listener waits for admitted supervisors to finish during shutdown. The [lifecycle tests](../subduction_core/src/subduction/dial/tests.rs) exercise startup, loss, flapping, expiry, and shutdown with a scripted opener and a paused clock.

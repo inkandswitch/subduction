@@ -74,6 +74,21 @@ impl Spawn<Sendable> for TrackedTokioSpawn {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TimeoutTokio;
 
+impl subduction_core::clock::Clock<Sendable> for TimeoutTokio {
+    fn monotonic() -> Duration {
+        static ORIGIN: std::sync::OnceLock<tokio::time::Instant> = std::sync::OnceLock::new();
+        ORIGIN.get_or_init(tokio::time::Instant::now).elapsed()
+    }
+
+    fn wall_time() -> subduction_core::timestamp::TimestampSeconds {
+        subduction_core::timestamp::TimestampSeconds::now()
+    }
+
+    fn sleep(&self, duration: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(tokio::time::sleep(duration))
+    }
+}
+
 impl Timeout<Sendable> for TimeoutTokio {
     fn timeout<'a, T: 'a>(
         &'a self,

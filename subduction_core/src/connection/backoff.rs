@@ -29,15 +29,36 @@
 
 use core::time::Duration;
 
-/// Integer power for f64 (`no_std` compatible).
-///
-/// Computes `base^exp` for non-negative integer exponents.
-fn pow_f64(base: f64, exp: usize) -> f64 {
-    let mut result = 1.0;
-    for _ in 0..exp {
-        result *= base;
+/// Capped exponential backoff for a retrying connection. The first failure
+/// has index zero. Supply a jitter multiplier in [0, 1] (e.g. a uniform
+/// sample in [0.5, 1] for half jitter). The caller owns the retry policy.
+#[must_use]
+pub fn exponential_delay(initial: Duration, max: Duration, failures: u32, jitter: f64) -> Duration {
+    delay(initial, max, 2.0, failures as usize, jitter)
+}
+
+fn delay(
+    initial: Duration,
+    max: Duration,
+    mut factor: f64,
+    mut exponent: usize,
+    jitter: f64,
+) -> Duration {
+    // Exponentiation by squaring in no_std. Cap the nominal delay before
+    // converting to Duration: even an indefinitely retrying peer cannot overflow.
+    let mut seconds = initial.as_secs_f64();
+    if initial.is_zero() {
+        return Duration::ZERO;
     }
-    result
+    while exponent != 0 {
+        if exponent & 1 != 0 {
+            seconds *= factor;
+        }
+        exponent >>= 1;
+        factor *= factor;
+    }
+    let seconds = seconds.min(max.as_secs_f64()) * jitter;
+    Duration::try_from_secs_f64(seconds).unwrap_or(max).min(max)
 }
 
 /// Exponential backoff with jitter.
@@ -78,16 +99,15 @@ impl Backoff {
     /// The delay is calculated as: `min(base * factor^attempt, max) * jitter_factor`
     ///
     /// Where `jitter_factor` is in the range `[1 - jitter, 1 + jitter]`.
+    /// The final delay, including jitter, is capped at the configured maximum.
     #[must_use]
     pub fn next_delay(&mut self) -> Duration {
-        let multiplier = pow_f64(self.factor, self.attempt);
-        let delay = self.base.mul_f64(multiplier);
-        let delay = delay.min(self.max);
-        self.attempt += 1;
+        let attempt = self.attempt;
+        self.attempt = self.attempt.saturating_add(1);
 
         // Apply jitter: delay * (1 - jitter + pseudo_random * 2 * jitter)
         let jitter_factor = 1.0 - self.jitter + (self.pseudo_random() * 2.0 * self.jitter);
-        delay.mul_f64(jitter_factor)
+        delay(self.base, self.max, self.factor, attempt, jitter_factor)
     }
 
     /// Reset the attempt counter to zero.
@@ -135,6 +155,25 @@ impl Default for Backoff {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jitter_samples_and_long_outages_are_bounded() {
+        let initial = Duration::from_secs(2);
+        let cap = Duration::from_secs(30);
+        assert_eq!(
+            exponential_delay(initial, cap, 0, 0.5),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            exponential_delay(initial, cap, 2, 1.0),
+            Duration::from_secs(8)
+        );
+        assert_eq!(exponential_delay(initial, cap, u32::MAX, 0.5), cap / 2);
+        assert_eq!(
+            exponential_delay(initial, Duration::MAX, u32::MAX, 1.0),
+            Duration::MAX
+        );
+    }
 
     #[test]
     fn delays_increase_exponentially() {
