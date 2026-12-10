@@ -298,7 +298,7 @@ in {
         }
       ];
 
-      systemd.user.services = lib.mkIf pkgs.stdenv.isLinux (
+      systemd.user.services = lib.mkIf pkgs.stdenv.hostPlatform.isLinux (
         lib.optionalAttrs cfg.server.enable {
           subduction = {
             Unit = {
@@ -321,7 +321,7 @@ in {
         }
       );
 
-      launchd.agents = lib.mkIf pkgs.stdenv.isDarwin (
+      launchd.agents = lib.mkIf pkgs.stdenv.hostPlatform.isDarwin (
         lib.optionalAttrs cfg.server.enable {
           subduction = {
             enable = true;
