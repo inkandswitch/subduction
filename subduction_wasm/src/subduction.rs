@@ -56,7 +56,6 @@ use subduction_core::{
     handler::sync::SyncHandler,
     handshake::audience::DiscoveryId,
     minimized_tree_store::memory::MemoryMinimizedTreeStore,
-    multiplexer::DEFAULT_ROUNDTRIP_TIMEOUT,
     nonce_cache::NonceCache,
     peer::{counter::PeerCounter, id::PeerId},
     spawn::Spawn,
@@ -65,7 +64,7 @@ use subduction_core::{
         per_peer_sync::{PeerSyncEntry, PerPeerSync},
         request::FragmentRequested,
     },
-    timeout::call::CallTimeout,
+    timeout::call::{CallTimeout, DEFAULT_ROUNDTRIP_TIMEOUT},
     timestamp::TimestampSeconds,
     transport::message::MessageTransport,
 };
@@ -160,7 +159,7 @@ impl Node {
 
         let runtime = Runtime::default();
         let spawner = runtime.spawner();
-        let connections = Arc::new(Mutex::new(Map::new()));
+        let connections = subduction_core::subduction::links::LinkRegistry::default();
         let subscriptions = Arc::new(Mutex::new(Map::new()));
         let minimized_tree_store = WasmTreeStore::with_capacity(max_resident);
         let powerbox =
@@ -177,7 +176,7 @@ impl Node {
         };
         let sync_handler = SyncHandler::with_remote_heads_observer(
             minimized_tree_store.clone(),
-            connections.clone(),
+            connections.view(),
             subscriptions.clone(),
             powerbox.clone(),
             depth_metric.clone(),
@@ -191,7 +190,7 @@ impl Node {
             .ephemeral_policy()
             .unwrap_or_else(make_open_ephemeral_policy);
         let (ephemeral_handler, ephemeral_rx) = EphemeralHandler::new(
-            connections.clone(),
+            connections.view(),
             eph_policy,
             EphemeralConfig::default(),
             JsClock,
@@ -204,7 +203,7 @@ impl Node {
             Rc::new(KeyhiveSync::new(
                 access,
                 opts.on_keyhive_outcome(),
-                connections.clone(),
+                connections.view(),
             ))
         });
         let handler = Arc::new(WasmComposedHandler::new(

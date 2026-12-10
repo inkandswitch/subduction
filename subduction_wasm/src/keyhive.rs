@@ -172,8 +172,7 @@ impl KeyhiveSync {
                 );
                 // Peers that connected earlier, when `add_peer` could not
                 // create the handler.
-                let connected: Vec<PeerId> =
-                    self.connections.lock().await.keys().copied().collect();
+                let connected: Vec<PeerId> = self.connections.peer_ids().await;
                 for peer in connected {
                     handler.add_peer(peer).await;
                 }
