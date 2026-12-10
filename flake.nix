@@ -2,7 +2,7 @@
   description = "subduction";
 
   inputs = {
-    nixpkgs.url = "nixpkgs/nixos-26.05";
+    nixpkgs.url = "nixpkgs/nixos-26.11";
     nixos-unstable.url = "nixpkgs/nixos-unstable-small";
 
     command-utils.url = "git+https://tangled.org/expede.wtf/nix-command-utils";
@@ -14,7 +14,7 @@
     };
 
     wasm-bodge-src = {
-      url = "github:alexjg/wasm-bodge/v0.4.0";
+      url = "github:alexjg/wasm-bodge/v0.5.0";
       flake = false;
     };
   };
@@ -114,9 +114,9 @@
 
         wasm-bodge = wasm-bodge-rustPlatform.buildRustPackage {
           pname = "wasm-bodge";
-          version = "0.4.0";
+          version = "0.5.0";
           src = wasm-bodge-src;
-          cargoHash = "sha256-KE/AAkrdQ/tmr1X4Fya9CU/oH8e166qJax2kZ3R6jX0=";
+          cargoHash = "sha256-lNgGxyLcO7yEATlMfjjVXBgmjtXI4l+lFk/yagP7lh0=";
           nativeBuildInputs = [ unstable.cargo-auditable ];
           doCheck = false; # tests require npm/puppeteer infrastructure
         };

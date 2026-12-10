@@ -50,7 +50,8 @@ rustPlatform.buildRustPackage {
       --crate-path "$PWD/${crate}" \
       --package-json "$PWD/${crate}/package.json" \
       --out-dir "$PWD/${crate}/dist" \
-      --debug-profile wasm-debug
+      --debug-profile wasm-debug \
+      --panic abort
     # wasm-bodge invokes Cargo itself; don't permit silent lockfile changes.
     cmp Cargo.lock "$TMPDIR/original-Cargo.lock"
 

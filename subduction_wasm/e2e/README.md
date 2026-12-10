@@ -23,7 +23,7 @@ including the JS storage backends. Rebuild after Rust or JS changes (`pnpm build
 raw wasm-bindgen output no longer includes those factories. Building requires
 wasm-bodge and its prerequisites: a matching wasm-bindgen CLI, esbuild, TypeScript,
 and wasm-opt. For a development build without wasm-opt, run
-`wasm-bodge build --debug-profile wasm-debug --no-wasm-opt`.
+`wasm-bodge build --debug-profile wasm-debug --panic abort --no-wasm-opt`.
 The Playwright fixture serves this package directory using Python 3 on port 9891.
 
 Network tests use `SUBDUCTION_CLI` if provided, otherwise the release binary when

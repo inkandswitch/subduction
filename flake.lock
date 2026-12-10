@@ -84,15 +84,15 @@
     },
     "nixpkgs_2": {
       "locked": {
-        "lastModified": 1795370043,
-        "narHash": "sha256-RThZ6/XvhVczW74iClJaGo9+fXjvfm5mvvzTy6hrcYU=",
-        "rev": "0dc498bfe49baeb18b0f9891e800b53bb2603193",
+        "lastModified": 1796759870,
+        "narHash": "sha256-mmnEk77AphSjhcMOY7CCmtB/PfQIg0iNzMWOxLbOgO0=",
+        "rev": "4d32be5ef474bfdd57d7074c70e61e1f029b62af",
         "type": "tarball",
-        "url": "https://releases.nixos.org/nixos/26.05/nixos-26.05.15079.0dc498bfe49b/nixexprs.tar.zst"
+        "url": "https://releases.nixos.org/nixos/26.11/nixos-26.11.1731.4d32be5ef474/nixexprs.tar.zst"
       },
       "original": {
         "id": "nixpkgs",
-        "ref": "nixos-26.05",
+        "ref": "nixos-26.11",
         "type": "indirect"
       }
     },
@@ -159,16 +159,16 @@
     "wasm-bodge-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1785431803,
-        "narHash": "sha256-nvUPGz/AprP0GwT1T5Rz6JM+uYmsXQo/shJAioi7Lkk=",
+        "lastModified": 1786492779,
+        "narHash": "sha256-+0X85f8ulUfDV7wRhN7OvsIFC3s586FXJaz/GX1azio=",
         "owner": "alexjg",
         "repo": "wasm-bodge",
-        "rev": "01a7b73edc8bddd74ef00ff5cea58ce2a6938945",
+        "rev": "ee3bca139cea45a38aab78a2f2fcc136432ce25f",
         "type": "github"
       },
       "original": {
         "owner": "alexjg",
-        "ref": "v0.4.0",
+        "ref": "v0.5.0",
         "repo": "wasm-bodge",
         "type": "github"
       }

@@ -7,7 +7,7 @@
   },
   "main": "./dist/wrapper/cjs/node.cjs",
   "scripts": {
-    "build": "wasm-bodge build --debug-profile wasm-debug",
+    "build": "wasm-bodge build --debug-profile wasm-debug --panic abort",
     "build-node": "wasm-pack build --out-dir pkg-node --target nodejs --release",
     "build-bundler": "wasm-pack build --out-dir pkg --target bundler --release",
     "build-slim": "node build_slim.js",
