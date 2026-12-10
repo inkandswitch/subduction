@@ -736,6 +736,24 @@ impl SubductionApi {
     pub fn accept_transport(&self, transport: JsTransport, audience: &JsValue) -> js_sys::Promise {
         self.transport(transport, audience, true)
     }
+    /// Admit a repeatable outbound dial. The node owns transport authentication,
+    /// retries, and the optional lookup settlement window.
+    #[wasm_bindgen(skip_typescript)]
+    pub fn dial(&self, dialer: &JsValue, options: &JsValue) -> Result<JsValue, JsValue> {
+        use subduction_core::subduction::dial::DialError;
+        self.0.runtime.ensure_open()?;
+        let (dialer, audience, options) =
+            super::dial::parse(self.0.runtime.clone(), dialer, options)?;
+        self.0.runtime.ensure_open()?;
+        self.0
+            .core
+            .dial(dialer, audience, options)
+            .map(super::dial::handle)
+            .map_err(|error| match error {
+                DialError::Closed => crate::runtime::closed_error(),
+                DialError::InvalidOptions => p::invalid("options", &error.to_string()),
+            })
+    }
     /// Link two local nodes through an owned, authenticated `MessageChannel`.
     pub fn link(a: &Self, b: &Self) -> js_sys::Promise {
         let b = b.0.clone();
@@ -843,32 +861,19 @@ impl SubductionApi {
                     "transport",
                     &["sendBytes", "recvBytes", "disconnect", "onDisconnect"],
                 )?;
-                p::record(audience, "audience")?;
-                let expected = p::field(audience, "expectedPeerId")?;
-                let service = p::field(audience, "serviceName")?;
-                let audience = if expected.is_undefined() {
-                    (None, Some(string(&service, "serviceName")?))
-                } else {
-                    if !service.is_undefined() {
-                        return Err(p::invalid(
-                            "audience",
-                            "choose expectedPeerId or serviceName, not both",
-                        ));
-                    }
-                    (Some(read_peer(&expected)?), None)
-                };
+                let audience = TransportAudience::parse(audience)?;
                 // Getters may reenter close. Only take ownership after validation,
                 // and before returning the promise, so immediate shutdown owns it.
                 self.0.runtime.ensure_open()?;
                 let lease = self.0.runtime.own(transport.clone());
                 Ok((transport, audience, lease))
             },
-            move |node, (transport, (peer, service), lease)| async move {
-                let auth = match (accept, peer, service) {
-                    (false, Some(peer), _) => {
+            move |node, (transport, audience, lease)| async move {
+                let auth = match (accept, audience) {
+                    (false, TransportAudience::Known(peer)) => {
                         authenticated::setup(transport, node.core.signer(), &peer).await
                     }
-                    (true, Some(peer), _) => {
+                    (true, TransportAudience::Known(peer)) => {
                         let auth =
                             authenticated::accept(transport, node.core.signer(), None).await?;
                         if auth.peer_id() != peer {
@@ -879,13 +884,13 @@ impl SubductionApi {
                         }
                         Ok(auth)
                     }
-                    (false, _, service) => {
-                        authenticated::setup_discover(transport, node.core.signer(), service).await
+                    (false, TransportAudience::Service(service)) => {
+                        authenticated::setup_discover(transport, node.core.signer(), Some(service))
+                            .await
                     }
-                    (true, _, Some(service)) => {
+                    (true, TransportAudience::Service(service)) => {
                         authenticated::accept_discover(transport, node.core.signer(), service).await
                     }
-                    _ => unreachable!(),
                 }
                 .map_err(WasmConnectError::from)?;
                 let peer = auth.peer_id();
@@ -897,7 +902,29 @@ impl SubductionApi {
     }
 }
 
-fn require_methods(value: &JsValue, path: &str, names: &[&str]) -> Result<(), JsValue> {
+pub(super) enum TransportAudience {
+    Known(PeerId),
+    Service(String),
+}
+impl TransportAudience {
+    pub(super) fn parse(value: &JsValue) -> Result<Self, JsValue> {
+        p::record(value, "audience")?;
+        let expected = p::field(value, "expectedPeerId")?;
+        let service = p::field(value, "serviceName")?;
+        if expected.is_undefined() {
+            Ok(Self::Service(string(&service, "serviceName")?))
+        } else if service.is_undefined() {
+            Ok(Self::Known(read_peer(&expected)?))
+        } else {
+            Err(p::invalid(
+                "audience",
+                "choose expectedPeerId or serviceName, not both",
+            ))
+        }
+    }
+}
+
+pub(crate) fn require_methods(value: &JsValue, path: &str, names: &[&str]) -> Result<(), JsValue> {
     p::record(value, path)?;
     for name in names {
         if !p::field(value, name)?.is_function() {
@@ -906,7 +933,7 @@ fn require_methods(value: &JsValue, path: &str, names: &[&str]) -> Result<(), Js
     }
     Ok(())
 }
-fn read_peer(id: &JsValue) -> Result<PeerId, JsValue> {
+pub(crate) fn read_peer(id: &JsValue) -> Result<PeerId, JsValue> {
     Ok(PeerId::new(p::unhex(id, "peerId")?))
 }
 fn string(value: &JsValue, path: &str) -> Result<String, JsValue> {
