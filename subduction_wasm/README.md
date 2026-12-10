@@ -40,6 +40,43 @@ freezing is optional. Shared-memory payloads are rejected. Outputs own independe
 JS memory and remain usable after shutdown. Services (storage, signers, policies,
 transports, callbacks, and cancellation signals) remain live interfaces.
 
+### Managed outbound connections
+
+Use `node.dial(dialer, options)` when the node should own connecting and
+reconnecting. Supply a `connect(signal)` function that opens a fresh
+structural `Transport` for one attempt. The node runs the handshake, registers
+the authenticated peer, and optionally calls the dialer again using `retry`.
+The dialer should honour cancellation and reject if it could not open the wire.
+
+```javascript
+const server = node.dial({
+  // openTransport is supplied by the application, not by Subduction.
+  connect: signal => openTransport(url, signal),
+}, {
+  audience: { serviceName: new URL(url).host },
+  retry: { initialDelayMilliseconds: 250, maxDelayMilliseconds: 5_000 },
+  attemptTimeoutMilliseconds: 10_000,
+  settleAfterMilliseconds: 15_000,
+});
+
+const unsubscribe = server.subscribe(status => console.log(status));
+// On a browser `online` event, for example:
+server.retryNow();
+// When the connection is no longer wanted:
+unsubscribe();
+await server.close();
+```
+
+`dial()` admits the attempt before returning. Submit any startup dials before
+performing discovery-sensitive work. `settleAfterMilliseconds` caps how long this logical
+connection counts as pending during startup or recovery, including
+backoff; expiry does not stop retries. The status flag
+`blocksLookupSettlement` reports whether the window is open.
+A handle's `close()` waits for disconnects it owns; its attempt timeout does not
+abandon transport cleanup. A custom transport must finish disconnecting.
+If you already have an open transport, use `connectTransport()` or
+`acceptTransport()` instead.
+
 ### Watching document synchronization
 
 `loadAndWatch(id, { signal })` replays local data, emits `storageChecked`, and

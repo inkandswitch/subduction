@@ -260,6 +260,17 @@ impl Handler<Local, WasmConn> for WasmComposedHandler {
         })
     }
 
+    fn on_connection_ready(&self, peer: PeerId) -> Option<LocalBoxFuture<'_, ()>> {
+        Some(Box::pin(async move {
+            self.ephemeral.subscribe_peer(peer).await;
+            if let Some(keyhive) = &self.keyhive.builtin
+                && let Err(error) = keyhive.add_peer(peer).await
+            {
+                tracing::warn!(%peer, %error, "keyhive could not register the peer");
+            }
+        }))
+    }
+
     fn on_peer_disconnect(&self, peer: PeerId) -> LocalBoxFuture<'_, ()> {
         Box::pin(async move {
             Handler::<Local, WasmConn>::on_peer_disconnect(&self.sync, peer).await;

@@ -1,6 +1,9 @@
 import { test as base, expect } from '@playwright/test';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as net from 'node:net';
 import { URL as pageURL } from './config';
@@ -19,7 +22,8 @@ export const test = base.extend<{}, { serverAddress: string }>({
     const release = fileURLToPath(new URL('../../target/release/subduction_cli', import.meta.url));
     const debug = fileURLToPath(new URL('../../target/debug/subduction_cli', import.meta.url));
     const cli = process.env.SUBDUCTION_CLI ?? (existsSync(release) ? release : debug);
-    const child = spawn(cli, ['server', '--socket', `127.0.0.1:${port}`, '--ephemeral-key', '--auth', 'open'], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, TOKIO_CONSOLE_BIND: '127.0.0.1:0' } });
+    const dataDir = await mkdtemp(join(tmpdir(), 'subduction-e2e-'));
+    const child = spawn(cli, ['server', '--socket', `127.0.0.1:${port}`, '--ephemeral-key', '--auth', 'open', '--data-dir', dataDir], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, TOKIO_CONSOLE_BIND: '127.0.0.1:0' } });
     let logs = '';
     let spawnError: Error | undefined;
     child.once('error', error => { spawnError = error; });
@@ -47,6 +51,7 @@ export const test = base.extend<{}, { serverAddress: string }>({
       force.unref();
       if (!spawnError) await exited;
       clearTimeout(force);
+      await rm(dataDir, { recursive: true, force: true });
     }
   }, { scope: 'worker' }],
 });

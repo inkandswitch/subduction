@@ -1,7 +1,7 @@
 // Typechecked against the actual package declarations by scripts/test-pojo-api.sh.
 import {
     Subduction, createMemorySigner, createWebCryptoSigner, createMemoryStorage,
-    createIndexedDbStorage, type WatchEvent, type WatchStream, type CommitMetadata, type Signer, type PeerState, type PeerSyncState,
+    createIndexedDbStorage, makeMessagePortTransport, type Dialer, type WatchEvent, type WatchStream, type CommitMetadata, type Signer, type PeerState, type PeerSyncState,
 } from '../';
 
 const id = 'ab'.repeat(32);
@@ -23,6 +23,17 @@ declare const metadata: CommitMetadata;
 node.storeBuiltBatch(id, { commits: [{ metadata, blob: raw.blob }] });
 const depth: number = node.commitDepth(id);
 createIndexedDbStorage(indexedDB).then(storage => storage.close());
+const dialer: Dialer = {
+    async connect(signal) {
+        signal.throwIfAborted();
+        return makeMessagePortTransport(new MessageChannel().port1);
+    },
+};
+const dial = node.dial(dialer, { retry: { initialDelayMilliseconds: 250 }, audience: { expectedPeerId: id }, settleAfterMilliseconds: 1000 });
+const unsubscribe = dial.subscribe(status => { status.peerId?.toLowerCase(); });
+dial.retryNow();
+unsubscribe();
+void dial.close();
 const watch: WatchStream = node.loadAndWatch(id, { signal: new AbortController().signal });
 const stream: AsyncIterable<WatchEvent> = watch;
 async function read() {

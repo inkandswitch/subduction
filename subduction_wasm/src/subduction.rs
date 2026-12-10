@@ -80,6 +80,8 @@ use wasm_bindgen::prelude::*;
 
 #[path = "api.rs"]
 mod api;
+#[path = "dial.rs"]
+mod dial;
 pub use crate::runtime::WasmSpawn;
 pub use api::SubductionApi;
 
@@ -269,18 +271,8 @@ impl Node {
         authenticated: AuthenticatedTransport,
         lease: &TransportLease,
     ) -> Result<bool, WasmAddConnectionError> {
-        let peer = authenticated.peer_id();
         let managed = authenticated.map(|_| MessageTransport::new(lease.transport()));
-        let fresh = self.core.add_connection(managed).await?;
-        if fresh {
-            self.ephemeral_handler.subscribe_peer(peer).await;
-            if let Some(keyhive) = &self.keyhive
-                && let Err(e) = keyhive.add_peer(peer).await
-            {
-                tracing::warn!(%peer, "keyhive could not register the peer: {e}");
-            }
-        }
-        Ok(fresh)
+        Ok(self.core.add_connection(managed).await?)
     }
     fn start_close(&self) {
         self.ephemeral_task.abort();

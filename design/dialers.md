@@ -50,3 +50,21 @@ With no `retry` policy the node makes one attempt. With a policy, open errors, t
 `handle.close().await` stops the dial and waits for the cleanup it owns. Dropping a pending open cancels its future; the opener is responsible for resources it has not handed over. Once the node owns the transport, it disconnects it on failure or cancellation. A registered attempt rolls back only its own link ID. The supervisor waits for disconnects it owns before retrying; the attempt timeout does not cut that cleanup short.
 
 `disconnect_from_peer` also stops dials bound to that identity, even in backoff; it leaves an unbound discovery dial alone. Node shutdown seals admission and stops all dials. The listener waits for admitted supervisors to finish during shutdown. The [lifecycle tests](../subduction_core/src/subduction/dial/tests.rs) exercise startup, loss, flapping, expiry, and shutdown with a scripted opener and a paused clock.
+
+## WASM binding
+
+In [JavaScript](../subduction_wasm/README.md#managed-outbound-connections), `node.dial(dialer, options)` returns a handle synchronously. The application supplies `connect(signal: AbortSignal): Promise<Transport>`. That promise represents one open, not a successful handshake or a sequence of retries.
+
+```ts
+// openTransport is the application's wire opener.
+const handle = node.dial({ connect: signal => openTransport(url, signal) }, {
+  audience: { serviceName: new URL(url).host },
+  retry: {}, // default backoff; omitting retry means one attempt
+  attemptTimeoutMilliseconds: 5_000,
+  settleAfterMilliseconds: 15_000,
+})
+```
+
+The [binding](../subduction_wasm/src/dial.rs) aborts the signal if the pending open is cancelled or times out. If the promise still resolves with a transport after cancellation, the binding disconnects it instead of registering it. Callers with an already-open wire use `connectTransport()` or `acceptTransport()`.
+
+`handle.status` exposes the current snapshot. `handle.subscribe(listener)` delivers it immediately and returns an unsubscribe function. After window expiry, for example, `state` can be `"backoff"` while `blocksLookupSettlement` is `false`. `retryNow()` shortens that backoff without reopening the window; `close()` returns a promise for dial cleanup. The [browser test](../subduction_wasm/e2e/dialer.spec.ts) verifies that after socket loss a nudge establishes a fresh authenticated link on the same dial.
