@@ -16,7 +16,7 @@ use sedimentree_core::{
     sedimentree::FingerprintSummary,
 };
 
-use super::{error::AddConnectionError, peers};
+use super::{dial, error::AddConnectionError, peers};
 use crate::{
     authenticated::Authenticated,
     connection::{
@@ -33,6 +33,7 @@ pub(super) struct Link<C: Clone, F: FutureForm> {
     connection: Authenticated<C, F>,
     mux: Arc<Multiplexer>,
     reader: AbortHandle,
+    origin: Option<Arc<dial::Session>>,
 }
 
 impl<C: Clone, F: FutureForm> Link<C, F> {
@@ -98,6 +99,7 @@ pub(super) type ReaderHandoff<C, F> = (Arc<Link<C, F>>, AbortRegistration);
 pub(super) struct PendingAdmission<'a, C: Clone, F: FutureForm> {
     registry: MutexGuard<'a, Registry<C, F>>,
     conn: &'a Authenticated<C, F>,
+    origin: Option<Arc<dial::Session>>,
     sealed: &'a AtomicBool,
     first_for_peer: bool,
 }
@@ -113,7 +115,7 @@ impl<C: Clone, F: FutureForm> PendingAdmission<'_, C, F> {
         if self.sealed.load(Ordering::Acquire) {
             return Err(AddConnectionError::ShuttingDown);
         }
-        Ok(self.registry.insert(self.conn.clone()))
+        Ok(self.registry.insert(self.conn.clone(), self.origin))
     }
 }
 
@@ -194,6 +196,7 @@ impl<C: Clone, F: FutureForm> LinkRegistry<C, F> {
     pub(super) async fn begin_admission<'a, D>(
         &'a self,
         conn: &'a Authenticated<C, F>,
+        origin: Option<Arc<dial::Session>>,
     ) -> Result<Option<PendingAdmission<'a, C, F>>, AddConnectionError<D>>
     where
         C: PartialEq,
@@ -210,6 +213,7 @@ impl<C: Clone, F: FutureForm> LinkRegistry<C, F> {
             first_for_peer: current.is_empty(),
             registry,
             conn,
+            origin,
             sealed: &self.sealed,
         }))
     }
@@ -289,16 +293,39 @@ impl<C: Clone, F: FutureForm> LinkRegistry<C, F> {
         self.inner.lock().await.count()
     }
 
+    /// Confirm the handoff on the same registration, checking the deadline after
+    /// acquiring the lock. Removal cannot interleave with releasing the dial's window.
+    pub(super) async fn confirm_dial(
+        &self,
+        link: &Link<C, F>,
+        deadline: Duration,
+    ) -> Result<(), dial::Failure> {
+        let peer = link.connection.peer_id();
+        let registry = self.inner.lock().await;
+        let session = registry
+            .find(&peer, link.id)
+            .and_then(|entry| entry.origin.as_ref())
+            .ok_or_else(|| dial::Failure::transient("connection lost during registration"))?;
+        session.confirm_before(peer, deadline)
+    }
+
     pub(super) async fn remove_if_current(
         &self,
         peer: &PeerId,
         id: LinkId,
+        why: dial::Removal,
     ) -> Option<(bool, DetachedLink<C, F>)> {
-        self.inner.lock().await.remove(peer, id)
+        self.inner.lock().await.remove(peer, id, why)
     }
 
-    pub(super) async fn remove_peer(&self, peer: &PeerId) -> Vec<DetachedLink<C, F>> {
-        self.inner.lock().await.remove_peer(peer)
+    pub(super) async fn remove_peer(
+        &self,
+        peer: &PeerId,
+        dials: &dial::Registry,
+    ) -> Vec<DetachedLink<C, F>> {
+        let mut registry = self.inner.lock().await;
+        dials.stop(Some(*peer));
+        registry.remove_peer(peer)
     }
 
     pub(super) async fn drain(&self) -> Map<PeerId, Vec<DetachedLink<C, F>>> {
@@ -337,7 +364,7 @@ impl<C: Clone, F: FutureForm> LinkRegistry<C, F> {
     /// Panics if the fixture has exhausted its link IDs.
     #[cfg(feature = "test_utils")]
     pub async fn add_for_test(&self, conn: Authenticated<C, F>) {
-        self.inner.lock().await.insert(conn);
+        self.inner.lock().await.insert(conn, None);
     }
     /// Simulate removal in a handler fixture.
     #[cfg(feature = "test_utils")]
@@ -373,7 +400,11 @@ impl<C: Clone, F: FutureForm> Registry<C, F> {
         clippy::expect_used,
         reason = "exhausting a node's u64 link IDs is not recoverable"
     )]
-    fn insert(&mut self, connection: Authenticated<C, F>) -> ReaderHandoff<C, F> {
+    fn insert(
+        &mut self,
+        connection: Authenticated<C, F>,
+        origin: Option<Arc<dial::Session>>,
+    ) -> ReaderHandoff<C, F> {
         let id = LinkId::new(self.next);
         self.next = self.next.checked_add(1).expect("link ID space exhausted");
         let (reader, registration) = AbortHandle::new_pair();
@@ -381,6 +412,7 @@ impl<C: Clone, F: FutureForm> Registry<C, F> {
         let link = Arc::new(Link {
             id,
             connection,
+            origin,
             mux: Arc::new(Multiplexer::new(peer)),
             reader,
         });
@@ -389,13 +421,21 @@ impl<C: Clone, F: FutureForm> Registry<C, F> {
         (link, registration)
     }
     // Remove only the registration observed by the caller, never its replacement.
-    fn remove(&mut self, peer: &PeerId, id: LinkId) -> Option<(bool, DetachedLink<C, F>)> {
+    fn remove(
+        &mut self,
+        peer: &PeerId,
+        id: LinkId,
+        why: dial::Removal,
+    ) -> Option<(bool, DetachedLink<C, F>)> {
         let links = self.by_peer.get_mut(peer)?;
         let index = links.iter().position(|l| l.id == id)?;
         let link = links.remove(index);
         let last = links.is_empty();
         if last {
             self.by_peer.remove(peer);
+        }
+        if let Some(dial) = &link.origin {
+            dial.detach(why);
         }
         link.reader.abort();
         self.changed();
@@ -404,6 +444,9 @@ impl<C: Clone, F: FutureForm> Registry<C, F> {
     fn remove_peer(&mut self, peer: &PeerId) -> Vec<DetachedLink<C, F>> {
         let links = self.by_peer.remove(peer).unwrap_or_default();
         for link in &links {
+            if let Some(dial) = &link.origin {
+                dial.detach(dial::Removal::Explicit);
+            }
             link.reader.abort();
         }
         if !links.is_empty() {
@@ -486,7 +529,7 @@ mod routing_tests {
         let peer = conn.peer_id();
         let admit = || async {
             links
-                .begin_admission(&conn)
+                .begin_admission(&conn, None)
                 .await?
                 .map(PendingAdmission::commit::<core::convert::Infallible>)
                 .transpose()
@@ -495,7 +538,7 @@ mod routing_tests {
         let request = old.mux.next_request_id();
         let old_reply = old.mux.register_pending(request).await;
         let (_, detached) = links
-            .remove_if_current(&peer, old.id)
+            .remove_if_current(&peer, old.id, dial::Removal::Unexpected)
             .await
             .ok_or("not removed")?;
         detached.close_pending().await;

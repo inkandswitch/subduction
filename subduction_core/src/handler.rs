@@ -138,6 +138,12 @@ pub trait Handler<Async: FutureForm, Conn: Clone> {
     /// [`on_peer_disconnect`]: Handler::on_peer_disconnect
     fn on_peer_connect(&self, peer: PeerId) -> Async::Future<'_, ()>;
 
+    /// Optional onboarding after the reader has been handed to the manager.
+    /// Unlike `on_peer_connect`, work here may require a responsive peer.
+    fn on_connection_ready(&self, _peer: PeerId) -> Option<Async::Future<'_, ()>> {
+        None
+    }
+
     /// Called once when a peer's last connection is removed, on every
     /// disconnect path.
     ///

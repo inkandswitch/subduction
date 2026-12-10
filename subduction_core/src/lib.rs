@@ -110,6 +110,7 @@ extern crate std;
 extern crate alloc;
 
 pub mod authenticated;
+pub mod clock;
 pub mod collections;
 pub mod connection;
 pub mod effects;
