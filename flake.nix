@@ -232,7 +232,12 @@
 
             cargoLock = workspaceCargoLock;
 
-            buildInputs = [ pkgs.openssl ];
+            # The 26.11 cargo setup hook exports `AWS_LC_SYS_USE_SYSTEM=1`,
+            # so aws-lc-sys links a system AWS-LC instead of vendoring one.
+            buildInputs = [
+              pkgs.aws-lc
+              pkgs.openssl
+            ];
             nativeBuildInputs = [ pkgs.pkg-config ];
 
             # Nix sources have no `.git`; hand the build script the rev so
@@ -288,7 +293,7 @@
             ]
             ++ format-pkgs
             ++ cargo-installs
-            ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
               pkgs.clang
               pkgs.llvmPackages.libclang
               pkgs.openssl.dev
@@ -300,7 +305,7 @@
             export WORKSPACE_ROOT="$(pwd)"
             export RUSTFMT="${nightly-rustfmt}/bin/rustfmt"
             menu
-          '' + pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+          '' + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
             unset PKG_CONFIG_PATH
             export PKG_CONFIG_PATH=${pkgs.openssl.dev}/lib/pkgconfig
 
