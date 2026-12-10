@@ -610,7 +610,8 @@
           --crate-path "$WORKSPACE_ROOT/$crate" \
           --package-json "$WORKSPACE_ROOT/$crate/package.json" \
           --out-dir "$WORKSPACE_ROOT/$crate/dist" \
-          --debug-profile wasm-debug
+          --debug-profile wasm-debug \
+          --panic abort
       done
 
       echo ""
@@ -646,7 +647,8 @@
         --crate-path "$WORKSPACE_ROOT/$CRATE" \
         --package-json "$WORKSPACE_ROOT/$CRATE/package.json" \
         --out-dir "$WORKSPACE_ROOT/$CRATE/dist" \
-        --debug-profile wasm-debug
+        --debug-profile wasm-debug \
+        --panic abort
 
       echo ""
       echo "✓ $CRATE built with wasm-bodge"
