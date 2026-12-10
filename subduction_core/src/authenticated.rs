@@ -8,10 +8,7 @@ use core::marker::PhantomData;
 use future_form::FutureForm;
 use sedimentree_core::codec::{decode::Decode, encode::Encode};
 
-use crate::{
-    connection::{Connection, Reconnect},
-    peer::id::PeerId,
-};
+use crate::{connection::Connection, peer::id::PeerId};
 
 /// A connection that has completed handshake verification.
 ///
@@ -46,9 +43,6 @@ pub struct Authenticated<Conn: Clone, Async: FutureForm> {
 /// A node dials its upstream peers (a client dials a sync server, a relay
 /// dials the server behind it) and accepts from the peers it serves. Both
 /// ends of a simultaneous open are `Dialed`.
-///
-/// The direction is fixed for the life of the wrapper; [`Reconnect`] swaps
-/// only the inner connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     /// This node initiated the handshake (`handshake::initiate`).
@@ -174,19 +168,5 @@ impl<Conn: Connection<Async, WireMsg>, Async: FutureForm, WireMsg: Encode + Deco
 
     fn recv(&self) -> Async::Future<'_, Result<WireMsg, Self::RecvError>> {
         self.inner.recv()
-    }
-}
-
-impl<Conn: Reconnect<Async, WireMsg>, Async: FutureForm, WireMsg: Encode + Decode>
-    Reconnect<Async, WireMsg> for Authenticated<Conn, Async>
-{
-    type ReconnectionError = Conn::ReconnectionError;
-
-    fn reconnect(&mut self) -> Async::Future<'_, Result<(), Self::ReconnectionError>> {
-        self.inner.reconnect()
-    }
-
-    fn should_retry(&self, error: &Self::ReconnectionError) -> bool {
-        self.inner.should_retry(error)
     }
 }

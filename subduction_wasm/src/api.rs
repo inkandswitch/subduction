@@ -747,14 +747,6 @@ impl SubductionApi {
             |a, b| async move { Node::link(&a, &b).await },
         )
     }
-    /// Disconnect peers without shutting down the node.
-    #[wasm_bindgen(js_name = disconnectAll)]
-    pub fn disconnect_all(&self) -> js_sys::Promise {
-        self.admit(
-            || Ok(()),
-            |node, ()| async move { node.disconnect_all().await },
-        )
-    }
     /// Disconnect every connection to the specified peer.
     #[wasm_bindgen(js_name = disconnectFromPeer)]
     pub fn disconnect_from_peer(&self, peer: &JsValue) -> js_sys::Promise {

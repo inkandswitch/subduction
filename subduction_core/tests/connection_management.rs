@@ -99,8 +99,8 @@ async fn test_disconnect_nonexistent_returns_false() -> TestResult {
 }
 
 #[tokio::test]
-async fn test_disconnect_all_removes_all_connections() -> TestResult {
-    let (subduction, _listener_fut, _actor_fut) = new_test_subduction();
+async fn shutdown_rejects_connections_and_drains_on_listener_exit() -> TestResult {
+    let (subduction, listener, _actor_fut) = new_test_subduction();
 
     let conn1 = MockConnection::with_peer_id(PeerId::new([1u8; 32])).authenticated();
     let conn2 = MockConnection::with_peer_id(PeerId::new([2u8; 32])).authenticated();
@@ -109,7 +109,15 @@ async fn test_disconnect_all_removes_all_connections() -> TestResult {
     subduction.add_connection(conn2).await?;
     assert_eq!(subduction.connected_peer_ids().await.len(), 2);
 
-    subduction.disconnect_all().await?;
+    subduction.shutdown();
+    assert!(
+        subduction
+            .add_connection(MockConnection::new().authenticated())
+            .await
+            .is_err()
+    );
+    subduction.shutdown();
+    listener.await?;
     assert_eq!(subduction.connected_peer_ids().await.len(), 0);
 
     Ok(())

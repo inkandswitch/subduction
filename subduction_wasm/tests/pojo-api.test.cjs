@@ -205,8 +205,7 @@ test('peer snapshots are complete plain objects and synced follows accepted data
         const synced = await next();
         assert.deepEqual(synced, { type: 'peerStates', peers: [{ peerId, status: { state: 'synced' } }] });
         assert.ok(synced.peers.every(p => p.status.state === 'synced'));
-        await a.disconnectAll();
-        await b.disconnectAll();
+        await a.disconnectFromPeer(peerId);
         assert.deepEqual(await next(), { type: 'peerStates', peers: [] });
         assert.deepEqual(syncing.peers[0].status, { state: 'syncing' }, 'old snapshots remain independent');
     } finally { stream.close(); }
@@ -436,7 +435,7 @@ test('reported heads are sorted and deduplicated', async t => {
     assert.deepEqual(reported, [...heads].sort());
 });
 
-test('disconnectAll clears the filter, so a re-linked peer is reported again', async t => {
+test('disconnectFromPeer clears the filter, so a re-linked peer is reported again', async t => {
     const a = watched(t), b = watched(t);
     await deadline(Subduction.link(a.n, b.n));
     await a.n.storeCommit(id(5), input(4));
@@ -444,7 +443,7 @@ test('disconnectAll clears the filter, so a re-linked peer is reported again', a
     await deadline(b.n.syncWithPeer(a.peer, id(5)));
     const before = b.seen.length;
     assert.equal(before, 1, 'an unchanged re-sync reports nothing');
-    await deadline(b.n.disconnectAll());
+    await deadline(b.n.disconnectFromPeer(a.peer));
     await deadline(Subduction.link(a.n, b.n));
     await deadline(b.n.syncWithPeer(a.peer, id(5)));
     assert.equal(b.seen.length, before + 1);

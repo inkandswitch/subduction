@@ -8,7 +8,7 @@
 //! |--------|-------------|
 //! | [`add_connection`] | Add a connection (active loaders sync their documents) |
 //! | [`disconnect`] | Graceful connection shutdown |
-//! | [`disconnect_all`] | Disconnect all connections |
+//! | [`shutdown`] | Stop admission and initiate node teardown |
 //! | [`disconnect_from_peer`] | Disconnect all connections from a peer |
 //!
 //! ## Naming Conventions
@@ -37,7 +37,7 @@
 //! | [`remove_sedimentree`] | Remove a sedimentree and associated data |
 //!
 //! [`disconnect`]: Subduction::disconnect
-//! [`disconnect_all`]: Subduction::disconnect_all
+//! [`shutdown`]: Subduction::shutdown
 //! [`disconnect_from_peer`]: Subduction::disconnect_from_peer
 //! [`add_connection`]: Subduction::add_connection
 //! [`get_blob`]: Subduction::get_blob
@@ -77,7 +77,6 @@ use crate::{
     authenticated::Authenticated,
     connection::{
         Connection,
-        backoff::Backoff,
         id::ConnectionId,
         managed::{CallError, ManagedCall, ManagedConnection},
         manager::{Command, ConnectionManager, ManagerFuture, QueuedDispatch, RunManager},
@@ -122,7 +121,7 @@ use fragment_batch_item::FragmentBatchItem;
 use future_form::{FutureForm, Local, Sendable, future_form};
 use futures::{
     FutureExt, StreamExt,
-    future::{Either, select, try_join_all},
+    future::{Either, join_all, select},
     stream::{AbortHandle, AbortRegistration, Abortable, FuturesUnordered},
 };
 use listener_future::ListenerFuture;
@@ -210,9 +209,6 @@ pub struct Subduction<
 
     subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>>,
     nonce_tracker: Arc<NonceCache>,
-
-    /// Backoff state per connection, keyed by [`ConnectionId`].
-    reconnect_backoff: Arc<Mutex<Map<ConnectionId, Backoff>>>,
 
     /// Outgoing-subscription claims: the sedimentrees this node has (or is
     /// establishing) an upstream subscription to via each peer. Doubles as
@@ -451,7 +447,6 @@ where
             subscriptions,
             storage,
             nonce_tracker: Arc::new(nonce_cache),
-            reconnect_backoff: Arc::new(Mutex::new(Map::new())),
             outgoing_subscriptions: Arc::new(Mutex::new(Map::new())),
             in_flight_fetches: Arc::default(),
             send_counter,
@@ -527,19 +522,6 @@ where
             .map(|ne| ne.head.clone())
     }
 
-    /***********************
-     * RECONNECTION SUPPORT *
-     ***********************/
-
-    /// Get the backoff state for a connection, creating default state if needed.
-    ///
-    /// Returns the delay for the next reconnect attempt.
-    pub async fn get_reconnect_delay(&self, conn_id: ConnectionId) -> Duration {
-        let mut backoffs = self.reconnect_backoff.lock().await;
-        let backoff = backoffs.entry(conn_id).or_default();
-        backoff.next_delay()
-    }
-
     /// Get the outgoing-subscription claims held toward a peer: the
     /// sedimentrees this node has (or is establishing) an upstream
     /// subscription to via that peer.
@@ -574,84 +556,6 @@ where
             .unwrap_or_default()
     }
 
-    /// Called after a successful reconnection to re-add the connection.
-    ///
-    /// This re-registers the connection with the manager using the same [`ConnectionId`].
-    ///
-    /// # Warning: ordering against the old reader's closure event
-    ///
-    /// Callers must ensure the old connection's closure event has been
-    /// drained (or that the reconnected `conn` compares unequal to the
-    /// stale entry) before calling. Otherwise registration dedupes against
-    /// the stale entry while `ReAdd` spawns a fresh reader, and the pending
-    /// closure event later removes the map entry out from under it.
-    /// Closing this race needs closure events that carry reader identity
-    /// (upstream follow-up).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the manager channel is closed. On failure, any
-    /// registration performed by this call is rolled back.
-    pub async fn on_reconnect_success(
-        &self,
-        conn_id: ConnectionId,
-        conn: Authenticated<Conn, Async>,
-    ) -> Result<(), ()> {
-        tracing::info!(
-            %conn_id,
-            peer_id = %conn.peer_id(),
-            "reconnection successful"
-        );
-
-        // Register before the manager handoff, rolling back on failure —
-        // same discipline as `add_connection`; see `register_connection`.
-        let peer_id = conn.peer_id();
-        let inserted = self.register_connection(&conn).await;
-
-        // Even when `register_connection` deduplicated this against a stale
-        // equal entry: a successful redial is a new session, and the remote
-        // may have restarted (see `add_connection`).
-        self.handler.on_peer_connect(peer_id).await;
-
-        #[cfg(feature = "metrics")]
-        if inserted {
-            crate::metrics::connection_opened();
-        }
-        self.refresh_connection_gauge().await;
-
-        if self
-            .manager_channel
-            .send(Command::ReAdd(conn_id, conn.clone(), peer_id))
-            .await
-            .is_err()
-        {
-            if inserted {
-                self.remove_connection(&conn).await;
-            }
-            return Err(());
-        }
-
-        Ok(())
-    }
-
-    /// Reset backoff state after a connection has been healthy for a period.
-    ///
-    /// Should be called after the connection has been stable (e.g., 10 seconds).
-    pub async fn reset_backoff(&self, conn_id: ConnectionId) {
-        if let Some(backoff) = self.reconnect_backoff.lock().await.get_mut(&conn_id) {
-            backoff.reset();
-            tracing::debug!(%conn_id, "backoff reset after healthy period");
-        }
-    }
-
-    /// Called after a fatal reconnection failure to clean up state.
-    ///
-    /// Removes the backoff state for this connection.
-    pub async fn on_reconnect_failed(&self, conn_id: ConnectionId) {
-        tracing::warn!(%conn_id, "reconnection failed (fatal), cleaning up state");
-        self.reconnect_backoff.lock().await.remove(&conn_id);
-    }
-
     /// Record an established outgoing-subscription claim toward a peer.
     ///
     /// Called internally when `sync_with_peer` establishes a subscription
@@ -671,10 +575,13 @@ where
      * CONNECTIONS *
      ***************/
 
-    /// Gracefully shut down the manager and listener loops by closing
-    /// the channels they read from. Unlike [`Drop`] (which aborts mid-
-    /// await), the listener drains its outstanding spawned `Handler::handle`
-    /// dispatch tasks before exiting. Idempotent.
+    /// Initiate terminal shutdown. No new connections can be registered.
+    ///
+    /// Drive the manager and listener futures to completion: the manager
+    /// stops its readers, and the listener disconnects remaining transports
+    /// and joins outstanding handler dispatches. Runtime owners are
+    /// responsible for joining any other tasks submitted to their spawner.
+    /// Repeated calls are harmless.
     pub fn shutdown(&self) {
         self.storage.state.close();
         self.manager_channel.close();
@@ -696,61 +603,32 @@ where
         conn.disconnect().await.map(|()| true)
     }
 
-    /// Gracefully disconnect from all connections.
-    ///
-    /// # Errors
-    ///
-    /// * Returns [`Conn::DisconnectionError`] if disconnect fails or it occurs ungracefully.
-    pub async fn disconnect_all(&self) -> Result<(), Conn::DisconnectionError> {
-        // Drain connections and muxes in one `connections` critical
-        // section (outer before inner), then clean up off the lock as
-        // `teardown_peer` does, in bulk.
-        let (all_conns, removed_muxes): (Vec<Authenticated<Conn, Async>>, Vec<Arc<Multiplexer>>) = {
-            let mut guard = self.connections.lock().await;
-            let (conns, muxes) = {
-                let mut multiplexers = self.multiplexers.lock().await;
-                let conns = core::mem::take(&mut *guard)
-                    .into_values()
-                    .flat_map(NonEmpty::into_iter)
-                    .collect();
-                (conns, multiplexers.detach_all())
-            };
-            // Clear here so that we don't erase new connections established
-            // whilst we're draining old connections.
-            self.subscriptions.lock().await.clear();
-            self.outgoing_subscriptions.lock().await.clear();
+    /// Drain the registry after sealing admission. Detach links and muxes
+    /// atomically, but don't hold their locks while running external code.
+    async fn drain_connections(&self) -> Vec<PeerId> {
+        let (connections, muxes) = {
+            let mut connections = self.connections.lock().await;
+            let mut muxes = self.multiplexers.lock().await;
+            let drained = (core::mem::take(&mut *connections), muxes.detach_all());
             self.connections_changed.notify(usize::MAX);
-            (conns, muxes)
+            drained
         };
 
-        let peers_torn_down: Set<PeerId> = all_conns.iter().map(Authenticated::peer_id).collect();
-
-        Self::cancel_detached_muxes(removed_muxes).await;
-        // Send counters survive on purpose; see `PeerCounter`.
-
-        // Proactive teardown is still a disconnect; see `teardown_peer`. Skip
-        // a peer that reconnected while we were draining.
-        for peer_id in peers_torn_down {
-            let reconnected = self.connections.lock().await.contains_key(&peer_id);
-            if !reconnected {
-                self.handler.on_peer_disconnect(peer_id).await;
-            }
-        }
-
-        #[cfg(feature = "metrics")]
-        for _ in &all_conns {
-            crate::metrics::connection_closed();
-        }
+        Self::cancel_detached_muxes(muxes).await;
+        let departed = connections.keys().copied().collect();
         self.refresh_connection_gauge().await;
 
-        try_join_all(
-            all_conns
-                .into_iter()
-                .map(|conn| async move { conn.disconnect().await }),
-        )
-        .await?;
-
-        Ok(())
+        // Don't short-circuit: one transport failing to close must not
+        // cancel another transport's disconnect.
+        join_all(connections.into_values().flatten().map(|conn| async move {
+            #[cfg(feature = "metrics")]
+            crate::metrics::connection_closed();
+            if let Err(error) = conn.disconnect().await {
+                tracing::warn!(peer = %conn.peer_id(), %error, "disconnect during shutdown failed");
+            }
+        }))
+        .await;
+        departed
     }
 
     /// Gracefully disconnect from all connections to a given peer ID.
@@ -811,6 +689,7 @@ where
     /// # Errors
     ///
     /// * Returns `ConnectionDisallowed` if the connection is not allowed by the policy.
+    /// * Returns `SendToClosedChannel` after shutdown or if the manager is gone.
     pub async fn add_connection(
         &self,
         conn: Authenticated<Conn, Async>,
@@ -824,7 +703,7 @@ where
             .await
             .map_err(AddConnectionError::ConnectionDisallowed)?;
 
-        if !self.register_connection(&conn).await {
+        if !self.register_connection(&conn).await? {
             return Ok(false);
         }
 
@@ -862,15 +741,23 @@ where
     ///
     /// Returns `false` (without inserting) if this exact connection is
     /// already tracked.
-    async fn register_connection(&self, conn: &Authenticated<Conn, Async>) -> bool {
+    async fn register_connection(
+        &self,
+        conn: &Authenticated<Conn, Async>,
+    ) -> Result<bool, AddConnectionError<ConnectionDisallowed<Async, E>>> {
         let peer_id = conn.peer_id();
         let mut connections = self.connections.lock().await;
+        // Check under the same lock as the shutdown drain, including after
+        // a slow policy decision. No insert can land behind the drain.
+        if self.storage.state.closed() {
+            return Err(AddConnectionError::SendToClosedChannel);
+        }
 
         if connections
             .get(&peer_id)
             .is_some_and(|peer_conns| peer_conns.iter().any(|c| c == conn))
         {
-            return false;
+            return Ok(false);
         }
 
         let newly_present = if let Some(peer_conns) = connections.get_mut(&peer_id) {
@@ -893,7 +780,7 @@ where
         self.multiplexers.lock().await.insert(conn.clone(), mux);
         self.connections_changed.notify(usize::MAX);
 
-        true
+        Ok(true)
     }
 
     /// Remove a failed connection and schedule its async disconnection.
@@ -1027,7 +914,7 @@ where
     /// [`remove_connection`](Self::remove_connection); fires
     /// [`Handler::on_peer_disconnect`](crate::handler::Handler::on_peer_disconnect)
     /// and emits `conn_count` `connection_closed` metrics.
-    /// [`disconnect_all`](Self::disconnect_all) does the same in bulk.
+    /// Shutdown does the same in bulk.
     async fn teardown_peer(
         &self,
         peer_id: &PeerId,
@@ -3339,6 +3226,14 @@ where
             }
         }
 
+        // Also seal admission on an unexpected manager exit. Closing the
+        // detached muxes releases dispatches waiting on a pending call.
+        self.shutdown();
+        // Readers may still be parked sending a response or a closure event.
+        // Nothing consumes those queues beyond this point.
+        self.response_queue.close();
+        self.connection_closed.close();
+        let departed = self.drain_connections().await;
         drop(done_tx);
 
         while let Ok(outcome) = done_rx.recv().await {
@@ -3355,6 +3250,12 @@ where
             }
         }
 
+        // A dispatch admitted before shutdown could still record a subscription.
+        self.subscriptions.lock().await.clear();
+        self.outgoing_subscriptions.lock().await.clear();
+        for peer in departed {
+            self.handler.on_peer_disconnect(peer).await;
+        }
         Ok(())
     }
 
@@ -4196,8 +4097,8 @@ mod tests {
         use crate::connection::test_utils::{MockConnection, new_test_subduction};
         use futures::FutureExt;
 
-        let (node, _listener, _manager) = new_test_subduction();
         for removal in 0..4 {
+            let (node, listener, _manager) = new_test_subduction();
             let conn = MockConnection::new().authenticated();
             let registered = node.connections_changed.listen();
             assert!(node.add_connection(conn.clone()).await?);
@@ -4207,7 +4108,10 @@ mod tests {
             match removal {
                 0 => assert!(node.disconnect(&conn).await?),
                 1 => assert!(node.disconnect_from_peer(&conn.peer_id()).await?),
-                2 => node.disconnect_all().await?,
+                2 => {
+                    node.shutdown();
+                    listener.await?;
+                }
                 _ => assert_eq!(node.remove_connection(&conn).await, Some(true)),
             }
             assert!(
@@ -4217,6 +4121,29 @@ mod tests {
             assert!(node.multiplexers.lock().await.snapshot().is_empty());
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_seals_admission_even_for_an_add_waiting_to_register() {
+        use crate::connection::test_utils::{MockConnection, new_test_subduction};
+        use futures::FutureExt;
+
+        let (node, _listener, _manager) = new_test_subduction();
+        let connections = node.connections.lock().await;
+        let changed = node.connections_changed.listen();
+        let mut adding = Box::pin(node.add_connection(MockConnection::new().authenticated()));
+        assert!(futures::poll!(&mut adding).is_pending());
+        node.shutdown();
+        drop(connections);
+
+        assert!(matches!(
+            adding.await,
+            Err(AddConnectionError::SendToClosedChannel)
+        ));
+        assert!(
+            changed.now_or_never().is_none(),
+            "no transient registration"
+        );
     }
 
     #[tokio::test]

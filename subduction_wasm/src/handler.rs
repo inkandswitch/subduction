@@ -54,7 +54,7 @@ const TS_FRAME_HANDLER: &str = r#"
 export interface FrameHandler {
     /** Called with each inbound keyhive frame's payload, an encoded `SignedMessage` without its `SUK\x01` envelope. */
     onMessage(payload: Uint8Array, peerId: PeerId): void;
-    /** Called once when a peer's last connection is gone, including via `disconnectFromPeer` / `disconnectAll`. */
+    /** Called once when a peer's last connection is gone, including during shutdown. */
     onPeerDisconnect(peerId: PeerId): void;
 }
 "#;

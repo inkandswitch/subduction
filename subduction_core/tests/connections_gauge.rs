@@ -16,7 +16,6 @@ use future_form::Sendable;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use subduction_core::{
     connection::{
-        id::ConnectionId,
         message::SyncMessage,
         test_utils::{ChannelMockConnection, InstantTimeout, TestSpawn, test_signer},
     },
@@ -45,9 +44,9 @@ fn gauge(snapshotter: &Snapshotter) -> Option<f64> {
 }
 
 /// The gauge is healed to map truth by the refresh in every
-/// connection-map mutation: `add_connection`, `on_reconnect_success`,
+/// connection-map mutation: `add_connection`,
 /// `remove_connection`, `disconnect`, `disconnect_from_peer`, and
-/// `disconnect_all`.
+/// shutdown.
 #[test]
 fn connections_gauge_healed_by_every_mutation() {
     let recorder = DebuggingRecorder::new();
@@ -55,7 +54,7 @@ fn connections_gauge_healed_by_every_mutation() {
 
     metrics::with_local_recorder(&recorder, || {
         futures::executor::block_on(async {
-            let (subduction, _handler, _listener_fut, _actor_fut) = SubductionBuilder::new()
+            let (subduction, _handler, listener, _actor_fut) = SubductionBuilder::new()
                 .signer(test_signer())
                 .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
                 .spawner(TestSpawn)
@@ -80,16 +79,11 @@ fn connections_gauge_healed_by_every_mutation() {
                 .expect("add a");
             assert_eq!(gauge(&snapshotter), Some(1.0), "add_connection heals");
 
-            // on_reconnect_success (the manager channel buffers the ReAdd;
-            // the sentinel ID is unallocatable, so a future edit spawning
-            // the manager cannot model an ID collision)
             let conn_b = conn(peer_b);
-            poison();
             subduction
-                .on_reconnect_success(ConnectionId::new(usize::MAX), conn_b.clone())
+                .add_connection(conn_b.clone())
                 .await
-                .expect("readd b");
-            assert_eq!(gauge(&snapshotter), Some(2.0), "on_reconnect_success heals");
+                .expect("add b");
 
             // remove_connection
             poison();
@@ -113,7 +107,7 @@ fn connections_gauge_healed_by_every_mutation() {
                 .expect("disconnect_from_peer");
             assert_eq!(gauge(&snapshotter), Some(0.0), "disconnect_from_peer heals");
 
-            // disconnect_all
+            // shutdown drain
             subduction
                 .add_connection(conn(peer_a))
                 .await
@@ -123,8 +117,9 @@ fn connections_gauge_healed_by_every_mutation() {
                 .await
                 .expect("re-add b");
             poison();
-            subduction.disconnect_all().await.expect("disconnect_all");
-            assert_eq!(gauge(&snapshotter), Some(0.0), "disconnect_all heals");
+            subduction.shutdown();
+            listener.await.expect("listener drain");
+            assert_eq!(gauge(&snapshotter), Some(0.0), "shutdown heals");
         });
     });
 }

@@ -524,14 +524,14 @@ async fn send_counter_survives_disconnects() -> TestResult {
 }
 
 // ---------------------------------------------------------------------------
-// disconnect_all
+// shutdown
 // ---------------------------------------------------------------------------
 
-/// `disconnect_all` must cancel in-flight calls for every peer (not just
+/// `shutdown` must cancel in-flight calls for every peer (not just
 /// one), resolving them promptly rather than at the per-call timeout, and
 /// must empty both the connection and multiplexer maps.
 #[tokio::test(flavor = "current_thread")]
-async fn disconnect_all_cancels_in_flight_sync_for_every_peer() -> TestResult {
+async fn shutdown_cancels_in_flight_sync_for_every_peer() -> TestResult {
     let a_signer = make_signer(70);
     let b_signer = make_signer(80);
     let c_signer = make_signer(90);
@@ -559,12 +559,12 @@ async fn disconnect_all_cancels_in_flight_sync_for_every_peer() -> TestResult {
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    a.disconnect_all().await?;
+    a.shutdown();
 
     let result = tokio::time::timeout(BOUND, sync_handle).await;
     assert!(
         result.is_ok(),
-        "disconnect_all did not cancel in-flight syncs within {BOUND:?}; \
+        "shutdown did not cancel in-flight syncs within {BOUND:?}; \
          a wedged peer was probably waiting out the {LONG_PER_CALL_TIMEOUT:?} timeout"
     );
     let map = result.expect("join error").expect("task panicked")?;
