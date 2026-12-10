@@ -1,0 +1,260 @@
+use super::*;
+use crate::{
+    connection::test_utils::{ChannelClosed, ChannelTransport, TokioTimeout},
+    nonce_cache::NonceCache,
+    test_utils::{ChannelConn, TestNode, spawn_node},
+    timestamp::TimestampSeconds,
+};
+use futures::future::BoxFuture;
+use std::cell::OnceCell;
+use testresult::TestResult;
+
+std::thread_local! {
+    static ORIGIN: OnceCell<tokio::time::Instant> = const { OnceCell::new() };
+}
+
+impl Clock<Sendable> for TokioTimeout {
+    fn monotonic() -> Duration {
+        ORIGIN.with(|origin| origin.get_or_init(tokio::time::Instant::now).elapsed())
+    }
+
+    fn wall_time() -> TimestampSeconds {
+        TimestampSeconds::new(42)
+    }
+
+    fn sleep(&self, duration: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(tokio::time::sleep(duration))
+    }
+}
+
+struct Script {
+    open: async_channel::Receiver<Result<ChannelTransport, ChannelClosed>>,
+    attempts: async_channel::Sender<()>,
+}
+
+impl Dialer<Sendable> for Script {
+    type Wire = ChannelTransport;
+    type Error = ChannelClosed;
+
+    fn connect(&self) -> BoxFuture<'_, Result<Self::Wire, Self::Error>> {
+        Box::pin(async move {
+            self.attempts.send(()).await.map_err(|_| ChannelClosed)?;
+            self.open.recv().await.map_err(|_| ChannelClosed)?
+        })
+    }
+}
+
+fn script() -> (
+    Script,
+    async_channel::Sender<Result<ChannelTransport, ChannelClosed>>,
+    async_channel::Receiver<()>,
+) {
+    let (open, rx) = async_channel::unbounded();
+    let (log, attempts) = async_channel::unbounded();
+    (
+        Script {
+            open: rx,
+            attempts: log,
+        },
+        open,
+        attempts,
+    )
+}
+
+fn options() -> DialOptions {
+    DialOptions {
+        retry: Some(BackoffPolicy {
+            initial_delay: Duration::from_secs(60),
+            max_delay: Duration::from_secs(60),
+            ..BackoffPolicy::default()
+        }),
+        settle_after: Some(Duration::from_secs(4)),
+        ..DialOptions::default()
+    }
+}
+
+async fn state(dial: &DialHandle, state: DialState) -> TestResult<DialStatus> {
+    Ok(tokio::time::timeout(Duration::from_secs(10), async {
+        let mut current = dial.status();
+        while current.state != state {
+            assert_ne!(current.state, DialState::Closed);
+            current = dial.changed(current.revision).await;
+        }
+        current
+    })
+    .await?)
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_counts_before_poll_and_through_backoff_then_retries_in_background() -> TestResult {
+    let (local, peer) = spawn_node::<ChannelConn, _>(10, TokioTimeout);
+    let (script, open, attempts) = script();
+    let dial = local.dial(script, Audience::known(peer), options())?;
+    assert!(dial.status().blocks_lookup_settlement);
+    assert!(
+        attempts.is_empty(),
+        "spawning the attempt doesn't poll it inline"
+    );
+    assert_eq!(local.pending_dial_windows(), 1);
+    open.try_send(Err(ChannelClosed))?;
+    attempts.recv().await?;
+    let backoff = state(&dial, DialState::Backoff).await?;
+    assert!(backoff.blocks_lookup_settlement);
+    assert_eq!(backoff.last_failure.as_deref(), Some("channel closed"));
+    tokio::time::advance(Duration::from_secs(4)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(local.pending_dial_windows(), 0);
+    let background = dial.status();
+    assert_eq!(background.state, DialState::Backoff);
+    assert!(!background.blocks_lookup_settlement);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    attempts.recv().await?;
+    open.try_send(Err(ChannelClosed))?;
+    assert!(
+        !state(&dial, DialState::Backoff)
+            .await?
+            .blocks_lookup_settlement
+    );
+    dial.retry_now();
+    attempts.recv().await?;
+    assert!(!dial.status().blocks_lookup_settlement);
+    dial.close().await;
+    assert_eq!(dial.status().state, DialState::Closed);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn peer_disconnect_stops_a_known_dial_in_backoff_but_not_discovery() -> TestResult {
+    let (node, peer) = spawn_node::<ChannelConn, _>(16, TokioTimeout);
+    let (known, open, _attempts) = script();
+    let known = node.dial(known, Audience::known(peer), options())?;
+    let (discovery, _open, _discovery_attempts) = script();
+    let discovery = node.dial(discovery, Audience::discover(b"service"), options())?;
+    open.try_send(Err(ChannelClosed))?;
+    state(&known, DialState::Backoff).await?;
+    assert_eq!(node.pending_dial_windows(), 2);
+    assert!(node.connected_peer_ids().await.is_empty());
+    assert_eq!(node.total_connection_count().await, 0);
+    assert!(node.get_connection(&peer).await.is_none());
+    assert!(
+        !node.disconnect_from_peer(&peer).await?,
+        "no live link removed"
+    );
+    state(&known, DialState::Closed).await?;
+    assert!(discovery.status().blocks_lookup_settlement);
+    assert_eq!(node.pending_dial_windows(), 1);
+    discovery.close().await;
+    assert_eq!(node.pending_dial_windows(), 0);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_rejects_new_dials_and_joins_admitted_supervisors() -> TestResult {
+    use crate::{
+        connection::test_utils::TokioSpawn, policy::open::OpenPolicy,
+        storage::memory::MemoryStorage, subduction::builder::SubductionBuilder,
+        test_utils::make_signer,
+    };
+    let (node, _handler, listener, _manager) = SubductionBuilder::new()
+        .signer(make_signer(15))
+        .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
+        .spawner(TokioSpawn)
+        .timer(TokioTimeout)
+        .build::<Sendable, ChannelConn>();
+    let audience = Audience::discover(b"offline");
+    let (opener, _open, attempts) = script();
+    let handle = node.dial(opener, audience, options())?;
+    node.shutdown();
+    let (late, _, _) = script();
+    assert!(matches!(
+        node.dial(late, audience, options()),
+        Err(DialError::Closed)
+    ));
+    // The supervisor hasn't been polled. It must finish before the listener exits.
+    let mut listener = Box::pin(listener);
+    assert!(futures::poll!(&mut listener).is_pending());
+    listener.await?;
+    assert_eq!(handle.status().state, DialState::Closed);
+    assert!(!handle.status().blocks_lookup_settlement);
+    assert!(attempts.is_empty(), "no opener should run after shutdown");
+    Ok(())
+}
+
+async fn provide_wire(
+    open: &async_channel::Sender<Result<ChannelTransport, ChannelClosed>>,
+    remote: &TestNode<ChannelConn, TokioTimeout>,
+    remote_peer: PeerId,
+    local_peer: PeerId,
+) -> TestResult<ChannelTransport> {
+    let (outbound, inbound) = ChannelTransport::pair();
+    open.try_send(Ok(outbound.clone()))?;
+    let (accepted, ()) = handshake::respond::<Sendable, _, _, _, _>(
+        WireHandshake(inbound),
+        |WireHandshake(wire), _| (MessageTransport::new(wire), ()),
+        remote.signer(),
+        &NonceCache::default(),
+        remote_peer,
+        None,
+        TokioTimeout::wall_time(),
+        Duration::from_secs(1),
+    )
+    .await?;
+    assert_eq!(accepted.peer_id(), local_peer);
+    remote.add_connection(accepted).await?;
+    Ok(outbound)
+}
+
+async fn lose_wire(
+    local: &TestNode<ChannelConn, TokioTimeout>,
+    peer: PeerId,
+    wire: &ChannelTransport,
+) -> TestResult {
+    let conn = local
+        .links
+        .view()
+        .routes(&[peer])
+        .await
+        .into_iter()
+        .find(|conn| conn.inner().inner() == wire)
+        .ok_or("wire not registered")?;
+    assert!(local.remove_connection(&conn).await.is_some());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_guard_is_atomic_with_removal_and_flapping_does_not_renew_it() -> TestResult {
+    let (local, local_peer) = spawn_node::<ChannelConn, _>(11, TokioTimeout);
+    let (remote, remote_peer) = spawn_node::<ChannelConn, _>(12, TokioTimeout);
+    let (script, open, attempts) = script();
+    let dial = local.dial(script, Audience::known(remote_peer), options())?;
+    let original = provide_wire(&open, &remote, remote_peer, local_peer).await?;
+    attempts.recv().await?;
+    state(&dial, DialState::Connected).await?;
+    lose_wire(&local, remote_peer, &original).await?;
+    assert!(
+        dial.status().blocks_lookup_settlement,
+        "recovery is visible at removal, not the next supervisor poll"
+    );
+    assert_eq!(local.pending_dial_windows(), 1);
+    state(&dial, DialState::Backoff).await?;
+    tokio::time::advance(Duration::from_secs(3)).await;
+    dial.retry_now();
+    attempts.recv().await?;
+    let replacement = provide_wire(&open, &remote, remote_peer, local_peer).await?;
+    assert!(
+        !state(&dial, DialState::Connected)
+            .await?
+            .blocks_lookup_settlement
+    );
+    lose_wire(&local, remote_peer, &replacement).await?;
+    assert!(dial.status().blocks_lookup_settlement);
+    assert_eq!(local.pending_dial_windows(), 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(local.pending_dial_windows(), 0);
+    assert!(!dial.status().blocks_lookup_settlement);
+    local.shutdown();
+    dial.close().await;
+    assert_eq!(dial.status().state, DialState::Closed);
+    Ok(())
+}
