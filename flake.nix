@@ -259,6 +259,13 @@
           };
 
           default = packages.subduction_cli;
+        }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          docker-image = import ./nix/docker.nix {
+            inherit pkgs;
+            inherit (packages) subduction_cli;
+            rev = self.rev or self.dirtyRev or "unknown";
+          };
         };
 
         devShells.default = pkgs.mkShell {
