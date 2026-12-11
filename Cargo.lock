@@ -4685,6 +4685,7 @@ dependencies = [
 name = "sedimentree_wasm"
 version = "0.21.0"
 dependencies = [
+ "blake3",
  "future_form",
  "futures",
  "getrandom 0.2.17",
@@ -5337,6 +5338,7 @@ version = "0.28.0"
 dependencies = [
  "async-channel",
  "async-lock",
+ "blake3",
  "dupe",
  "ed25519-dalek",
  "future_form",
@@ -5368,6 +5370,7 @@ dependencies = [
 name = "subduction_wasm_bootstrap"
 version = "0.5.0"
 dependencies = [
+ "blake3",
  "console_error_panic_hook",
  "js-sys",
  "tracing",

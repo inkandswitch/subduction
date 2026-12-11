@@ -78,6 +78,7 @@ features = [
 ]
 
 [target.'cfg(target_family = "wasm")'.dependencies]
+blake3 = { workspace = true, features = ["wasm32_simd"] }
 getrandom_03 = { package = "getrandom", version = "0.3", features = [
   "wasm_js",
 ] }
