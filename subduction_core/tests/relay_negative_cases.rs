@@ -91,11 +91,25 @@ async fn close_after_sync_preserves_local_state() -> TestResult {
 
     let sed_id = SedimentreeId::new([2u8; 32]);
     for i in 0..3_u8 {
-        a.add_commit(
+        a.add(
             sed_id,
-            CommitId::new([i + 1; 32]),
-            BTreeSet::new(),
-            Blob::new(vec![i; 16]),
+            {
+                let blob = Blob::new(vec![i; 16]);
+                (
+                    sedimentree_core::loose_commit::LooseCommit::new(
+                        sed_id,
+                        CommitId::new([i + 1; 32]),
+                        BTreeSet::new(),
+                        blob.meta(),
+                    )
+                    .expect("valid commit"),
+                    blob,
+                )
+            },
+            subduction_core::subduction::AddOptions {
+                sync: subduction_core::subduction::WriteSync::Forward,
+                ..Default::default()
+            },
         )
         .await?;
     }
@@ -138,11 +152,25 @@ async fn mid_flight_close_leaves_peers_consistent() -> TestResult {
     let a_clone = a.clone();
     let commit_handle = tokio::spawn(async move {
         a_clone
-            .add_commit(
+            .add(
                 sed_id,
-                CommitId::new([99u8; 32]),
-                BTreeSet::new(),
-                Blob::new(vec![99u8; 16]),
+                {
+                    let blob = Blob::new(vec![99u8; 16]);
+                    (
+                        sedimentree_core::loose_commit::LooseCommit::new(
+                            sed_id,
+                            CommitId::new([99u8; 32]),
+                            BTreeSet::new(),
+                            blob.meta(),
+                        )
+                        .expect("valid commit"),
+                        blob,
+                    )
+                },
+                subduction_core::subduction::AddOptions {
+                    sync: subduction_core::subduction::WriteSync::Forward,
+                    ..Default::default()
+                },
             )
             .await
     });

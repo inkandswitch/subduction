@@ -10,6 +10,10 @@
 
 use core::{convert::Infallible, fmt};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use subduction_core::{
+    subduction::{AddOptions, WriteSync},
+    test_utils::{commit_record, fragment_record},
+};
 
 use future_form::Sendable;
 use futures::{FutureExt, future::BoxFuture};
@@ -34,6 +38,11 @@ use subduction_core::{
 };
 use subduction_crypto::{signer::memory::MemorySigner, verified_author::VerifiedAuthor};
 use testresult::TestResult;
+
+const FORWARD: AddOptions = AddOptions {
+    sync: WriteSync::Forward,
+    if_absent: false,
+};
 
 type Conn = MessageTransport<ChannelTransport>;
 
@@ -219,8 +228,12 @@ async fn add_commit_without_subscribers_pushes_nothing() -> TestResult {
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     let id = SedimentreeId::new([1u8; 32]);
-    a.add_commit(id, make_head(1), BTreeSet::new(), make_blob(1))
-        .await?;
+    a.add(
+        id,
+        commit_record(id, make_head(1), BTreeSet::new(), make_blob(1)),
+        FORWARD,
+    )
+    .await?;
 
     tokio::time::sleep(PROPAGATION_PAUSE).await;
     assert_eq!(commit_count(&a, id).await, 1);
@@ -251,8 +264,12 @@ async fn add_fragment_without_subscribers_pushes_nothing() -> TestResult {
 
     let id = SedimentreeId::new([2u8; 32]);
     let boundary = BTreeSet::from([make_head(200)]);
-    a.add_fragment(id, make_head(1), boundary, &[], make_blob(1))
-        .await?;
+    a.add(
+        id,
+        fragment_record(id, make_head(1), boundary, &[], make_blob(1)),
+        FORWARD,
+    )
+    .await?;
 
     tokio::time::sleep(PROPAGATION_PAUSE).await;
     assert_eq!(fragment_count(&a, id).await, 1);
@@ -305,8 +322,12 @@ async fn add_commit_pushes_only_to_authorized_subscribers() -> TestResult {
         "A should have recorded both subscriptions"
     );
 
-    a.add_commit(id, make_head(1), BTreeSet::new(), make_blob(1))
-        .await?;
+    a.add(
+        id,
+        commit_record(id, make_head(1), BTreeSet::new(), make_blob(1)),
+        FORWARD,
+    )
+    .await?;
 
     assert!(
         wait_until(|| async { commit_count(&b, id).await == 1 }).await,
@@ -369,8 +390,12 @@ async fn add_commit_sends_one_frame_per_commit_to_a_subscriber() -> TestResult {
     while handle.outbound_rx.try_recv().is_ok() {}
 
     for n in 1..=3u8 {
-        a.add_commit(id, make_head(n), BTreeSet::new(), make_blob(n))
-            .await?;
+        a.add(
+            id,
+            commit_record(id, make_head(n), BTreeSet::new(), make_blob(n)),
+            FORWARD,
+        )
+        .await?;
     }
     tokio::time::sleep(PROPAGATION_PAUSE).await;
 
@@ -426,8 +451,12 @@ async fn requester_pulled_data_is_pushed_only_to_authorized_subscribers() -> Tes
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     let id = SedimentreeId::new([5u8; 32]);
-    b.store_commit(id, make_head(1), BTreeSet::new(), make_blob(1))
-        .await?;
+    b.add(
+        id,
+        commit_record(id, make_head(1), BTreeSet::new(), make_blob(1)),
+        AddOptions::default(),
+    )
+    .await?;
 
     // Both subscribe on R. R has nothing yet, propagates upstream to B, and
     // pulls X in the response.

@@ -1,5 +1,6 @@
 mod connection_watch;
 mod finite_fetch;
+mod lookup;
 mod peer_states;
 
 use future_form::Sendable;
@@ -15,12 +16,17 @@ use subduction_core::{
     handler::sync::SyncHandler,
     policy::open::OpenPolicy,
     storage::{memory::MemoryStorage, traits::Storage},
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{AddOptions, Subduction, WriteSync, builder::SubductionBuilder},
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
     watch::{LoadError, StoredItem, WatchEvent},
 };
 use subduction_crypto::signer::memory::MemorySigner;
+
+const FORWARD: AddOptions = AddOptions {
+    sync: WriteSync::Forward,
+    if_absent: false,
+};
 
 type Conn = MessageTransport<PausableChannelTransport>;
 type Cfg = Config<MemoryStorage, OpenPolicy, MemorySigner, TokioTimeout, TokioSpawn>;
@@ -73,11 +79,15 @@ async fn first_available_peer_finishes_before_wedged_peer_and_keeps_streaming() 
     let id = SedimentreeId::new([30; 32]);
     for seed in 1..=3 {
         available
-            .store_commit(
+            .add(
                 id,
-                CommitId::new([seed; 32]),
-                BTreeSet::new(),
-                Blob::new(vec![seed]),
+                subduction_core::test_utils::commit_record(
+                    id,
+                    CommitId::new([seed; 32]),
+                    BTreeSet::new(),
+                    Blob::new(vec![seed]),
+                ),
+                AddOptions::default(),
             )
             .await
             .expect("write");
@@ -97,6 +107,7 @@ async fn first_available_peer_finishes_before_wedged_peer_and_keeps_streaming() 
             // An empty peer may complete while another response is arriving;
             // it must not cancel the supplier's unfinished round.
             WatchEvent::PeerStates { .. } => {}
+            WatchEvent::Lookup(_) => unreachable!("not requested"),
             event @ (WatchEvent::StorageChecked | WatchEvent::RescanRequired) => {
                 panic!("unexpected {event:?}")
             }
@@ -104,11 +115,15 @@ async fn first_available_peer_finishes_before_wedged_peer_and_keeps_streaming() 
     }
     assert_eq!(count, 3, "completion must follow the entire response");
     available
-        .add_commit(
+        .add(
             id,
-            CommitId::new([5; 32]),
-            BTreeSet::new(),
-            Blob::new(vec![5]),
+            subduction_core::test_utils::commit_record(
+                id,
+                CommitId::new([5; 32]),
+                BTreeSet::new(),
+                Blob::new(vec![5]),
+            ),
+            FORWARD,
         )
         .await
         .expect("push");
@@ -121,6 +136,7 @@ async fn first_available_peer_finishes_before_wedged_peer_and_keeps_streaming() 
             // The empty peer's round can finish after the supplier's synced snapshot,
             // too. Completion ordering across peers is not guaranteed.
             WatchEvent::PeerStates { .. } => {}
+            WatchEvent::Lookup(_) => unreachable!("not requested"),
             event @ (WatchEvent::Item(_)
             | WatchEvent::StorageChecked
             | WatchEvent::RescanRequired) => panic!("unexpected {event:?}"),
@@ -155,11 +171,15 @@ async fn empty_successful_round_marks_peer_as_synced_but_does_not_supply_a_docum
             .await
             .is_err()
     );
-    b.add_commit(
+    b.add(
         id,
-        CommitId::new([1; 32]),
-        BTreeSet::new(),
-        Blob::new(vec![1]),
+        subduction_core::test_utils::commit_record(
+            id,
+            CommitId::new([1; 32]),
+            BTreeSet::new(),
+            Blob::new(vec![1]),
+        ),
+        FORWARD,
     )
     .await
     .expect("created after empty sync");
@@ -177,7 +197,7 @@ async fn overflowing_peer_response_recovers_before_synced_snapshot() {
     let a = node(10, MemoryStorage::new());
     let b = node(11, MemoryStorage::new());
     let id = SedimentreeId::new([35; 32]);
-    let commits = (0..260_u32)
+    let commits: Vec<_> = (0..260_u32)
         .map(|n| {
             let mut head = [0; 32];
             head[..4].copy_from_slice(&n.to_le_bytes());
@@ -192,7 +212,7 @@ async fn overflowing_peer_response_recovers_before_synced_snapshot() {
             (commit, blob)
         })
         .collect();
-    b.store_built_batch(id, commits, vec![])
+    b.add(id, commits, AddOptions::default())
         .await
         .expect("batch");
     connect(&a, &b).await;
@@ -216,6 +236,7 @@ async fn overflowing_peer_response_recovers_before_synced_snapshot() {
                 assert_eq!(count, 260);
                 checked = true;
             }
+            WatchEvent::Lookup(_) => unreachable!("not requested"),
             WatchEvent::PeerStates { peers } => {
                 assert!(crate::is_synced(&peers, b.peer_id()));
                 assert!(recovered && checked);
@@ -234,11 +255,15 @@ async fn cached_loading_keeps_streaming_while_peer_is_stalled() {
     let b = node(41, MemoryStorage::new());
     connect(&a, &b).await.pause();
     let id = SedimentreeId::new([40; 32]);
-    a.store_commit(
+    a.add(
         id,
-        CommitId::new([1; 32]),
-        BTreeSet::new(),
-        Blob::new(vec![1]),
+        subduction_core::test_utils::commit_record(
+            id,
+            CommitId::new([1; 32]),
+            BTreeSet::new(),
+            Blob::new(vec![1]),
+        ),
+        AddOptions::default(),
     )
     .await
     .expect("cached");
@@ -255,11 +280,15 @@ async fn cached_loading_keeps_streaming_while_peer_is_stalled() {
     // and a stalled peer must not prevent local updates from being delivered.
     tokio::time::sleep(Duration::from_millis(60)).await;
     assert!(a.get_peer_subscriptions(b.peer_id()).await.is_empty());
-    a.store_commit(
+    a.add(
         id,
-        CommitId::new([2; 32]),
-        BTreeSet::new(),
-        Blob::new(vec![2]),
+        subduction_core::test_utils::commit_record(
+            id,
+            CommitId::new([2; 32]),
+            BTreeSet::new(),
+            Blob::new(vec![2]),
+        ),
+        AddOptions::default(),
     )
     .await
     .expect("ongoing");
@@ -277,11 +306,15 @@ async fn configured_timeout_does_not_interrupt_recovery_delivery() {
     let b = node(111, MemoryStorage::new());
     connect(&a, &b).await.pause();
     let id = SedimentreeId::new([110; 32]);
-    a.store_commit(
+    a.add(
         id,
-        CommitId::new([1; 32]),
-        BTreeSet::new(),
-        Blob::new(vec![1]),
+        subduction_core::test_utils::commit_record(
+            id,
+            CommitId::new([1; 32]),
+            BTreeSet::new(),
+            Blob::new(vec![1]),
+        ),
+        AddOptions::default(),
     )
     .await
     .expect("cached");
@@ -294,19 +327,19 @@ async fn configured_timeout_does_not_interrupt_recovery_delivery() {
         super::next(&mut stream).await,
         WatchEvent::StorageChecked
     ));
-    // Deletion invalidates observation; recreate with enough items that the
-    // one-slot delivery queue cannot hold the entire recovery snapshot.
-    a.remove_sedimentree(id).await.expect("invalidate");
-    for n in 2..5 {
-        a.store_commit(
+    // Force the existing watch to recover without deleting its epoch.
+    a.add(
+        id,
+        subduction_core::test_utils::commit_record(
             id,
-            CommitId::new([n; 32]),
+            CommitId::new([2; 32]),
             BTreeSet::new(),
-            Blob::new(vec![n]),
-        )
-        .await
-        .expect("recreate");
-    }
+            Blob::new(vec![2; 5 * 1024 * 1024]),
+        ),
+        AddOptions::default(),
+    )
+    .await
+    .expect("store oversized update");
     assert!(matches!(
         super::next(&mut stream).await,
         WatchEvent::RescanRequired
@@ -322,12 +355,14 @@ async fn configured_timeout_does_not_interrupt_recovery_delivery() {
         match super::next(&mut stream).await {
             WatchEvent::Item(_) => count += 1,
             WatchEvent::StorageChecked => break,
-            event @ (WatchEvent::PeerStates { .. } | WatchEvent::RescanRequired) => {
+            event @ (WatchEvent::PeerStates { .. }
+            | WatchEvent::RescanRequired
+            | WatchEvent::Lookup(_)) => {
                 panic!("unexpected recovery event: {event:?}")
             }
         }
     }
-    assert_eq!(count, 3);
+    assert_eq!(count, 2);
     a.shutdown();
     b.shutdown();
 }
@@ -337,19 +372,27 @@ async fn cached_loading_syncs_stale_contents_and_subscribes() {
     let a = node(80, MemoryStorage::new());
     let b = node(81, MemoryStorage::new());
     let id = SedimentreeId::new([80; 32]);
-    a.store_commit(
+    a.add(
         id,
-        CommitId::new([1; 32]),
-        BTreeSet::new(),
-        Blob::new(vec![1]),
+        subduction_core::test_utils::commit_record(
+            id,
+            CommitId::new([1; 32]),
+            BTreeSet::new(),
+            Blob::new(vec![1]),
+        ),
+        AddOptions::default(),
     )
     .await
     .expect("cached");
-    b.store_commit(
+    b.add(
         id,
-        CommitId::new([2; 32]),
-        BTreeSet::new(),
-        Blob::new(vec![2]),
+        subduction_core::test_utils::commit_record(
+            id,
+            CommitId::new([2; 32]),
+            BTreeSet::new(),
+            Blob::new(vec![2]),
+        ),
+        AddOptions::default(),
     )
     .await
     .expect("remote");
@@ -370,11 +413,15 @@ async fn cached_loading_syncs_stale_contents_and_subscribes() {
     assert!(matches!(super::next(&mut stream).await,
         WatchEvent::PeerStates { peers } if crate::is_synced(&peers, b.peer_id())));
     assert!(a.get_peer_subscriptions(b.peer_id()).await.contains(&id));
-    b.add_commit(
+    b.add(
         id,
-        CommitId::new([3; 32]),
-        BTreeSet::new(),
-        Blob::new(vec![3]),
+        subduction_core::test_utils::commit_record(
+            id,
+            CommitId::new([3; 32]),
+            BTreeSet::new(),
+            Blob::new(vec![3]),
+        ),
+        FORWARD,
     )
     .await
     .expect("push");
@@ -392,11 +439,15 @@ async fn loading_subscribes_to_all_current_peers(cached: bool) {
     let a = node(90, MemoryStorage::new());
     let id = SedimentreeId::new([90; 32]);
     if cached {
-        a.store_commit(
+        a.add(
             id,
-            CommitId::new([1; 32]),
-            BTreeSet::new(),
-            Blob::new(vec![1]),
+            subduction_core::test_utils::commit_record(
+                id,
+                CommitId::new([1; 32]),
+                BTreeSet::new(),
+                Blob::new(vec![1]),
+            ),
+            AddOptions::default(),
         )
         .await
         .expect("cached");
@@ -404,11 +455,15 @@ async fn loading_subscribes_to_all_current_peers(cached: bool) {
     let mut peers = Vec::new();
     for seed in 91..96 {
         let b = node(seed, MemoryStorage::new());
-        b.store_commit(
+        b.add(
             id,
-            CommitId::new([1; 32]),
-            BTreeSet::new(),
-            Blob::new(vec![1]),
+            subduction_core::test_utils::commit_record(
+                id,
+                CommitId::new([1; 32]),
+                BTreeSet::new(),
+                Blob::new(vec![1]),
+            ),
+            AddOptions::default(),
         )
         .await
         .expect("remote");
@@ -451,11 +506,15 @@ async fn cached_fetch_still_does_not_contact_peers() {
     let a = node(100, MemoryStorage::new());
     let b = node(101, MemoryStorage::new());
     let id = SedimentreeId::new([100; 32]);
-    a.store_commit(
+    a.add(
         id,
-        CommitId::new([1; 32]),
-        BTreeSet::new(),
-        Blob::new(vec![1]),
+        subduction_core::test_utils::commit_record(
+            id,
+            CommitId::new([1; 32]),
+            BTreeSet::new(),
+            Blob::new(vec![1]),
+        ),
+        AddOptions::default(),
     )
     .await
     .expect("cached");
@@ -480,11 +539,15 @@ async fn slow_cached_delivery_has_no_overall_deadline() {
     let a = node_with_timeout(42, MemoryStorage::new(), Duration::from_millis(30));
     let id = SedimentreeId::new([41; 32]);
     for n in [1, 2] {
-        a.store_commit(
+        a.add(
             id,
-            CommitId::new([n; 32]),
-            BTreeSet::new(),
-            Blob::new(vec![n]),
+            subduction_core::test_utils::commit_record(
+                id,
+                CommitId::new([n; 32]),
+                BTreeSet::new(),
+                Blob::new(vec![n]),
+            ),
+            AddOptions::default(),
         )
         .await
         .expect("cached");
@@ -561,11 +624,15 @@ async fn nonsupplier_snapshot_keeps_other_round_alive(rejected_offer: bool) {
     else {
         panic!("request")
     };
-    a.store_commit(
+    a.add(
         id,
-        CommitId::new([1; 32]),
-        BTreeSet::new(),
-        Blob::new(vec![1]),
+        subduction_core::test_utils::commit_record(
+            id,
+            CommitId::new([1; 32]),
+            BTreeSet::new(),
+            Blob::new(vec![1]),
+        ),
+        AddOptions::default(),
     )
     .await
     .expect("concurrent data");
@@ -736,11 +803,15 @@ async fn dropping_a_loaded_watcher_leaves_its_subscription_node_owned() {
     let a = node(49, MemoryStorage::new());
     let b = node(50, MemoryStorage::new());
     let id = SedimentreeId::new([43; 32]);
-    b.store_commit(
+    b.add(
         id,
-        CommitId::new([1; 32]),
-        BTreeSet::new(),
-        Blob::new(vec![1]),
+        subduction_core::test_utils::commit_record(
+            id,
+            CommitId::new([1; 32]),
+            BTreeSet::new(),
+            Blob::new(vec![1]),
+        ),
+        AddOptions::default(),
     )
     .await
     .expect("seed");
@@ -770,11 +841,15 @@ async fn collecting_unknown_tree_uses_supplier_readiness_and_establishes_no_subs
     let wedged = node(63, MemoryStorage::new());
     for n in 0..3 {
         supplier
-            .store_commit(
+            .add(
                 id,
-                CommitId::new([n; 32]),
-                BTreeSet::new(),
-                Blob::new(vec![n]),
+                subduction_core::test_utils::commit_record(
+                    id,
+                    CommitId::new([n; 32]),
+                    BTreeSet::new(),
+                    Blob::new(vec![n]),
+                ),
+                AddOptions::default(),
             )
             .await
             .expect("seed");
@@ -808,11 +883,15 @@ async fn collecting_overflow_recovers_before_returning_and_preserves_timeout_err
     for n in 0..260_u32 {
         let mut head = [0; 32];
         head[..4].copy_from_slice(&n.to_le_bytes());
-        b.store_commit(
+        b.add(
             id,
-            CommitId::new(head),
-            BTreeSet::new(),
-            Blob::new(n.to_le_bytes().to_vec()),
+            subduction_core::test_utils::commit_record(
+                id,
+                CommitId::new(head),
+                BTreeSet::new(),
+                Blob::new(n.to_le_bytes().to_vec()),
+            ),
+            AddOptions::default(),
         )
         .await
         .expect("seed");

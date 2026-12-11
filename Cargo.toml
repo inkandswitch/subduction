@@ -98,8 +98,8 @@ hyper = { version = "1.6", default-features = false }
 hyper-util = { version = "0.1", default-features = false }
 js-sys = { version = "=0.3.98", default-features = false }
 keyhive_codec = { version = "0.1.0", default-features = false }
-keyhive_content = { version = "0.5.0", default-features = false }
-keyhive_core = "0.13.0"
+keyhive_content = { version = "0.6.0", default-features = false }
+keyhive_core = "0.14.1"
 keyhive_crypto = { version = "0.7.0", default-features = false }
 keyline = { version = "0.5.0", default-features = false }
 keyline_memory = { version = "0.5.0", default-features = false }
@@ -302,3 +302,13 @@ opt-level = 2
 
 [profile.wasm-debug.package.sedimentree_core]
 opt-level = 2
+
+# keyhive integration branch (inkandswitch/keyhive#417, `integration/published-keys`): pin a rev from it
+[patch.crates-io]
+beekem = { git = "https://github.com/inkandswitch/keyhive", rev = "3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30" }
+keyhive_codec = { git = "https://github.com/inkandswitch/keyhive", rev = "3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30" }
+keyhive_content = { git = "https://github.com/inkandswitch/keyhive", rev = "3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30" }
+keyhive_core = { git = "https://github.com/inkandswitch/keyhive", rev = "3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30" }
+keyhive_crypto = { git = "https://github.com/inkandswitch/keyhive", rev = "3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30" }
+keyline = { git = "https://github.com/inkandswitch/keyhive", rev = "3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30" }
+keyline_memory = { git = "https://github.com/inkandswitch/keyhive", rev = "3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30" }

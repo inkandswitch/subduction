@@ -14,9 +14,22 @@
 //! registration, and the authorization policy (legacy IDs included). The
 //! server can't be inspected directly; what it allows shows in whether it
 //! authorizes a sync and in what the clients receive.
+//!
+//! The membership scenario also runs against a deployed server, over
+//! WebSocket as real clients connect, with fresh keys each run:
+//!
+//! ```sh
+//! SUBDUCTION_E2E_URL=wss://staging.subduction.sync.inkandswitch.com \
+//!   cargo test -p subduction_cli --test keyhive_e2e -- --ignored deployed
+//! ```
+//!
+//! The service name defaults to the URL's host; set
+//! `SUBDUCTION_E2E_SERVICE_NAME` if the server uses another. Add
+//! `--nocapture` to see how long each step took to converge.
 
 use std::{
     collections::BTreeSet,
+    future::IntoFuture,
     process::{Child, Command, Stdio},
     sync::Arc,
     time::Duration,
@@ -31,6 +44,7 @@ use keyhive_core::{
 use keyhive_crypto::identifier::Identifier;
 use keyline::power::Power;
 use nonempty::nonempty;
+use rand::{Rng, rand_core::UnwrapErr, rngs::SysRng};
 use reqwest::header::HeaderValue;
 use sedimentree_core::{
     blob::Blob, depth::CountLeadingZeroBytes, id::SedimentreeId, loose_commit::id::CommitId,
@@ -40,10 +54,12 @@ use subduction_core::{
     connection::{stats::SyncStats, test_utils::TokioSpawn},
     effects::config::Config,
     handler::sync::SyncHandler,
+    handshake::audience::Audience,
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{AddOptions, Subduction, WriteSync, builder::SubductionBuilder},
+    test_utils::commit_record,
     timeout::call::CallTimeout,
     timestamp::TimestampSeconds,
     transport::message::MessageTransport,
@@ -57,32 +73,45 @@ use subduction_http_longpoll::{
 use subduction_keyhive::{
     change_id::ChangeId,
     protocol::is_known_agent,
-    test_utils::node::{CONVERGENCE_TIMEOUT, Node, eventually},
+    test_utils::node::{CONVERGENCE_TIMEOUT, Node, NodeTransport, eventually},
 };
-use subduction_websocket::timeout::FuturesTimerTimeout;
+use subduction_websocket::{timeout::FuturesTimerTimeout, tokio::client::TokioWebSocketClient};
 use testresult::TestResult;
+use tungstenite::http::Uri;
 
 #[path = "common/server_ready.rs"]
 mod server_ready;
 
 type LpNode = Node<HttpLongPollTransport>;
 
-type LpConn = MessageTransport<HttpLongPollTransport>;
-
 /// A client without keyhive's effects: in-memory storage, open policy.
 type OpenEffects = Config<MemoryStorage, OpenPolicy, MemorySigner, FuturesTimerTimeout, TokioSpawn>;
 
 /// A client without keyhive, as legacy documents' users run.
-type OpenClient = Arc<
+type OpenClient<T> = Arc<
     Subduction<
         'static,
         Sendable,
         OpenEffects,
-        LpConn,
-        SyncHandler<Sendable, OpenEffects, LpConn, CountLeadingZeroBytes>,
+        MessageTransport<T>,
+        SyncHandler<Sendable, OpenEffects, MessageTransport<T>, CountLeadingZeroBytes>,
         CountLeadingZeroBytes,
     >,
 >;
+
+/// A server that clients can reach, and how they connect to it.
+trait Endpoint {
+    type Transport: NodeTransport;
+
+    /// Connect `node`, returning the server's peer ID.
+    async fn connect(&self, node: &Node<Self::Transport>) -> TestResult<PeerId>;
+
+    /// Connect a keyhive-free client with signing key `key`.
+    async fn connect_open(
+        &self,
+        key: [u8; 32],
+    ) -> TestResult<(OpenClient<Self::Transport>, PeerId)>;
+}
 
 const SERVICE_NAME: &str = "keyhive-e2e-test";
 const SERVER_KEY_SEED: [u8; 32] = [0x5e; 32];
@@ -90,26 +119,43 @@ const SERVER_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Well under [`CONVERGENCE_TIMEOUT`]: most syncs run inside [`until`], and a
 /// lost long-poll response must leave time to retry.
 const SYNC_TIMEOUT: CallTimeout = CallTimeout::TimeoutMillis(3_000);
+/// A deployed server answers over a real network, under other load: on
+/// staging, a grant has taken 4-14 s to reach a member and CGKA ops up to
+/// 46 s.
+const DEPLOYED_CONVERGENCE_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Alice publishes a document through the server, admits Bob, then revokes
 /// him. Every change reaches the server over `SUK`.
 #[tokio::test]
 async fn the_server_enforces_membership_it_learns_over_suk() -> TestResult {
     let server = Server::spawn().await?;
-    let (alice, bob) = (LpNode::new(0x11).await?, LpNode::new(0x12).await?);
+    enforces_membership(&server, [[0x11; 32], [0x12; 32], [0x13; 32]]).await?;
+    server.stop()
+}
+
+/// [`the_server_enforces_membership_it_learns_over_suk`] against the deployed
+/// server at `SUBDUCTION_E2E_URL`.
+#[tokio::test]
+#[ignore = "needs a deployed server: set SUBDUCTION_E2E_URL to its wss:// URL"]
+async fn a_deployed_server_enforces_membership() -> TestResult {
+    let server = Deployed::from_env()?;
+    enforces_membership(&server, [random_key(), random_key(), random_key()]).await
+}
+
+/// Alice publishes a document through `server`, admits Bob, then revokes him.
+/// Mallory, without keyhive, stands in for a non-member.
+async fn enforces_membership<E: Endpoint>(
+    server: &E,
+    [alice, bob, mallory]: [[u8; 32]; 3],
+) -> TestResult {
+    let (alice, bob) = (Node::from_key(alice).await?, Node::from_key(bob).await?);
     let (alice, bob) = (&alice, &bob);
     let server_peer = server.connect(alice).await?;
     server.connect(bob).await?;
     let server_id = Identifier::from_bytes(*server_peer.as_bytes())?;
 
     for client in [alice, bob] {
-        client.sync_keyhive().await?;
-        until("client learns the server", move || async move {
-            is_known_agent(&client.keyhive, server_id)
-                .await
-                .unwrap_or(false)
-        })
-        .await?;
+        meet(client, server_id).await?;
     }
 
     // Bob's invite reaches Alice out of band.
@@ -141,7 +187,7 @@ async fn the_server_enforces_membership_it_learns_over_suk() -> TestResult {
     // Bob's own policy won't sync a document he hasn't heard of, so a client
     // without keyhive stands in for a non-member: its request reaches the
     // server.
-    let (mallory, _) = server.connect_open(0x13).await?;
+    let (mallory, _) = server.connect_open(mallory).await?;
     let (authorized, _) = open_push(&mallory, server_peer, id, 7).await?;
     assert!(!authorized, "a non-member is refused");
 
@@ -213,8 +259,7 @@ async fn the_server_enforces_membership_it_learns_over_suk() -> TestResult {
     let (authorized, _) = sync_tree(bob, server_peer, id).await?;
     assert!(!authorized);
     assert_eq!(commit_count(bob, id).await, 2, "bob misses the new commit");
-
-    server.stop()
+    Ok(())
 }
 
 /// Two peered servers: Alice uses one, Bob the other. What Alice grants or
@@ -237,13 +282,7 @@ async fn a_peered_server_follows_membership_from_its_peer() -> TestResult {
     let id_b = Identifier::from_bytes(*peer_b.as_bytes())?;
 
     for (client, server_id) in [(alice, id_a), (bob, id_b)] {
-        client.sync_keyhive().await?;
-        until("client learns its server", move || async move {
-            is_known_agent(&client.keyhive, server_id)
-                .await
-                .unwrap_or(false)
-        })
-        .await?;
+        meet(client, server_id).await?;
     }
 
     // Alice knows Bob and his server out of band.
@@ -317,8 +356,8 @@ async fn a_peered_server_follows_membership_from_its_peer() -> TestResult {
 #[tokio::test]
 async fn legacy_documents_need_no_membership() -> TestResult {
     let server = Server::spawn().await?;
-    let (carol, server_peer) = server.connect_open(0x21).await?;
-    let (dave, _) = server.connect_open(0x22).await?;
+    let (carol, server_peer) = server.connect_open([0x21; 32]).await?;
+    let (dave, _) = server.connect_open([0x22; 32]).await?;
 
     let mut legacy = [0; 32];
     legacy[..16].copy_from_slice(&[7; 16]);
@@ -421,35 +460,6 @@ impl Server {
         Ok(ContactCard::from_bytes(&resp.bytes().await?)?)
     }
 
-    /// Connect `node` to the server over HTTP long-poll, returning the
-    /// server's peer ID.
-    async fn connect(&self, node: &LpNode) -> TestResult<PeerId> {
-        let auth = self.handshake(node.signer()).await?;
-        let server_peer = auth.peer_id();
-        node.attach(auth.map(MessageTransport::new)).await?;
-        Ok(server_peer)
-    }
-
-    /// Connect a keyhive-free client with signing key `[seed; 32]`.
-    async fn connect_open(&self, seed: u8) -> TestResult<(OpenClient, PeerId)> {
-        let signer = MemorySigner::from_bytes(&[seed; 32]);
-        let (client, _handler, listener, manager) = SubductionBuilder::new()
-            .signer(signer.clone())
-            .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
-            .spawner(TokioSpawn)
-            .timer(FuturesTimerTimeout)
-            .build::<Sendable, LpConn>();
-        tokio::spawn(listener);
-        tokio::spawn(manager);
-
-        let auth = self.handshake(&signer).await?;
-        let server_peer = auth.peer_id();
-        client
-            .add_connection(auth.map(MessageTransport::new))
-            .await?;
-        Ok((client, server_peer))
-    }
-
     /// Open an HTTP long-poll session, driving it in the background.
     async fn handshake(
         &self,
@@ -476,6 +486,31 @@ impl Server {
     }
 }
 
+impl Endpoint for Server {
+    type Transport = HttpLongPollTransport;
+
+    async fn connect(&self, node: &LpNode) -> TestResult<PeerId> {
+        let auth = self.handshake(node.signer()).await?;
+        let server_peer = auth.peer_id();
+        node.attach(auth.map(MessageTransport::new)).await?;
+        Ok(server_peer)
+    }
+
+    async fn connect_open(
+        &self,
+        key: [u8; 32],
+    ) -> TestResult<(OpenClient<HttpLongPollTransport>, PeerId)> {
+        let signer = MemorySigner::from_bytes(&key);
+        let client = open_client(&signer);
+        let auth = self.handshake(&signer).await?;
+        let server_peer = auth.peer_id();
+        client
+            .add_connection(auth.map(MessageTransport::new))
+            .await?;
+        Ok((client, server_peer))
+    }
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         drop(self.child.kill());
@@ -483,19 +518,121 @@ impl Drop for Server {
     }
 }
 
-/// Poll `check` until it holds.
+/// A deployed server, reached over WebSocket as real clients connect.
+struct Deployed {
+    url: Uri,
+    service_name: String,
+}
+
+impl Deployed {
+    fn from_env() -> TestResult<Self> {
+        let url: Uri = std::env::var("SUBDUCTION_E2E_URL")?.parse()?;
+        let service_name = match std::env::var("SUBDUCTION_E2E_SERVICE_NAME") {
+            Ok(name) => name,
+            Err(_) => url
+                .host()
+                .ok_or("SUBDUCTION_E2E_URL has no host")?
+                .to_owned(),
+        };
+        Ok(Self { url, service_name })
+    }
+
+    /// Open a WebSocket session, driving it in the background.
+    async fn handshake(
+        &self,
+        signer: &MemorySigner,
+    ) -> TestResult<Authenticated<TokioWebSocketClient, Sendable>> {
+        let (authenticated, listener, sender, keepalive) = TokioWebSocketClient::new(
+            self.url.clone(),
+            signer.clone(),
+            Audience::discover(self.service_name.as_bytes()),
+        )
+        .await?;
+        tokio::spawn(listener.into_future());
+        tokio::spawn(sender.into_future());
+        tokio::spawn(keepalive.into_future());
+        Ok(authenticated)
+    }
+}
+
+impl Endpoint for Deployed {
+    type Transport = TokioWebSocketClient;
+
+    async fn connect(&self, node: &Node<Self::Transport>) -> TestResult<PeerId> {
+        let auth = self.handshake(node.signer()).await?;
+        let server_peer = auth.peer_id();
+        node.attach(auth.map(MessageTransport::new)).await?;
+        Ok(server_peer)
+    }
+
+    async fn connect_open(
+        &self,
+        key: [u8; 32],
+    ) -> TestResult<(OpenClient<Self::Transport>, PeerId)> {
+        let signer = MemorySigner::from_bytes(&key);
+        let client = open_client(&signer);
+        let auth = self.handshake(&signer).await?;
+        let server_peer = auth.peer_id();
+        client
+            .add_connection(auth.map(MessageTransport::new))
+            .await?;
+        Ok((client, server_peer))
+    }
+}
+
+/// A keyhive-free client signing with `signer`, its tasks running.
+fn open_client<T: NodeTransport>(signer: &MemorySigner) -> OpenClient<T> {
+    let (client, _handler, listener, manager) = SubductionBuilder::new()
+        .signer(signer.clone())
+        .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
+        .spawner(TokioSpawn)
+        .timer(FuturesTimerTimeout)
+        .build::<Sendable, MessageTransport<T>>();
+    tokio::spawn(listener);
+    tokio::spawn(manager);
+    client
+}
+
+/// A fresh signing key, so runs against a deployed server share no state.
+fn random_key() -> [u8; 32] {
+    let mut key = [0; 32];
+    UnwrapErr(SysRng).fill_bytes(&mut key);
+    key
+}
+
+/// Sync `client`'s keyhive until it knows the server `server_id`.
+async fn meet<T: NodeTransport>(client: &Node<T>, server_id: Identifier) -> TestResult {
+    client.sync_keyhive().await?;
+    until("client learns its server", move || async move {
+        is_known_agent(&client.keyhive, server_id)
+            .await
+            .unwrap_or(false)
+    })
+    .await
+}
+
+/// Poll `check` until it holds, logging how long it took (shown with
+/// `--nocapture`).
 async fn until<F: FnMut() -> Fut, Fut: Future<Output = bool>>(
     what: &'static str,
     check: F,
 ) -> TestResult {
-    eventually(what, CONVERGENCE_TIMEOUT, check).await?;
+    let timeout = if std::env::var_os("SUBDUCTION_E2E_URL").is_some() {
+        DEPLOYED_CONVERGENCE_TIMEOUT
+    } else {
+        CONVERGENCE_TIMEOUT
+    };
+    let start = std::time::Instant::now();
+    let converged = eventually(what, timeout, check).await;
+    eprintln!("{:>7.2} s  {what}", start.elapsed().as_secs_f64());
+    converged?;
     Ok(())
 }
 
 /// Poll `check` until it holds, running `node`'s keyhive sync before each
 /// try: what it waits for may not have reached the server yet.
-async fn until_synced<F: FnMut() -> Fut, Fut: Future<Output = bool>>(
-    node: &LpNode,
+async fn until_synced<T: NodeTransport, F: FnMut() -> Fut, Fut: Future<Output = bool>>(
+    node: &Node<T>,
     what: &'static str,
     mut check: F,
 ) -> TestResult {
@@ -510,13 +647,20 @@ async fn until_synced<F: FnMut() -> Fut, Fut: Future<Output = bool>>(
     .await
 }
 
-async fn commit(node: &LpNode, id: SedimentreeId, seed: u8) -> TestResult {
+async fn commit<T: NodeTransport>(node: &Node<T>, id: SedimentreeId, seed: u8) -> TestResult {
     node.subduction
-        .add_commit(
+        .add(
             id,
-            CommitId::new([seed; 32]),
-            BTreeSet::new(),
-            Blob::new(vec![seed; 8]),
+            commit_record(
+                id,
+                CommitId::new([seed; 32]),
+                BTreeSet::new(),
+                Blob::new(vec![seed; 8]),
+            ),
+            AddOptions {
+                sync: WriteSync::Forward,
+                ..Default::default()
+            },
         )
         .await?;
     Ok(())
@@ -524,8 +668,8 @@ async fn commit(node: &LpNode, id: SedimentreeId, seed: u8) -> TestResult {
 
 /// Sync one tree with the server, both ways: whether the server authorized
 /// it, and what moved.
-async fn sync_tree(
-    node: &LpNode,
+async fn sync_tree<T: NodeTransport>(
+    node: &Node<T>,
     server: PeerId,
     id: SedimentreeId,
 ) -> TestResult<(bool, SyncStats)> {
@@ -538,18 +682,25 @@ async fn sync_tree(
 
 /// Author a commit of `id` on a keyhive-free `client` and sync the tree with
 /// the server: whether the server authorized it, and what moved.
-async fn open_push(
-    client: &OpenClient,
+async fn open_push<T: NodeTransport>(
+    client: &OpenClient<T>,
     server: PeerId,
     id: SedimentreeId,
     seed: u8,
 ) -> TestResult<(bool, SyncStats)> {
     client
-        .add_commit(
+        .add(
             id,
-            CommitId::new([seed; 32]),
-            BTreeSet::new(),
-            Blob::new(vec![seed; 8]),
+            commit_record(
+                id,
+                CommitId::new([seed; 32]),
+                BTreeSet::new(),
+                Blob::new(vec![seed; 8]),
+            ),
+            AddOptions {
+                sync: WriteSync::Forward,
+                ..Default::default()
+            },
         )
         .await?;
     let (authorized, stats, _errors) = client
@@ -558,7 +709,7 @@ async fn open_push(
     Ok((authorized, stats))
 }
 
-async fn commit_count(node: &LpNode, id: SedimentreeId) -> usize {
+async fn commit_count<T: NodeTransport>(node: &Node<T>, id: SedimentreeId) -> usize {
     node.subduction.get_commits(id).await.map_or(0, |c| c.len())
 }
 

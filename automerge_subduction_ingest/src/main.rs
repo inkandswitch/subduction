@@ -28,8 +28,11 @@ use sedimentree_core::{
     sedimentree::Sedimentree,
 };
 use subduction_core::{
-    handshake::audience::Audience, policy::open::OpenPolicy, storage::memory::MemoryStorage,
-    subduction::builder::SubductionBuilder, timeout::call::CallTimeout,
+    handshake::audience::Audience,
+    policy::open::OpenPolicy,
+    storage::memory::MemoryStorage,
+    subduction::{AddOptions, builder::SubductionBuilder},
+    timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
 use subduction_crypto::signer::memory::MemorySigner;
@@ -319,7 +322,7 @@ async fn main() -> Result<()> {
         .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
         .timer(TimeoutTokio)
-        .build::<Sendable, MessageTransport<TokioWebSocketClient<MemorySigner>>>();
+        .build::<Sendable, MessageTransport<TokioWebSocketClient>>();
 
     tokio::spawn(async move {
         if let Err(e) = listener_fut.await {
@@ -372,16 +375,17 @@ async fn main() -> Result<()> {
     // the inner roundtrip is left uncapped (the cancel-safe future is dropped if
     // our outer deadline elapses).
     tokio::time::timeout(timeout_dur, async {
+        let batch =
+            subduction_core::subduction::Batch::from_tree(&result.sedimentree, result.blobs)?;
         subduction
-            .add_sedimentree(
-                sed_id,
-                result.sedimentree,
-                result.blobs,
-                CallTimeout::Uncapped,
-            )
+            .add(sed_id, batch, AddOptions::default())
             .await
-            .map(|_per_peer| ())
-            .map_err(|e| eyre!("upload failed: {e}"))
+            .map_err(|e| eyre!("upload failed: {e}"))?;
+        subduction
+            .sync_with_peer(&server_peer_id, sed_id, true, CallTimeout::Uncapped)
+            .await
+            .map(|_| ())
+            .map_err(|e| eyre!("sync failed: {e}"))
     })
     .await
     .map_err(|_| eyre!("sync timed out after {}s", args.timeout))??;

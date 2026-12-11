@@ -8,7 +8,7 @@ use alloc::{
 use future_form::Local;
 use subduction_core::{
     handshake::AuthenticateError,
-    subduction::error::{AddConnectionError, HydrationError, IoError, ListenError, WriteError},
+    subduction::error::{AddConnectionError, HydrationError, IoError, ListenError},
 };
 use thiserror::Error;
 use wasm_bindgen::JsValue;
@@ -76,25 +76,6 @@ impl From<WasmIoError> for JsValue {
     fn from(err: WasmIoError) -> Self {
         let js_err = js_sys::Error::new(&err.to_string());
         js_err.set_name("IoError");
-        js_err.into()
-    }
-}
-
-/// A Wasm wrapper around the [`WriteError`] type.
-///
-/// This includes errors related to write operations,
-/// including policy rejections.
-#[derive(Debug, Error)]
-#[error(transparent)]
-pub struct WasmWriteError(
-    #[from]
-    WriteError<Local, JsStorage, MessageTransport<ManagedTransport>, WireMessage, JsPolicyDenied>,
-);
-
-impl From<WasmWriteError> for JsValue {
-    fn from(err: WasmWriteError) -> Self {
-        let js_err = js_sys::Error::new(&err.to_string());
-        js_err.set_name("WriteError");
         js_err.into()
     }
 }

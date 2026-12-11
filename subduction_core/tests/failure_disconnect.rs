@@ -238,7 +238,7 @@ async fn failure_removal_schedules_once_without_waiting_or_touching_sibling() ->
     owner_a.finish();
     finished(&a).await?;
     owner_b.finish();
-    node.core.disconnect_all().await?;
+    assert!(node.core.disconnect(&b).await?);
     assert_eq!(calls(&b), 1);
     Ok(())
 }
@@ -260,23 +260,36 @@ async fn explicit_disconnect_still_waits_and_returns_error_without_duplicate_tas
 }
 
 #[tokio::test]
-async fn explicit_bulk_apis_do_not_schedule_duplicate_cleanup() -> TestResult {
-    for per_peer in [false, true] {
-        let node = TestNode::new();
-        let (a, owner_a) = connection(2, false);
-        let (b, owner_b) = connection(2, false);
-        node.core.add_connection(a.clone()).await?;
-        node.core.add_connection(b.clone()).await?;
-        owner_a.finish();
-        owner_b.finish();
-        if per_peer {
-            assert!(node.core.disconnect_from_peer(&a.peer_id()).await?);
-        } else {
-            node.core.disconnect_all().await?;
-        }
-        assert_eq!(calls(&a), 1);
-        assert_eq!(calls(&b), 1);
-    }
+async fn peer_disconnect_does_not_schedule_duplicate_cleanup() -> TestResult {
+    let node = TestNode::new();
+    let (a, owner_a) = connection(2, false);
+    let (b, owner_b) = connection(2, false);
+    node.core.add_connection(a.clone()).await?;
+    node.core.add_connection(b.clone()).await?;
+    owner_a.finish();
+    owner_b.finish();
+    assert!(node.core.disconnect_from_peer(&a.peer_id()).await?);
+    assert_eq!(calls(&a), 1);
+    assert_eq!(calls(&b), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_joins_every_registered_disconnect_even_if_one_fails() -> TestResult {
+    let mut node = TestNode::new();
+    let (a, owner_a) = connection(2, true);
+    let (b, owner_b) = connection(3, false);
+    node.core.add_connection(a.clone()).await?;
+    node.core.add_connection(b.clone()).await?;
+    owner_a.finish(); // One disconnect fails immediately; the other is gated.
+    node.core.shutdown();
+    owner_b.started().await?;
+    assert!(!node.listener.is_finished());
+    owner_b.finish();
+    tokio::time::timeout(Duration::from_secs(3), &mut node.listener).await??;
+    assert!(b.inner().inner().finished.load(Ordering::SeqCst));
+    assert_eq!(calls(&a), 1);
+    assert_eq!(calls(&b), 1);
     Ok(())
 }
 
@@ -305,7 +318,7 @@ async fn protocol_failure(bytes: &[u8]) -> TestResult {
     sibling_owner.finish();
     finished(&failed).await?;
     finished(&other).await?;
-    node.core.disconnect_all().await?;
+    assert!(node.core.disconnect(&sibling).await?);
     Ok(())
 }
 #[tokio::test]

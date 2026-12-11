@@ -7,6 +7,7 @@ This directory contains protocol design documents for Subduction.
 | Document                          | Purpose                                      |
 |-----------------------------------|----------------------------------------------|
 | [`assumptions`](./assumptions.md) | Protocol assumptions and invariants          |
+| [`dialers`](./dialers.md)          | Managed outbound connections, retries, and bounded startup and recovery windows |
 | [`ephemeral`](./ephemeral.md)     | Best-effort pub/sub for transient signals (cursors, presence, etc.) |
 | [`handshake`](./handshake.md)     | Mutual authentication via Ed25519 signatures |
 | [`minimized_tree_store`](./minimized_tree_store.md) | Caching built trees, and sharing that cache between nodes |

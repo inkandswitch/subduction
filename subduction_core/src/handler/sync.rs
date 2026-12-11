@@ -19,7 +19,6 @@ use alloc::{sync::Arc, vec::Vec};
 use async_lock::Mutex;
 use core::fmt::Debug;
 use future_form::{FutureForm, Local, Sendable, future_form};
-use nonempty::NonEmpty;
 use sedimentree_core::{
     blob::Blob,
     collections::{Map, Set},
@@ -90,7 +89,7 @@ pub struct SyncHandler<
     R: RemoteHeadsObserver = NoRemoteHeadsObserver,
 > {
     minimized_tree_store: E::MinimizedTreeStore,
-    connections: Arc<Mutex<Map<PeerId, NonEmpty<Authenticated<Conn, Async>>>>>,
+    connections: crate::subduction::links::LinkView<Conn, Async>,
     subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>>,
     storage: StoragePowerbox<E::Storage, E::Policy, Async>,
     depth_metric: Metric,
@@ -158,7 +157,7 @@ impl<
     #[allow(clippy::type_complexity)]
     pub fn new(
         minimized_tree_store: E::MinimizedTreeStore,
-        connections: Arc<Mutex<Map<PeerId, NonEmpty<Authenticated<Conn, Async>>>>>,
+        connections: crate::subduction::links::LinkView<Conn, Async>,
         subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>>,
         storage: StoragePowerbox<E::Storage, E::Policy, Async>,
         depth_metric: Metric,
@@ -193,7 +192,7 @@ impl<
     #[allow(clippy::type_complexity)]
     pub fn with_remote_heads_observer(
         minimized_tree_store: E::MinimizedTreeStore,
-        connections: Arc<Mutex<Map<PeerId, NonEmpty<Authenticated<Conn, Async>>>>>,
+        connections: crate::subduction::links::LinkView<Conn, Async>,
         subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>>,
         storage: StoragePowerbox<E::Storage, E::Policy, Async>,
         depth_metric: Metric,
@@ -236,14 +235,14 @@ impl<
         Arc::clone(&self.requestor_tally)
     }
 
-    /// Returns the shared connections map.
+    /// Returns a read-only view of this node's live routes.
     ///
-    /// Use this to share the connection map with other handlers (e.g.,
+    /// Use this to share live routes with other handlers (e.g.,
     /// [`EphemeralHandler`]) that need to send messages to connected peers.
     ///
     /// [`EphemeralHandler`]: subduction_ephemeral::handler::EphemeralHandler
     #[allow(clippy::type_complexity)]
-    pub fn connections(&self) -> Arc<Mutex<Map<PeerId, NonEmpty<Authenticated<Conn, Async>>>>> {
+    pub fn connections(&self) -> crate::subduction::links::LinkView<Conn, Async> {
         self.connections.clone()
     }
 
@@ -647,10 +646,11 @@ impl<
             }
         };
 
-        let was_new = self
-            .insert_commit_locally(&putter, verified_meta)
-            .await
-            .map_err(IoError::from)?;
+        let was_new = match self.insert_commit_locally(&putter, verified_meta).await {
+            Ok(was_new) => was_new,
+            Err(MutationError::Superseded) => return Ok(None),
+            Err(error) => return Err(IoError::from(error)),
+        };
 
         // Report heads only after the commit is verified, authorized, and
         // stored. Other paths are weaker: `HeadsUpdate` reports without an
@@ -802,10 +802,11 @@ impl<
             }
         };
 
-        let was_new = self
-            .insert_fragment_locally(&putter, verified_meta)
-            .await
-            .map_err(IoError::from)?;
+        let was_new = match self.insert_fragment_locally(&putter, verified_meta).await {
+            Ok(was_new) => was_new,
+            Err(MutationError::Superseded) => return Ok(None),
+            Err(error) => return Err(IoError::from(error)),
+        };
 
         // Heads reported after verification and storage; see `recv_commit`.
         self.heads_notifier.notify(id, *from, sender_heads).await;
@@ -1192,11 +1193,14 @@ impl<
         id: SedimentreeId,
         diff: SyncDiff,
     ) -> Result<Option<FanOut<Conn, Async>>, IoError<Async, E::Storage, Conn, SyncMessage>> {
+        let fetcher = self.storage.local_fetcher(id);
+        let epoch = fetcher.coordination().epoch();
         let ingested = ingest::recv_batch_sync_response(
             &self.minimized_tree_store,
             &self.storage,
             from,
-            id,
+            fetcher,
+            epoch,
             diff,
         )
         .await?;

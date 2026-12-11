@@ -253,7 +253,7 @@ where
     ///
     /// Returns [`CallError`] on send failure, dropped response, or timeout.
     ///
-    /// [`DEFAULT_ROUNDTRIP_TIMEOUT`]: crate::multiplexer::DEFAULT_ROUNDTRIP_TIMEOUT
+    /// [`DEFAULT_ROUNDTRIP_TIMEOUT`]: crate::timeout::call::DEFAULT_ROUNDTRIP_TIMEOUT
     pub fn call_inner<WireMsg>(
         &self,
         req: BatchSyncRequest,

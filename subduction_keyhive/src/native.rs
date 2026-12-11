@@ -28,7 +28,7 @@ use keyhive_crypto::{
 use keyline::contract::Keyline;
 
 use crate::{
-    access::{AgentEventIndex, ArchiveBytes, KeyhiveAccess, NotIngested, Undecodable},
+    access::{ArchiveBytes, KeyhiveAccess, NotIngested, Undecodable},
     message::{EventBytes, EventHash},
 };
 
@@ -125,15 +125,19 @@ where
         within: Option<&'a BTreeSet<EventHash>>,
     ) -> F::Future<'a, Result<BTreeMap<EventHash, EventBytes>, NativeKeyhiveError<K::Error>>> {
         F::from_future(async move {
-            Ok(Keyhive::static_events_for_agent(self, id)
-                .await
-                .map_err(NativeKeyhiveError::from)?
+            // Keyhive keeps every agent's events until what they are computed
+            // from changes, so this costs one agent's lookup, not a walk.
+            let all = Keyhive::all_agent_events(self).await?;
+            Ok(all
+                .digests_for(id)
                 .into_iter()
-                .filter_map(|(digest, event)| {
+                .filter_map(|digest| {
                     let hash = digest_to_bytes(&digest);
-                    within
-                        .is_none_or(|within| within.contains(&hash))
-                        .then(|| (hash, encode_value(&event)))
+                    if !within.is_none_or(|within| within.contains(&hash)) {
+                        return None;
+                    }
+                    let event = all.events.get(&digest)?;
+                    Some((hash, encode_value(&StaticEvent::from(event.clone()))))
                 })
                 .collect())
         })
@@ -144,47 +148,12 @@ where
         id: Identifier,
     ) -> F::Future<'_, Result<BTreeSet<EventHash>, NativeKeyhiveError<K::Error>>> {
         F::from_future(async move {
-            Ok(Keyhive::static_events_for_agent(self, id)
-                .await
-                .map_err(NativeKeyhiveError::from)?
-                .keys()
+            Ok(Keyhive::all_agent_events(self)
+                .await?
+                .digests_for(id)
+                .iter()
                 .map(digest_to_bytes)
                 .collect())
-        })
-    }
-
-    fn all_agent_events<'a>(
-        &'a self,
-        skip: &'a BTreeSet<EventHash>,
-    ) -> F::Future<'a, Result<AgentEventIndex, NativeKeyhiveError<K::Error>>> {
-        F::from_future(async move {
-            let all = Keyhive::all_agent_events(self)
-                .await
-                .map_err(NativeKeyhiveError::from)?;
-
-            let events = all
-                .events
-                .iter()
-                .filter_map(|(digest, event)| {
-                    let h = digest_to_bytes(digest);
-                    (!skip.contains(&h))
-                        .then(|| (h, encode_value(&StaticEvent::from(event.clone()))))
-                })
-                .collect();
-
-            let agent_hashes = all
-                .agents()
-                .into_iter()
-                .map(|agent| {
-                    let hashes = all.digests_for(agent).iter().map(digest_to_bytes).collect();
-                    (agent.to_bytes(), hashes)
-                })
-                .collect();
-
-            Ok(AgentEventIndex {
-                events,
-                agent_hashes,
-            })
         })
     }
 
@@ -256,10 +225,9 @@ where
 
     fn is_current_archive(&self, archive: &[u8]) -> Result<bool, NativeKeyhiveError<K::Error>> {
         Ok(archive
-            .split_first_chunk::<4>()
-            .is_some_and(|(magic, rest)| {
-                *magic == Archive::<T>::MAGIC && rest.first() == Some(&Archive::<T>::FORMAT)
-            }))
+            .strip_prefix(Archive::<T>::MAGIC.as_slice())
+            .and_then(<[u8]>::first)
+            == Some(&Archive::<T>::VERSION))
     }
 
     fn ingest_archive<'a>(
