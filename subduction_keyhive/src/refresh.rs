@@ -1,18 +1,18 @@
-//! Driving the periodic event cache on a tokio runtime.
+//! Starting rounds with changed peers on a tokio runtime.
 //!
-//! A relay answers every keyhive round from its event cache, so a grant it
-//! ingests reaches the grantee only after the cache is rebuilt. Rebuilding on
-//! a fixed tick alone makes every grant wait for that tick. [`refresh_loop`]
-//! also rebuilds as soon as [`RefreshOnIngest`] reports that a frame changed
-//! keyhive:
+//! A relay's clients only answer its rounds, so a grant the relay ingests
+//! reaches the grantee when a round next covers it. [`refresh_loop`] starts
+//! one as soon as [`RefreshOnIngest`] reports that a frame changed keyhive,
+//! and on a fixed tick as a fallback:
 //!
 //! ```text
 //!   frame ingested ─▶ RefreshOnIngest ─▶ wake ─┐
 //!   tick (fallback) ───────────────────────────┴─▶ refresh_loop
 //!                                                    │
 //!                                                    ▼
-//!                                                  rebuild_cache, if keyhive
-//!                                                  changed, then changed_peers
+//!                                                  changed_peers: every peer
+//!                                                  if keyhive's op count moved,
+//!                                                  else the owed ones
 //!                                                  (tokio blocking pool)
 //!                                                    │
 //!                                                    ▼
@@ -22,13 +22,12 @@
 //!                                                  a round (opening SyncCheck)
 //! ```
 //!
-//! Wakeups that arrive during a pass collapse into one more pass, and the
-//! pause after a pass is at least as long as the pass took, so a stream of
-//! ingests costs at most about half of one core. Starting rounds from this
-//! side lets a peer that only answers rounds catch up as soon as there is
-//! something new for it, instead of on its own next tick. Comparing digests
-//! on every pass, not only after a rebuild, retries a peer whose round did
-//! not get through.
+//! Keyhive caches every agent's events until what they are computed from
+//! changes, so each pair is read from that cache, not rebuilt here. Wakeups
+//! that arrive during a pass collapse into one more pass, and the pause after
+//! a pass is at least as long as the pass took, so a stream of ingests costs
+//! at most about half of one core. Comparing the owed peers on every pass,
+//! not only after a change, retries a peer whose round did not get through.
 
 use alloc::{collections::BTreeSet, sync::Arc};
 use core::{pin::pin, time::Duration};
@@ -46,7 +45,7 @@ use tokio::{
 };
 
 use crate::{
-    CacheVersion, Candidates, KeyhiveAccess, KeyhivePeerId, KeyhiveProtocol, MessageOutcome,
+    Candidates, KeyhiveAccess, KeyhivePeerId, KeyhiveProtocol, MessageOutcome,
     connection::KeyhiveConnection, handler::OutcomeObserver, message::PairDigest,
     storage::KeyhiveStorage,
 };
@@ -74,9 +73,9 @@ impl RefreshOnIngest {
         Self::default()
     }
 
-    /// Ask for a rebuild, as an ingest does.
+    /// Ask for a pass, as an ingest does.
     pub fn wake(&self) {
-        // One stored permit at most: wakes during a rebuild become one more.
+        // One stored permit at most: wakes during a pass become one more.
         self.0.notify_one();
     }
 
@@ -95,7 +94,7 @@ impl OutcomeObserver for RefreshOnIngest {
     }
 }
 
-/// When [`refresh_loop`] rebuilds.
+/// When [`refresh_loop`] compares peers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RefreshSchedule {
     period: Duration,
@@ -103,8 +102,8 @@ pub struct RefreshSchedule {
 }
 
 impl RefreshSchedule {
-    /// Rebuild at least every `period`, and when woken, but never sooner
-    /// after the previous rebuild ended than `min_gap` or that rebuild's own
+    /// Compare at least every `period`, and when woken, but never sooner
+    /// after the previous pass ended than `min_gap` or that pass's own
     /// duration, whichever is longer. `None` if `period` is zero.
     #[must_use]
     pub const fn new(period: Duration, min_gap: Duration) -> Option<Self> {
@@ -115,29 +114,28 @@ impl RefreshSchedule {
         }
     }
 
-    /// The longest the cache goes without a rebuild.
+    /// The longest the loop goes without a pass.
     #[must_use]
     pub const fn period(&self) -> Duration {
         self.period
     }
 
-    /// The shortest pause between the end of one rebuild and the start of
-    /// the next, however quick the rebuild was.
+    /// The shortest pause between the end of one pass and the start of the
+    /// next, however quick the pass was.
     #[must_use]
     pub const fn min_gap(&self) -> Duration {
         self.min_gap
     }
 }
 
-/// Rebuild `protocol`'s event cache if keyhive changed, and start a round
-/// with each peer whose pair digest differs from the one last recorded,
-/// whenever `trigger` is woken and at least every period, as `schedule`
-/// says. Runs until dropped. A period too long to add to the current
-/// `Instant` means the loop runs only when woken.
+/// Start a round with each of `protocol`'s peers whose pair digest differs
+/// from the one last recorded, whenever `trigger` is woken and at least every
+/// period, as `schedule` says. Runs until dropped. A period too long to add
+/// to the current `Instant` means the loop runs only when woken.
 ///
-/// A rebuild is CPU-bound and never yields, so it runs on tokio's blocking
-/// pool: on a worker it would hold up every task scheduled there for its
-/// whole duration, which on a one- or two-core server is most of them.
+/// Comparing every peer hashes each one's pair and never yields, so it runs
+/// on tokio's blocking pool: on a worker it would hold up every task
+/// scheduled there, which on a one- or two-core server is most of them.
 ///
 /// Each round starts in its own task, so a peer whose connection does not
 /// take the frame delays only its own round. A peer whose round is still
@@ -157,17 +155,24 @@ pub async fn refresh_loop<
 ) {
     let runtime = Handle::current();
     let rounds = Rounds::new();
-    let mut compared: Option<CacheVersion> = None;
+    let mut compared: Option<u64> = None;
     let mut tick = time::interval_at(first_tick(schedule.period), schedule.period);
-    // A rebuild longer than the period must not be followed by a burst of
-    // catch-up rebuilds.
+    // A pass longer than the period must not be followed by a burst of
+    // catch-up passes.
     tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     loop {
         let _: Either<_, _> = select(pin!(tick.tick()), pin!(trigger.woken())).await;
         let started = Instant::now();
-        let (version, changed) = rebuild_and_compare(&protocol, &runtime, compared).await;
+        let (total_ops, changed) = compare(&protocol, &runtime, compared).await;
         let took = started.elapsed();
-        compared = version.or(compared);
+        if total_ops.is_some() && total_ops != compared {
+            tracing::debug!(
+                ?took,
+                changed_peers = changed.len(),
+                "keyhive changed; peers compared"
+            );
+        }
+        compared = total_ops.or(compared);
         rounds.start(&protocol, changed);
 
         // Wakes meanwhile collapse into the one stored permit.
@@ -254,43 +259,44 @@ fn first_tick(period: Duration) -> Instant {
         .unwrap_or(now)
 }
 
-/// Rebuild the cache if keyhive changed, then list the peers whose pair
-/// digest differs from the one last recorded, all on the blocking pool.
-/// Returns the cache version compared against, unless the task failed.
+/// List the peers whose pair digest differs from the one last recorded, on
+/// the blocking pool. Returns keyhive's op count compared against, unless it
+/// could not be read or the task failed.
 ///
-/// Every connected peer is compared when the cache changed since
-/// `compared`, whoever rebuilt it; otherwise only the peers owed a round
-/// (just added, or whose last round has not been seen to land), so an idle
-/// pass hashes nothing.
-async fn rebuild_and_compare<
+/// Every connected peer is compared when the op count moved since
+/// `compared`; otherwise only the peers owed a round (just added, or whose
+/// last round has not been seen to land), so an idle pass hashes nothing.
+async fn compare<
     K: KeyhiveAccess<Sendable> + Dupe + Send + Sync + 'static,
     Conn: KeyhiveConnection<Sendable, SendError: 'static> + Send + Sync + 'static,
     Store: KeyhiveStorage<Sendable> + Send + Sync + 'static,
 >(
     protocol: &Arc<KeyhiveProtocol<K, Conn, Store, Sendable>>,
     runtime: &Handle,
-    compared: Option<CacheVersion>,
-) -> (Option<CacheVersion>, Vec<(KeyhivePeerId, PairDigest)>) {
+    compared: Option<u64>,
+) -> (Option<u64>, Vec<(KeyhivePeerId, PairDigest)>) {
     let (protocol, runtime) = (Arc::clone(protocol), runtime.clone());
     task::spawn_blocking(move || {
         runtime.block_on(async {
-            if let Err(error) = protocol.rebuild_cache().await {
-                tracing::warn!(%error, "keyhive cache refresh failed");
-            }
-
-            let version = protocol.cache_version().await;
-            let candidates = if compared == Some(version) {
+            // Read before comparing: a change during the pass makes the next
+            // pass compare every peer again rather than being missed.
+            let total_ops = protocol
+                .total_ops()
+                .await
+                .inspect_err(|error| tracing::warn!(%error, "keyhive op count unreadable"))
+                .ok();
+            let candidates = if total_ops.is_some() && total_ops == compared {
                 Candidates::Owed
             } else {
                 Candidates::All
             };
 
-            (Some(version), protocol.changed_peers(candidates).await)
+            (total_ops, protocol.changed_peers(candidates).await)
         })
     })
     .await
     .unwrap_or_else(|error| {
-        tracing::warn!(%error, "keyhive cache refresh task failed");
+        tracing::warn!(%error, "keyhive peer comparison task failed");
         (None, Vec::new())
     })
 }
@@ -462,34 +468,6 @@ mod tests {
         refresh.abort();
     }
 
-    /// A change another caller already rebuilt into the cache still gets
-    /// its round: the loop compares digests whether or not it rebuilt.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_change_someone_else_rebuilt_still_gets_its_round() {
-        let (protocol, relay, bob_id, bob_inbox) = relay_with_a_stuck_peer().await;
-        let trigger = RefreshOnIngest::new();
-        let refresh = tokio::spawn(refresh_loop(
-            Arc::clone(&protocol),
-            schedule(Duration::from_secs(3600)),
-            trigger.clone(),
-        ));
-        trigger.wake();
-        assert!(a_frame_arrives(&bob_inbox).await, "first round");
-
-        let group = relay.generate_group(vec![]).await.expect("group");
-        relay
-            .add_member(bob_id.to_identifier().expect("bob"), group, Power::Read)
-            .await
-            .expect("add bob");
-        protocol
-            .refresh_cache()
-            .await
-            .expect("someone else rebuilds");
-        trigger.wake();
-        assert!(a_frame_arrives(&bob_inbox).await, "bob still gets a round");
-        refresh.abort();
-    }
-
     /// A peer whose round failed gets one on a later pass with nothing new
     /// in keyhive, once it has a connection that takes frames.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -529,15 +507,15 @@ mod tests {
             trigger.clone(),
         ));
         trigger.wake();
-        assert!(a_frame_arrives(&bob_inbox).await, "a wake still rebuilds");
+        assert!(a_frame_arrives(&bob_inbox).await, "a wake still compares");
         assert!(!refresh.is_finished(), "the loop is still running");
         refresh.abort();
     }
 
-    /// The loop rebuilds when woken, not at startup and not before its
+    /// The loop compares when woken, not at startup and not before its
     /// period.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rebuilds_wait_for_a_wake_or_the_period() {
+    async fn passes_wait_for_a_wake_or_the_period() {
         let (protocol, _relay, _bob_id, bob_inbox) = relay_with_a_stuck_peer().await;
         let trigger = RefreshOnIngest::new();
         let refresh = tokio::spawn(refresh_loop(
@@ -547,16 +525,16 @@ mod tests {
         ));
 
         time::sleep(Duration::from_millis(300)).await;
-        assert!(bob_inbox.is_empty(), "no rebuild at startup");
+        assert!(bob_inbox.is_empty(), "no pass at startup");
 
         trigger.wake();
-        assert!(a_frame_arrives(&bob_inbox).await, "a wake rebuilds");
+        assert!(a_frame_arrives(&bob_inbox).await, "a wake compares");
         refresh.abort();
     }
 
-    /// Without a wake, the period alone rebuilds.
+    /// Without a wake, the period alone starts a pass.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_period_rebuilds_without_a_wake() {
+    async fn the_period_compares_without_a_wake() {
         let (protocol, _relay, _bob_id, bob_inbox) = relay_with_a_stuck_peer().await;
         let refresh = tokio::spawn(refresh_loop(
             Arc::clone(&protocol),
@@ -564,7 +542,7 @@ mod tests {
             RefreshOnIngest::new(),
         ));
 
-        assert!(a_frame_arrives(&bob_inbox).await, "the tick rebuilds");
+        assert!(a_frame_arrives(&bob_inbox).await, "the tick compares");
         refresh.abort();
     }
 }

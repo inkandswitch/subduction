@@ -14,22 +14,6 @@ use keyhive_crypto::identifier::Identifier;
 
 use crate::message::{EventBytes, EventHash};
 
-/// The 32 bytes of an agent's identifier.
-pub type AgentId = [u8; 32];
-
-/// Every event each agent is sent, as returned by
-/// [`KeyhiveAccess::all_agent_events`].
-#[derive(Debug, Clone)]
-pub struct AgentEventIndex {
-    /// Distinct events by hash, leaving out the hashes the caller asked to
-    /// skip.
-    pub events: Vec<(EventHash, EventBytes)>,
-
-    /// For each agent, the hashes of every event it is sent, skipped ones
-    /// included.
-    pub agent_hashes: BTreeMap<AgentId, BTreeSet<EventHash>>,
-}
-
 /// A snapshot of keyhive state, in keyhive's canonical encoding.
 pub type ArchiveBytes = Vec<u8>;
 
@@ -80,16 +64,6 @@ pub trait KeyhiveAccess<F: FutureForm> {
         &self,
         id: Identifier,
     ) -> F::Future<'_, Result<BTreeSet<EventHash>, Self::Error>>;
-
-    /// Every event each agent is sent, with each event once.
-    ///
-    /// Any event whose hash is in `skip` is excluded from
-    /// [`AgentEventIndex::events`].
-    #[allow(clippy::type_complexity)]
-    fn all_agent_events<'a>(
-        &'a self,
-        skip: &'a BTreeSet<EventHash>,
-    ) -> F::Future<'a, Result<AgentEventIndex, Self::Error>>;
 
     /// Sign `payload` as this keyhive, returning the `KH` frame of the
     /// `Signed<Bytes>` which `SignedMessage::verify` decodes.

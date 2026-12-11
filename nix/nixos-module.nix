@@ -241,10 +241,10 @@ in {
 
           - `keyhive` (the default): keyhive-based access control and
             sync. Inbound keyhive (SUK) wire messages are delegated and
-            the keyhive cache refresh runs (subject to
+            the keyhive refresh task runs (subject to
             {option}`services.subduction.server.keyhiveCacheRefresh`).
           - `open`: allow-all storage policy with keyhive disabled.
-            Inbound keyhive messages are dropped and no cache refresh
+            Inbound keyhive messages are dropped and no refresh task
             runs.
         '';
       };
@@ -253,19 +253,17 @@ in {
         type = lib.types.bool;
         default = true;
         description = ''
-          Run the keyhive cache refresh task (passes
+          Run the keyhive refresh task (passes
           `--keyhive-cache-refresh <bool>`).
 
-          It rebuilds the keyhive event cache when a peer's frame changes
-          keyhive (and every 2 s), then starts a sync round with each
-          connected peer whose shared events changed, so clients get grants
-          and revocations without waiting for their own timers. With it
-          off, each round is answered from keyhive directly, which costs
-          more per round, and clients only hear of changes when their own
-          rounds ask.
+          When a peer's frame changes keyhive (and every 2 s), it starts a
+          sync round with each connected peer whose shared events changed,
+          so clients get grants and revocations without waiting for their
+          own timers. With it off, clients only hear of changes when their
+          own rounds ask.
 
           Only has an effect under {option}`services.subduction.server.auth`
-          = `keyhive`; the refresh is always skipped in `open` mode.
+          = `keyhive`; the task never runs in `open` mode.
         '';
       };
 

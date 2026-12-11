@@ -11,10 +11,10 @@ use core::fmt;
 use dupe::Dupe;
 use future_form::{FutureForm, Local};
 use futures::FutureExt;
-use js_sys::{Array, Map, Promise, Reflect, Uint8Array};
+use js_sys::{Array, Map, Promise, Uint8Array};
 use keyhive_crypto::identifier::Identifier;
 use subduction_keyhive::{
-    AgentEventIndex, AgentId, ArchiveBytes, KeyhiveAccess, NotIngested, Undecodable,
+    ArchiveBytes, KeyhiveAccess, NotIngested, Undecodable,
     message::{EventBytes, EventHash},
 };
 use wasm_bindgen::{JsCast, prelude::*};
@@ -42,10 +42,12 @@ export interface KeyhiveAccess {
     pendingEventHashes(): Promise<Iterable<Uint8Array>>;
     /** Whether `id` is this keyhive, or an individual, document or group it knows. */
     isKnownAgent(id: Uint8Array): Promise<boolean>;
-    /** The events `id` is sent, by hash. */
+    /**
+     * The events `id` is sent, by hash. Called for both sides of a pair on
+     * every sync request, so back it with keyhive's `cachedEventsForAgent`,
+     * which answers from keyhive's cache, rather than `eventsForAgent`.
+     */
     eventsForAgent(id: Uint8Array): Promise<Map<Uint8Array, Uint8Array>>;
-    /** Every event each agent is sent, in the shape of `Keyhive.allAgentEvents()`. */
-    allAgentEvents(): Promise<KeyhiveAgentEvents>;
     /** Sign `payload`, returning `SignedBytes.toBytes()`. */
     signBytes(payload: Uint8Array): Promise<Uint8Array>;
     /** Ingest events in any order, returning the ones still waiting for their dependencies. */
@@ -64,32 +66,6 @@ export interface KeyhiveAccess {
     ingestArchive(archive: Uint8Array): Promise<void>;
 }
 
-/**
- * Every event each agent is sent, indexed by source.
- *
- * An agent is sent the events of every source that `agentMembershipSources`,
- * `agentPrekeySources` and `agentCgkaSources` list for it plus its
- * `explanations`. An agent with no key in any of those three maps is sent
- * nothing.
- */
-export interface KeyhiveAgentEvents {
-    /** Each event once, by hash. */
-    events: Map<Uint8Array, Uint8Array>;
-    /** Event hashes of each membership source. */
-    membershipSources: Map<Uint8Array, Uint8Array[]>;
-    /** Event hashes of each prekey source. */
-    prekeySources: Map<Uint8Array, Uint8Array[]>;
-    /** Event hashes of each CGKA source. */
-    cgkaSources: Map<Uint8Array, Uint8Array[]>;
-    /** Membership sources of each agent. */
-    agentMembershipSources: Map<Uint8Array, Uint8Array[]>;
-    /** Prekey sources of each agent. */
-    agentPrekeySources: Map<Uint8Array, Uint8Array[]>;
-    /** CGKA sources of each agent. */
-    agentCgkaSources: Map<Uint8Array, Uint8Array[]>;
-    /** Event hashes that explain each agent's removals. */
-    explanations: Map<Uint8Array, Uint8Array[]>;
-}
 "#;
 
 #[wasm_bindgen]
@@ -117,9 +93,6 @@ extern "C" {
 
     #[wasm_bindgen(method, catch, js_name = eventsForAgent)]
     fn js_events_for_agent(this: &JsKeyhiveAccess, id: Uint8Array) -> Result<JsValue, JsValue>;
-
-    #[wasm_bindgen(method, catch, js_name = allAgentEvents)]
-    fn js_all_agent_events(this: &JsKeyhiveAccess) -> Result<JsValue, JsValue>;
 
     #[wasm_bindgen(method, catch, js_name = signBytes)]
     fn js_sign_bytes(this: &JsKeyhiveAccess, payload: Uint8Array) -> Result<JsValue, JsValue>;
@@ -196,7 +169,7 @@ impl WasmKeyhive {
     /// # Errors
     ///
     /// Returns an error if `id()` throws or does not return 32 bytes.
-    pub fn id(&self) -> AccessResult<AgentId> {
+    pub fn id(&self) -> AccessResult<[u8; 32]> {
         let id = self
             .0
             .js_id()
@@ -264,52 +237,6 @@ fn entries(value: &JsValue, method: &str) -> AccessResult<Vec<(JsValue, JsValue)
             (pair.get(0), pair.get(1))
         })
         .collect())
-}
-
-/// A `Map<Uint8Array, Uint8Array[]>` of 32-byte keys and values.
-fn id_lists(value: &JsValue, method: &str) -> AccessResult<BTreeMap<[u8; 32], Vec<[u8; 32]>>> {
-    entries(value, method)?
-        .into_iter()
-        .map(|(key, list)| {
-            let ids = iterate(&list, method)?
-                .iter()
-                .map(|id| array32(id, method))
-                .collect::<AccessResult<Vec<_>>>()?;
-            Ok((array32(&key, method)?, ids))
-        })
-        .collect()
-}
-
-/// The hashes each agent is sent, as keyhive's `AllAgentEvents::agents` and
-/// `AllAgentEvents::digests_for` compute them.
-fn agent_hashes(all: &JsValue) -> AccessResult<BTreeMap<AgentId, BTreeSet<EventHash>>> {
-    const METHOD: &str = "allAgentEvents";
-    let field = |name: &str| -> AccessResult<JsValue> {
-        Reflect::get(all, &JsValue::from_str(name))
-            .map_err(|e| KeyhiveAccessError::thrown(METHOD, &e))
-    };
-    let lists = |name: &str| id_lists(&field(name)?, &format!("{METHOD}().{name}"));
-
-    let mut out: BTreeMap<AgentId, BTreeSet<EventHash>> = BTreeMap::new();
-    for (index, sources) in [
-        ("agentMembershipSources", "membershipSources"),
-        ("agentPrekeySources", "prekeySources"),
-        ("agentCgkaSources", "cgkaSources"),
-    ] {
-        let sources = lists(sources)?;
-        for (agent, source_ids) in lists(index)? {
-            let hashes = out.entry(agent).or_default();
-            for source in source_ids {
-                hashes.extend(sources.get(&source).into_iter().flatten().copied());
-            }
-        }
-    }
-
-    let explanations = lists("explanations")?;
-    for (agent, hashes) in &mut out {
-        hashes.extend(explanations.get(agent).into_iter().flatten().copied());
-    }
-    Ok(out)
 }
 
 const EVENTS_FOR_AGENT: &str = "eventsForAgent";
@@ -399,33 +326,6 @@ impl KeyhiveAccess<Local> for WasmKeyhive {
                 .iter()
                 .map(|hash| array32(hash, EVENTS_FOR_AGENT))
                 .collect()
-        }
-        .boxed_local()
-    }
-
-    fn all_agent_events<'a>(
-        &'a self,
-        skip: &'a BTreeSet<EventHash>,
-    ) -> <Local as FutureForm>::Future<'a, AccessResult<AgentEventIndex>> {
-        async move {
-            const METHOD: &str = "allAgentEvents";
-            let all = settle(METHOD, self.0.js_all_agent_events()).await?;
-            let events_field = Reflect::get(&all, &JsValue::from_str("events"))
-                .map_err(|e| KeyhiveAccessError::thrown(METHOD, &e))?;
-
-            let mut events = Vec::new();
-            for (hash, event) in entries(&events_field, "allAgentEvents().events")? {
-                let hash = array32(&hash, METHOD)?;
-                // A skipped event's bytes stay in JavaScript.
-                if !skip.contains(&hash) {
-                    events.push((hash, bytes(&event, METHOD)?));
-                }
-            }
-
-            Ok(AgentEventIndex {
-                events,
-                agent_hashes: agent_hashes(&all)?,
-            })
         }
         .boxed_local()
     }

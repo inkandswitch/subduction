@@ -55,7 +55,7 @@ pub(crate) type CliKeyhiveProtocol = subduction_keyhive::handler::HandlerProtoco
 
 /// The concrete keyhive handler type for the CLI server.
 ///
-/// Its observer wakes the keyhive cache refresh whenever a frame changes
+/// Its observer wakes the keyhive refresh task whenever a frame changes
 /// keyhive.
 pub(crate) type CliKeyhiveHandler =
     KeyhiveHandler<Sendable, SendableRuntimeKeyhive, FsKeyhiveStorage, CliConn, RefreshOnIngest>;

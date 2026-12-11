@@ -23,8 +23,8 @@ export interface SubductionOptions {
      * reload and arrive again in the next full sync.
      *
      * Subduction calls the `KeyhiveAccess` methods when a peer connects, when
-     * a keyhive frame arrives, and during `syncKeyhiveWithPeer`,
-     * `fullSyncKeyhiveWithPeer` and `refreshKeyhiveCache`.
+     * a keyhive frame arrives, and during `syncKeyhiveWithPeer` and
+     * `fullSyncKeyhiveWithPeer`.
      * Nothing serializes those calls against the caller's own calls on the
      * keyhive, so the caller must keep the two from overlapping.
      */
@@ -144,9 +144,10 @@ export class Subduction {
     /** Start a keyhive round with a connected peer from a full comparison. Requires the `keyhive` option. */
     fullSyncKeyhiveWithPeer(peer: PeerId): Promise<void>;
     /**
-     * Rebuild the keyhive event cache if keyhive's op count has changed.
-     * Replies to peers come from this cache, so call it after keyhive changes.
-     * Requires the `keyhive` option.
+     * Does nothing. Replies to peers come from keyhive, which caches each
+     * agent's events itself. Requires the `keyhive` option.
+     *
+     * @deprecated Kept so existing callers keep working; remove calls to it.
      */
     refreshKeyhiveCache(): Promise<void>;
 }

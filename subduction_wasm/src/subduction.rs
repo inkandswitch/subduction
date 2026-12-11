@@ -759,16 +759,10 @@ impl Node {
             })
             .await
     }
-    /// Rebuild the keyhive event cache if keyhive's op count has changed.
-    pub async fn refresh_keyhive_cache(&self) -> Result<(), JsValue> {
-        self.runtime
-            .run::<_, JsValue>(async {
-                self.builtin_keyhive()?
-                    .refresh_cache()
-                    .await
-                    .map_err(|e| JsValue::from_str(&e.to_string()))
-            })
-            .await
+    /// Does nothing: replies come from keyhive, which caches each agent's
+    /// events itself. Kept so existing callers keep working.
+    pub fn refresh_keyhive_cache(&self) -> Result<(), JsValue> {
+        self.builtin_keyhive().map(|_| ())
     }
     fn builtin_keyhive(&self) -> Result<&KeyhiveSync, JsValue> {
         self.keyhive
