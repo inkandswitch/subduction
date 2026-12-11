@@ -17,6 +17,8 @@ pub enum ErrorKind {
     Authentication,
     /// Local policy rejected connection or storage access.
     Policy,
+    /// A conditional add found an existing tree.
+    AlreadyExists,
     /// Storage or replication operation failed.
     Operation,
     /// Background task panicked or exited unexpectedly.

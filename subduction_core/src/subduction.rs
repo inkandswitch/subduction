@@ -52,6 +52,7 @@
 mod batch;
 pub mod builder;
 pub mod error;
+mod forwarding;
 pub mod links;
 pub use batch::{AddError, AddOptions, Batch, MissingBlob, WriteSync};
 pub mod listener_future;
@@ -64,9 +65,10 @@ pub(crate) mod ingest;
 mod mutation;
 pub(crate) mod peers;
 mod snapshot;
-mod startup;
-mod watch_driver;
+pub(crate) mod startup;
+pub(crate) mod watch_driver;
 pub use peers::{SendPushes, upstream_peers};
+pub use startup::FirstConnectionAttempt;
 use watch_driver::RoundOutcome;
 pub(crate) mod spawn_guard;
 pub mod upstream_fetch;
@@ -91,14 +93,16 @@ use crate::{
     minimized_tree_store::MinimizedTreeStore,
     nonce_cache::NonceCache,
     peer::{counter::PeerCounter, id::PeerId},
-    policy::{connection::ConnectionPolicy, storage::StoragePolicy},
+    policy::{
+        connection::ConnectionPolicy,
+        storage::{StoragePolicy, Upstream},
+    },
     remote_heads::{RemoteHeads, RemoteHeadsNotifier},
     spawn::Spawn,
     storage::{
         fetcher::Fetcher,
-        mutation::{MutationError, Request, SpawnWorker, Submission},
+        mutation::{MutationError, MutationInbox, Queued, SpawnWorker, Submission},
         powerbox::StoragePowerbox,
-        putter::Putter,
         state::{StorageState, cache::Resident},
         traits::Storage,
     },
@@ -166,6 +170,7 @@ pub struct Subduction<
     /// One registry shared read-only with handlers. Acquire before subscription bookkeeping.
     links: Arc<LinkRegistry<Conn, Async>>,
     dials: Arc<dial::Registry>,
+    forwarding: Arc<forwarding::Forwarding>,
 
     /// Default per-call deadline for roundtrip calls (`BatchSyncRequest` →
     /// `BatchSyncResponse`) when a caller requests [`CallTimeout::Default`].
@@ -405,8 +410,9 @@ where
             default_roundtrip_timeout,
             depth_metric,
             minimized_tree_store,
+            dials: Arc::new(dial::Registry::new(connections.startup.clone())),
             links: Arc::new(connections),
-            dials: Arc::default(),
+            forwarding: Arc::default(),
             subscriptions,
             storage,
             nonce_tracker: Arc::new(nonce_cache),
@@ -544,6 +550,7 @@ where
     pub fn shutdown(&self) {
         self.links.seal();
         self.dials.stop(None);
+        self.forwarding.close();
         self.storage.state.close();
         self.manager_channel.close();
         self.msg_queue.close();
@@ -701,7 +708,9 @@ where
         if admission.is_first_for_peer() {
             self.clear_peer_subscriptions(peer_id).await;
         }
-        Ok(Some(admission.commit()?))
+        let handoff = admission.commit()?;
+        self.forwarding.connected();
+        Ok(Some(handoff))
     }
 
     async fn handoff(
@@ -943,7 +952,24 @@ where
         Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
         'a: 'static,
     {
-        Async::start_watch(self.clone(), id)
+        Async::start_watch(self.clone(), id, false)
+    }
+
+    /// Register an expected initial connection before starting the connector.
+    /// Register the full initial set before opening lookups. Returns no handle
+    /// after shutdown. Unknown inbound peers and retries need not register.
+    pub fn begin_first_connection_attempt(&self) -> Option<FirstConnectionAttempt> {
+        self.links.startup.begin()
+    }
+
+    /// Like `load_and_watch`, with local, ready and settled lookup markers.
+    /// Initial connection attempts only gate the settled marker, not history.
+    pub fn load_and_watch_lookup(self: &Arc<Self>, id: SedimentreeId) -> WatchStream
+    where
+        Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
+        'a: 'static,
+    {
+        Async::start_watch(self.clone(), id, true)
     }
 
     /// Get all blobs associated with a given sedimentree ID from local storage.
@@ -991,7 +1017,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns a load error on deadline, node closure, or local processing failure.
+    /// Returns a load error on deadline, node closure, tree deletion, or local
+    /// processing failure.
     ///
     /// Query current peers concurrently only after a stable local miss. A peer
     /// must supply accepted data to trigger a reread. No subscriptions are made.
@@ -1016,12 +1043,38 @@ where
                 work.await
             }
         };
-        let closed = self.storage.state.wait_closed();
-        futures::pin_mut!(closed, fetch);
-        match select(closed, fetch).await {
-            Either::Left(_) => Err(IoError::Load(LoadError::Closed)),
+        let coordination = self.storage.state.tree(id);
+        let epoch = self
+            .storage
+            .state
+            .admission
+            .unless_deleting(id, || coordination.epoch())
+            .ok_or(IoError::Load(LoadError::Deleted))?;
+        let stopped = async {
+            let closed = coordination.wait_closed();
+            let deleted = epoch.wait_retired();
+            futures::pin_mut!(closed, deleted);
+            match select(closed, deleted).await {
+                Either::Left(_) => LoadError::Closed,
+                Either::Right(_) => LoadError::Deleted,
+            }
+        };
+        futures::pin_mut!(stopped, fetch);
+        match select(stopped, fetch).await {
+            Either::Left((error, _)) => Err(IoError::Load(error)),
             Either::Right((result, _)) => result.map_err(IoError::Load),
         }
+    }
+
+    /// Capture a persistence barrier for the given IDs, or all trees if omitted.
+    ///
+    /// The barrier includes admitted writes (including inbound writes) and
+    /// deletions. It never waits for later admission or for network delivery.
+    pub fn mutation_barrier(
+        &self,
+        ids: Option<&[SedimentreeId]>,
+    ) -> crate::storage::mutation::MutationBarrier {
+        self.storage.state.admission.barrier(ids)
     }
 
     /// Remove a sedimentree locally and delete all associated data from storage.
@@ -1029,19 +1082,26 @@ where
     /// # Errors
     ///
     /// * [`IoError`] if a storage or network error occurs.
-    pub async fn remove_sedimentree(
+    pub fn remove_sedimentree(
         &self,
         id: SedimentreeId,
-    ) -> Result<(), IoError<Async, E::Storage, Conn, Hdl::Message>> {
-        // Delete independently of residency. Invalidation and registration
-        // removal belong to the owned mutation, not its cancellable waiter.
-        self.storage
-            .local_destroyer(id)
-            .delete_tree()
-            .await
-            .map_err(IoError::from)?;
-
-        Ok(())
+    ) -> impl core::future::Future<
+        Output = Result<(), IoError<Async, E::Storage, Conn, Hdl::Message>>,
+    > + use<Async, E, Conn, Hdl, Metric> {
+        use crate::storage::mutation::{Operation, Request};
+        let result = self.storage.submission.submit(
+            self.storage.local_fetcher(id),
+            Request::Ready(Operation::DeleteTree),
+        );
+        self.forwarding.remove(id);
+        async move {
+            result
+                .recv()
+                .await
+                .unwrap_or(Err(MutationError::Closed))
+                .map(|_| ())
+                .map_err(IoError::from)
+        }
     }
 
     /// Push `ingested` items for `id` to every subscriber that is authorized
@@ -1088,89 +1148,31 @@ where
 
     // ── Batch / Bulk Ingestion ──────────────────────────────────────────
 
-    /// Persist local records. A built record paired with its blob converts
-    /// to a one-record batch. An empty batch is a no-op.
+    /// Admit a local write synchronously and return its durability future.
     ///
-    /// [`WriteSync::Forward`] schedules a best-effort push to existing
-    /// subscribers after persistence, without waiting for authorization or
-    /// delivery. Use explicit sync to reconcile with peers that are not
-    /// subscribed or when a per-peer result is needed. Use
-    /// [`Self::commit_depth`] to check for fragment boundaries.
+    /// An ordinary empty batch is a no-op. For a nonempty batch, the node owns
+    /// signing and persistence even if the returned future is dropped. With
+    /// [`WriteSync::Forward`], success includes scheduling, not waiting for
+    /// policy checks, sends, replies, or remote durability. Use explicit sync
+    /// for a finite per-peer result and [`Self::commit_depth`] to check whether
+    /// a commit falls on a fragment boundary.
     ///
     /// # Errors
-    /// Returns an input or storage error. Nontransactional storage can
-    /// persist some items before reporting an error.
+    /// Returns an input, persistence, or lifecycle error. A conditional add
+    /// rejects an empty batch or an existing tree without forwarding anything.
     #[allow(clippy::type_complexity)]
-    pub async fn add(
+    pub fn add(
         self: &Arc<Self>,
         id: SedimentreeId,
         batch: impl Into<Batch>,
         options: AddOptions,
-    ) -> Result<(), AddError<E::StorageError>>
+    ) -> Async::Future<'static, Result<(), AddError<<E::Storage as Storage<Async>>::Error>>>
     where
         'a: 'static,
+        <E::Storage as Storage<Async>>::Error: 'static,
         Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
     {
-        let batch = batch.into();
-        if batch.is_empty() {
-            return Ok(());
-        }
-        if !batch.belongs_to(id) {
-            return Err(AddError::WrongTree);
-        }
-
-        let mut commits = Vec::with_capacity(batch.commits.len());
-        let mut fragments = Vec::with_capacity(batch.fragments.len());
-        for (commit, blob) in batch.commits {
-            commits.push(VerifiedMeta::new(
-                Signed::seal::<Async, _>(&self.signer, commit).await,
-                blob,
-            )?);
-        }
-        for (fragment, blob) in batch.fragments {
-            fragments.push(VerifiedMeta::new(
-                Signed::seal::<Async, _>(&self.signer, fragment).await,
-                blob,
-            )?);
-        }
-        let push = (options.sync == WriteSync::Forward).then(|| {
-            (
-                commits
-                    .iter()
-                    .map(|item| (item.signed().clone(), item.blob().clone()))
-                    .collect(),
-                fragments
-                    .iter()
-                    .map(|item| (item.signed().clone(), item.blob().clone()))
-                    .collect(),
-            )
-        });
-        let putter = self.storage.local_putter(id);
-        match (commits.len(), fragments.len()) {
-            (1, 0) => {
-                if let Some(item) = commits.pop() {
-                    self.insert_commit_locally(&putter, item).await?;
-                }
-            }
-            (0, 1) => {
-                if let Some(item) = fragments.pop() {
-                    self.insert_fragment_locally(&putter, item).await?;
-                }
-            }
-            _ => {
-                putter.save_batch(commits, fragments).await?;
-            }
-        }
-        self.minimize_tree(id).await;
-        if let Some((commits, fragments)) = push {
-            self.spawner.spawn(Async::push_local_write(
-                self.clone(),
-                id,
-                commits,
-                fragments,
-            ));
-        }
-        Ok(())
+        Async::submit_local_write(self.clone(), id, batch.into(), options)
     }
 
     /// Handle receiving a batch sync response from a peer.
@@ -1189,11 +1191,14 @@ where
         id: SedimentreeId,
         diff: SyncDiff,
     ) -> Result<(), IoError<Async, E::Storage, Conn, Hdl::Message>> {
+        let fetcher = self.storage.local_fetcher(id);
+        let epoch = fetcher.coordination().epoch();
         let ingested = ingest::recv_batch_sync_response(
             &self.minimized_tree_store,
             &self.storage,
             from,
-            id,
+            fetcher,
+            epoch,
             diff,
         )
         .await?;
@@ -1202,12 +1207,197 @@ where
         Ok(())
     }
 
-    /// Forward an inbound subscription for `id` to every peer this node
-    /// dialed ([`Direction::Dialed`](crate::authenticated::Direction::Dialed))
-    /// other than `originator`, via [`sync_with_peer`](Self::sync_with_peer)
-    /// with `subscribe = true`. Upstream is a property of the peer, not the
-    /// socket: a peer we dialed on any connection counts. Peers that only
-    /// dialed us are never subscribed on a third party's behalf. Best-effort; per-peer errors are logged. See
+    /// Reconsider automatic synchronization for an open tree after a policy
+    /// change. Reads current policy asynchronously; does not authorize or
+    /// await a round, and does nothing for a closed tree.
+    pub fn notify_policy_changed(self: &Arc<Self>, id: SedimentreeId)
+    where
+        'a: 'static,
+        Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
+    {
+        if self.storage.state.has_watch(id) {
+            self.schedule_forwarding(id, None);
+        }
+    }
+
+    fn schedule_forwarding(
+        self: &Arc<Self>,
+        id: SedimentreeId,
+        records: Option<forwarding::Records>,
+    ) where
+        'a: 'static,
+        Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
+    {
+        if self.forwarding.schedule(id, records) {
+            self.spawner.spawn(Async::forwarding_task(self.clone()));
+        }
+    }
+
+    async fn push_forwarded_records(
+        &self,
+        id: SedimentreeId,
+        records: forwarding::Records,
+    ) -> Result<Option<bool>, E::StorageError> {
+        use forwarding::{Record, Records};
+        let author = self.peer_id();
+        let conns = self.get_authorized_subscriber_conns(id, &author).await;
+        if conns.is_empty() {
+            return Ok(None);
+        }
+        let heads = self
+            .get_heads(id)
+            .await
+            .unwrap_or_default()
+            .unwrap_or_default();
+        let fetcher = self.storage.local_fetcher(id);
+        let keys = match records {
+            Records::Keys(keys) => keys,
+            Records::WholeTree => fetcher
+                .list_commit_ids()
+                .await?
+                .into_iter()
+                .map(Record::Commit)
+                .chain(
+                    fetcher
+                        .list_fragment_ids()
+                        .await?
+                        .into_iter()
+                        .map(Record::Fragment),
+                )
+                .collect(),
+        };
+        let mut sent = true;
+        for key in keys {
+            // A replay after overflow or a policy grant must not turn
+            // previously received records into new local announcements.
+            let data = match key {
+                Record::Commit(head) => fetcher
+                    .load_loose_commit(head)
+                    .await?
+                    .filter(|record| {
+                        PeerId::from(*record.verified_author().verifying_key()) == author
+                    })
+                    .map(|record| {
+                        let (signed, _, blob) = record.into_full_parts();
+                        ingest::Ingested::commit(signed, blob)
+                    }),
+                Record::Fragment(head) => fetcher
+                    .load_fragment(head)
+                    .await?
+                    .filter(|record| {
+                        PeerId::from(*record.verified_author().verifying_key()) == author
+                    })
+                    .map(|record| {
+                        let (signed, _, blob) = record.into_full_parts();
+                        ingest::Ingested::fragment(signed, blob)
+                    }),
+            };
+            if let Some(data) = data {
+                let pushes = peers::build_pushes(id, &heads, &self.send_counter, &conns, &data)
+                    .await
+                    .into_iter()
+                    .map(|(conn, msg)| (conn, msg.into()))
+                    .collect();
+                // Unlike the legacy add path, the bounded worker owns the send.
+                sent &= Async::send_pushes_reported(pushes).await;
+            }
+        }
+        Ok(Some(sent))
+    }
+
+    /// Return whether a publication should stay pending for another connection.
+    async fn forward_once(
+        &self,
+        id: SedimentreeId,
+        records: Option<forwarding::Records>,
+        reconsider: bool,
+    ) -> bool {
+        let published = records.is_some();
+        let reconsider = reconsider && self.storage.state.has_watch(id);
+        if !(published || reconsider) {
+            return false;
+        }
+        let subscribers = self.get_subscribers(id).await;
+        let peers = self.connected_peer_ids().await;
+        // A subscriber may have missed earlier writes while its access was
+        // denied. Recheck authorization and replay from storage on a nudge,
+        // even when the subscriber has opted out of upstream selection.
+        let records = if reconsider {
+            Some(forwarding::Records::WholeTree)
+        } else {
+            records
+        };
+        let push = async {
+            if let Some(records) = records {
+                match self.push_forwarded_records(id, records).await {
+                    Ok(pushed) => pushed,
+                    Err(error) => {
+                        tracing::warn!(tree = ?id, %error, "loading records for publication failed");
+                        Some(false)
+                    }
+                }
+            } else {
+                None
+            }
+        };
+        let rounds = futures::stream::iter(
+            peers
+                .into_iter()
+                .filter(|peer| reconsider || !subscribers.contains(peer)),
+        )
+        .map(|peer| async move {
+            if !self.is_upstream(peer, id).await {
+                return None;
+            }
+            let success = match self
+                .sync_with_peer(&peer, id, true, CallTimeout::Default)
+                .await
+            {
+                Ok((success, _, errors)) => {
+                    for (_, error) in errors {
+                        tracing::debug!(%peer, tree = ?id, %error, "publication round failed");
+                    }
+                    success
+                }
+                Err(error) => {
+                    tracing::warn!(%peer, tree = ?id, %error, "publication round failed");
+                    false
+                }
+            };
+            Some(success)
+        })
+        .buffer_unordered(8)
+        .fold((false, false), |(success, failure), result| {
+            core::future::ready((
+                success || result == Some(true),
+                failure || result == Some(false),
+            ))
+        });
+        let (pushed, (synced, failed)) = futures::future::join(push, rounds).await;
+        published && (failed || pushed == Some(false) || !(pushed == Some(true) || synced))
+    }
+
+    /// Resolve the initiation preference. The caller must still check storage
+    /// authorization, just as for an explicit sync.
+    async fn is_upstream(&self, peer: PeerId, id: SedimentreeId) -> bool {
+        let upstream = match self.storage.policy().upstream(peer, id) {
+            Some(decision) => decision.await,
+            None => Upstream::ByDirection,
+        };
+        let links = self.links.snapshot_peer(&peer).await;
+        match upstream {
+            Upstream::Include => !links.is_empty(),
+            Upstream::Exclude => false,
+            Upstream::ByDirection => links.iter().any(|link| {
+                link.connection().direction() == crate::authenticated::Direction::Dialed
+            }),
+        }
+    }
+
+    /// Forward an inbound subscription for `id` to upstream peers other than
+    /// `originator`. By default a peer is upstream if we dialed any live
+    /// connection to it; [`StoragePolicy::upstream`] can override this for the
+    /// tree. Best-effort; per-peer errors are logged. See
     /// `design/sync/subscriptions.md#upstream-propagation-relay-topologies`.
     ///
     /// # Concurrency
@@ -1233,7 +1423,14 @@ where
     ///
     /// [`outgoing_subscriptions`]: Self::outgoing_subscriptions
     pub(crate) async fn propagate_subscription(&self, id: SedimentreeId, originator: PeerId) {
-        let peers = self.links.upstream_peers(originator).await;
+        let candidates = self.connected_peer_ids().await;
+        let peers: Vec<_> =
+            futures::stream::iter(candidates.into_iter().filter(|peer| *peer != originator))
+                .map(|peer| async move { self.is_upstream(peer, id).await.then_some(peer) })
+                .buffer_unordered(8)
+                .filter_map(core::future::ready)
+                .collect()
+                .await;
 
         if peers.is_empty() {
             return;
@@ -1580,6 +1777,8 @@ where
         IoError<Async, E::Storage, Conn, Hdl::Message>,
     > {
         let conn = link.connection();
+        let fetcher = self.storage.local_fetcher(id);
+        let epoch = fetcher.coordination().epoch();
         let peer = conn.peer_id();
         // A sync request discloses the document ID and local inventory even
         // when no content is sent. Gate every outgoing round, including loader
@@ -1603,6 +1802,9 @@ where
             Ok(response) => response,
             Err(error) => return Ok(Err(error)),
         };
+        if epoch.retired() {
+            return Ok(Ok(RoundOutcome::Unavailable));
+        }
         self.handler
             .notify_remote_heads(id, peer, response.responder_heads.clone())
             .await;
@@ -1630,7 +1832,8 @@ where
             &self.minimized_tree_store,
             &self.storage,
             &peer,
-            id,
+            fetcher,
+            epoch.clone(),
             SyncDiff {
                 missing_commits,
                 missing_fragments,
@@ -1638,6 +1841,9 @@ where
             },
         )
         .await?;
+        if epoch.retired() {
+            return Ok(Ok(RoundOutcome::Unavailable));
+        }
         self.minimize_tree(id).await;
         self.push_to_subscribers(id, &peer, &ingested).await;
         // Existing statistics count offered items, not acceptance.
@@ -2065,40 +2271,6 @@ where
             commits: commits_sent,
             fragments: fragments_sent,
         })
-    }
-
-    /// Insert a commit locally, persisting to storage before updating in-memory state.
-    ///
-    /// Storage writes happen first for cancel safety: if the future is
-    /// dropped between the storage write and the in-memory update,
-    /// [`hydrate`](Self::hydrate) will rebuild correctly from storage.
-    /// Content-addressed storage makes the writes idempotent, so
-    /// duplicates are harmless (just a redundant I/O round-trip).
-    ///
-    /// # Errors
-    ///
-    /// Returns a storage error if persistence fails.
-    async fn insert_commit_locally(
-        &self,
-        putter: &Putter<Async, E::Storage>,
-        verified_meta: VerifiedMeta<LooseCommit>,
-    ) -> Result<bool, MutationError<E::StorageError>> {
-        ingest::insert_commit_locally(&self.minimized_tree_store, putter, verified_meta).await
-    }
-
-    /// Insert a fragment locally, persisting to storage before updating in-memory state.
-    ///
-    /// See [`insert_commit_locally`](Self::insert_commit_locally) for cancel safety rationale.
-    ///
-    /// # Errors
-    ///
-    /// Returns a storage error if persistence fails.
-    async fn insert_fragment_locally(
-        &self,
-        putter: &Putter<Async, E::Storage>,
-        verified_meta: VerifiedMeta<Fragment>,
-    ) -> Result<bool, MutationError<E::StorageError>> {
-        ingest::insert_fragment_locally(&self.minimized_tree_store, putter, verified_meta).await
     }
 
     /// Re-minimize a sedimentree in the minimized tree store.
@@ -2705,6 +2877,7 @@ impl<
 {
     fn drop(&mut self) {
         self.dials.stop(None);
+        self.forwarding.close();
         self.storage.state.close();
         self.abort_manager_handle.abort();
         self.abort_listener_handle.abort();
@@ -2741,6 +2914,10 @@ impl<
 {
     type FetchDisallowed = E::FetchDisallowed;
     type PutDisallowed = E::PutDisallowed;
+
+    fn upstream(&self, peer: PeerId, id: SedimentreeId) -> Option<Async::Future<'_, Upstream>> {
+        self.storage.policy().upstream(peer, id)
+    }
 
     fn authorize_fetch(
         &self,
@@ -2868,45 +3045,18 @@ impl<Async: FutureForm, Store, Policy, Trees> StorageTasks<Store, Policy, Trees>
         minimized_tree_store: Trees,
         spawner: Sp,
     ) -> StoragePowerbox<Store, Policy, Self> {
-        let (requests, inbox) = async_channel::unbounded::<Request<Self, Store>>();
+        let (requests, inbox) = async_channel::unbounded::<Queued<Self, Store>>();
+        let inbox = MutationInbox(inbox);
         let state = Arc::<StorageState>::default();
         let shutdown = state.clone();
         let task_spawner = spawner.clone();
-        // The worker owns the store, so a `Local` store need not be `Send`. It
-        // ends when the node shuts down, after starting every request already
-        // admitted, so it never keeps a runtime or a task set alive.
+        // The worker keeps the tree store and locally owned futures on the
+        // existing runtime; Local storage adapters need not implement Send.
         let worker = Async::from_future(async move {
-            let start = |request: Request<Async, Store>| {
-                let Request {
-                    fetcher,
-                    operation,
-                    tracked,
-                    reply,
-                } = request;
-                let minimized_tree_store = minimized_tree_store.clone();
-                let _task = task_spawner.spawn(Async::from_future(async move {
-                    let update = operation.update();
-                    // Avoid notification clones when nobody observes this tree.
-                    // A watcher joining mid-write waits for settlement, then scans.
-                    let items = if tracked.observed() {
-                        operation.items()
-                    } else {
-                        None
-                    };
-                    let result = tracked
-                        .persist(
-                            &minimized_tree_store,
-                            operation.persist::<Async, Store>(
-                                fetcher.storage(),
-                                fetcher.sedimentree_id(),
-                            ),
-                            update,
-                            items,
-                        )
-                        .await
-                        .map_err(MutationError::Storage);
-                    drop(reply.try_send(result));
-                }));
+            let start = |queued: Queued<Async, Store>| {
+                let _task = task_spawner.spawn(Async::from_future(
+                    queued.execute(minimized_tree_store.clone()),
+                ));
             };
             loop {
                 let received = core::pin::pin!(inbox.recv());
@@ -2916,6 +3066,7 @@ impl<Async: FutureForm, Store, Policy, Trees> StorageTasks<Store, Policy, Trees>
                     Either::Left((Err(_), _)) | Either::Right(_) => break,
                 }
             }
+            inbox.close();
             while let Ok(request) = inbox.try_recv() {
                 start(request);
             }
@@ -2929,6 +3080,36 @@ impl<Async: FutureForm, Store, Policy, Trees> StorageTasks<Store, Policy, Trees>
             state,
             Submission::new(requests, worker, spawn),
         )
+    }
+}
+
+// The incremental storage path retains cold-cache validation and registers
+// an ID only once the record is durable. Conditional adds always use the
+// exclusive batch lane, even when the batch contains just one record.
+enum LocalWrite {
+    Commit(LooseCommit, Blob),
+    Fragment(Fragment, Blob),
+    Batch(Batch),
+}
+
+impl LocalWrite {
+    fn from_batch(mut batch: Batch, if_absent: bool) -> Self {
+        if !if_absent {
+            match (batch.commits.len(), batch.fragments.len()) {
+                (1, 0) => {
+                    if let Some((commit, blob)) = batch.commits.pop() {
+                        return Self::Commit(commit, blob);
+                    }
+                }
+                (0, 1) => {
+                    if let Some((fragment, blob)) = batch.fragments.pop() {
+                        return Self::Fragment(fragment, blob);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self::Batch(batch)
     }
 }
 
@@ -2955,22 +3136,35 @@ pub trait NodeTasks<
     + Sized where
     Hdl::HandlerError: Into<ListenError<Self, E::Storage, Conn, WireMsg>>,
 {
-    /// Push a persisted batch without keeping the writer waiting.
+    /// Drive the bounded forwarding queue for this node.
     #[allow(clippy::type_complexity)]
-    fn push_local_write(
+    fn forwarding_task(
         node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
-        id: SedimentreeId,
-        commits: Vec<(Signed<LooseCommit>, Blob)>,
-        fragments: Vec<(Signed<Fragment>, Blob)>,
     ) -> Self::Future<'static, ()>
     where
-        'a: 'static;
+        'a: 'static,
+        ManagedConnection<Conn, Self, E::Timer>:
+            ManagedCall<Self, WireMsg, SendError = <Conn as Connection<Self, WireMsg>>::SendError>;
+
+    /// Submit signing and persistence before returning the completion future.
+    #[allow(clippy::type_complexity)]
+    fn submit_local_write(
+        node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
+        id: SedimentreeId,
+        batch: Batch,
+        options: AddOptions,
+    ) -> Self::Future<'static, Result<(), AddError<<E::Storage as Storage<Self>>::Error>>>
+    where
+        'a: 'static,
+        ManagedConnection<Conn, Self, E::Timer>:
+            ManagedCall<Self, WireMsg, SendError = <Conn as Connection<Self, WireMsg>>::SendError>;
 
     /// Register the watch before scheduling its coordinator.
     #[allow(clippy::type_complexity)]
     fn start_watch(
         node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
         id: SedimentreeId,
+        lookup: bool,
     ) -> WatchStream
     where
         'a: 'static,
@@ -3073,23 +3267,160 @@ where
     Hdl::HandlerError: Into<ListenError<Async, E::Storage, Conn, WireMsg>>,
     WireMsg: Encode + Decode + Clone + Send + Debug + From<SyncMessage> + 'static,
 {
-    fn push_local_write(
+    fn submit_local_write(
         node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
         id: SedimentreeId,
-        commits: Vec<(Signed<LooseCommit>, Blob)>,
-        fragments: Vec<(Signed<Fragment>, Blob)>,
+        batch: Batch,
+        options: AddOptions,
+    ) -> Self::Future<'static, Result<(), AddError<<E::Storage as Storage<Self>>::Error>>>
+    where
+        'a: 'static,
+        ManagedConnection<Conn, Self, E::Timer>:
+            ManagedCall<Self, WireMsg, SendError = <Conn as Connection<Self, WireMsg>>::SendError>,
+    {
+        use crate::storage::mutation::{Operation, Request};
+        let AddOptions { sync, if_absent } = options;
+        if batch.is_empty() {
+            let result = if if_absent {
+                Err(AddError::EmptyBatch)
+            } else {
+                Ok(())
+            };
+            return Async::from_future(core::future::ready(result));
+        }
+        if !batch.belongs_to(id) {
+            return Async::from_future(core::future::ready(Err(AddError::WrongTree)));
+        }
+        let records = if sync == WriteSync::Forward {
+            batch.forwarding_records()
+        } else {
+            None
+        };
+        let write = LocalWrite::from_batch(batch, if_absent);
+        let signer = node.clone();
+        let fetcher = node.storage.local_fetcher(id);
+        let reader = fetcher.clone();
+        let work = Async::from_future(async move {
+            // Sign the entire batch before its single storage call.
+            if matches!(&write, LocalWrite::Commit(..) | LocalWrite::Fragment(..)) {
+                // Preserve cold-write verification and prime the cache before
+                // tracking our own save (the read waits for active saves).
+                ingest::read_cached(&signer.minimized_tree_store, &reader, |_| ()).await?;
+            }
+            let signer = &signer.signer;
+            Ok(match write {
+                LocalWrite::Commit(commit, blob) => Operation::Commit(
+                    VerifiedMeta::new(Signed::seal::<Async, _>(signer, commit).await, blob)
+                        .map_err(MutationError::BlobMismatch)?,
+                ),
+                LocalWrite::Fragment(fragment, blob) => Operation::Fragment(
+                    VerifiedMeta::new(Signed::seal::<Async, _>(signer, fragment).await, blob)
+                        .map_err(MutationError::BlobMismatch)?,
+                ),
+                LocalWrite::Batch(Batch { commits, fragments }) => {
+                    let mut signed_commits = Vec::with_capacity(commits.len());
+                    for (commit, blob) in commits {
+                        signed_commits.push(
+                            VerifiedMeta::new(Signed::seal::<Async, _>(signer, commit).await, blob)
+                                .map_err(MutationError::BlobMismatch)?,
+                        );
+                    }
+                    let mut signed_fragments = Vec::with_capacity(fragments.len());
+                    for (fragment, blob) in fragments {
+                        signed_fragments.push(
+                            VerifiedMeta::new(
+                                Signed::seal::<Async, _>(signer, fragment).await,
+                                blob,
+                            )
+                            .map_err(MutationError::BlobMismatch)?,
+                        );
+                    }
+                    Operation::Batch {
+                        commits: signed_commits,
+                        fragments: signed_fragments,
+                        if_absent,
+                    }
+                }
+            })
+        });
+        let coordination = fetcher.coordination().clone();
+        let epoch = coordination.epoch();
+        let hub = node.clone();
+        let committed = Async::from_future(async move {
+            if !epoch.retired() {
+                hub.minimize_tree(id).await;
+            }
+            if let Some(records) = records
+                && coordination.in_epoch(&epoch, || hub.forwarding.schedule(id, Some(records)))
+                    == Some(true)
+            {
+                hub.spawner.spawn(Async::forwarding_task(hub.clone()));
+            }
+        });
+        let result = node.storage.submission.submit(
+            fetcher,
+            Request::Prepare {
+                exclusive: if_absent,
+                work,
+                committed,
+            },
+        );
+        Async::from_future(async move {
+            let stored = match result.recv().await.unwrap_or(Err(MutationError::Closed)) {
+                Err(MutationError::BlobMismatch(error)) => {
+                    return Err(AddError::BlobMismatch(error));
+                }
+                outcome => outcome?,
+            };
+            if if_absent && stored == 0 {
+                Err(AddError::AlreadyExists)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn forwarding_task(
+        node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
     ) -> Self::Future<'static, ()>
     where
         'a: 'static,
+        ManagedConnection<Conn, Self, E::Timer>:
+            ManagedCall<Self, WireMsg, SendError = <Conn as Connection<Self, WireMsg>>::SendError>,
     {
+        let queue = node.forwarding.clone();
+        let node = Arc::downgrade(&node);
         Async::from_future(async move {
-            let records = ingest::Ingested {
-                commits,
-                fragments,
-                stored_content: true,
-            };
-            node.push_to_subscribers(id, &node.peer_id(), &records)
-                .await;
+            loop {
+                let wake = queue.wake.listen();
+                if queue.closed() {
+                    break;
+                }
+                let jobs = queue.take();
+                if jobs.is_empty() {
+                    wake.await;
+                    continue;
+                }
+                let Some(node) = node.upgrade() else {
+                    break;
+                };
+                futures::stream::iter(jobs).for_each_concurrent(forwarding::CONCURRENT_TREES, |work| async {
+                    let (sequence, connections) = work.keys();
+                    let id = work.id;
+                    let published = work.records.is_some();
+                    let timed = node.timer.timeout(node.default_roundtrip_timeout,
+                        Async::from_future(node.forward_once(id, work.records, work.reconsider)));
+                    let retry = match Abortable::new(timed, work.abort).await {
+                        Ok(Ok(retry)) => retry,
+                        Ok(Err(error)) => {
+                            tracing::debug!(tree = ?id, %error, "publication attempt timed out");
+                            published
+                        }
+                        Err(_) => false,
+                    };
+                    queue.finish(id, sequence, connections, retry);
+                }).await;
+            }
         })
     }
 
@@ -3097,15 +3428,25 @@ where
     fn start_watch(
         node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
         id: SedimentreeId,
+        lookup: bool,
     ) -> WatchStream
     where
         'a: 'static,
         ManagedConnection<Conn, Self, E::Timer>:
             ManagedCall<Self, WireMsg, SendError = <Conn as Connection<Self, WireMsg>>::SendError>,
     {
-        let watch = node.storage.state.watch(id);
+        let watch = node.storage.state.watch_unless_deleting(id);
         let fetcher = node.storage.local_fetcher(id);
         let (sender, receiver) = async_channel::bounded(1);
+        let Some(watch) = watch else {
+            let (abort, _) = AbortHandle::new_pair();
+            drop(sender.try_send(Err(crate::watch::LoadError::Deleted)));
+            return WatchStream::new(receiver, abort, Arc::default());
+        };
+        let epoch = watch.epoch.clone();
+        let (producer, stopped) = async_channel::bounded(1);
+        let lookup_active = Arc::new(core::sync::atomic::AtomicBool::new(lookup));
+        let active = lookup_active.clone();
         let spawner = node.spawner.clone();
         let terminal = Arc::new(spin::Mutex::new(None));
         let driver_terminal = terminal.clone();
@@ -3113,16 +3454,33 @@ where
             let result = {
                 let node = &node;
                 let rounds = watch_driver::connection_rounds(
-                    || node.links.listen(),
+                    || {
+                        if lookup {
+                            node.links.startup.changed.listen()
+                        } else {
+                            node.links.listen()
+                        }
+                    },
+                    lookup.then(|| node.links.startup.clone()),
                     || node.links.watch_routes(),
                     |link| async move { node.sync_watched_tree_on_link(&link, id).await },
                 );
 
-                let work = watch_driver::follow(&fetcher, &watch, &sender, rounds);
-                let closed = fetcher.coordination().wait_closed();
-                futures::pin_mut!(closed, work);
-                match select(closed, work).await {
-                    Either::Left(_) => Err(crate::watch::LoadError::Closed),
+                let mut output =
+                    watch_driver::Output::new(&sender, &node.depth_metric, active, lookup);
+                let work = watch_driver::follow(&fetcher, &watch, &mut output, rounds);
+                let stopped = async {
+                    let closed = fetcher.coordination().wait_closed();
+                    let deleted = watch.epoch.wait_retired();
+                    futures::pin_mut!(closed, deleted);
+                    match select(closed, deleted).await {
+                        Either::Left(_) => crate::watch::LoadError::Closed,
+                        Either::Right(_) => crate::watch::LoadError::Deleted,
+                    }
+                };
+                futures::pin_mut!(stopped, work);
+                match select(stopped, work).await {
+                    Either::Left((error, _)) => Err(error),
                     Either::Right((result, _)) => result,
                 }
             };
@@ -3131,8 +3489,12 @@ where
             if let Err(error) = result {
                 *driver_terminal.lock() = Some(error);
             }
+            drop(producer);
         }));
         WatchStream::new(receiver, abort, terminal)
+            .with_epoch(epoch)
+            .with_producer(stopped)
+            .with_lookup(lookup_active)
     }
     #[allow(clippy::type_complexity)]
     fn finite_fetch<'n>(

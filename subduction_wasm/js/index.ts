@@ -1,5 +1,6 @@
-// The package API: Rust owns protocol/lifecycle logic; JS owns built-in storage.
+// The package API: Rust owns protocol and node lifecycle; JS adapts host services.
 export * from '#wasm-bodge/bindings';
+export { listenWebSocket, type WebSocketListenerOptions } from './websocket-server.js';
 
 import type { SedimentreeStorage } from '#wasm-bodge/bindings';
 import { memoryStorage, indexedDbStorage } from './storage.js';

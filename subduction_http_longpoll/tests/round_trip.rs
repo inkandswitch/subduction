@@ -53,6 +53,7 @@ use tokio::net::TcpListener;
 
 const FORWARD: AddOptions = AddOptions {
     sync: WriteSync::Forward,
+    if_absent: false,
 };
 
 const POLL_TIMEOUT: Duration = Duration::from_secs(2);

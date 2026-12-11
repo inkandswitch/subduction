@@ -83,6 +83,103 @@ test('raw mixed batches, signed storage records and streams are recursively plai
     assert.deepEqual(stored.blob, Uint8Array.of(2, 9));
 });
 
+test('conditional create competes in the same native persistence lane', async t => {
+    const n = node(t);
+    const tree = id(8);
+    const first = n.add(tree, { commits: [input(1)] }, { ifAbsent: true, sync: 'forward' });
+    const conflict = assert.rejects(n.add(tree, { commits: [input(2)] }, { ifAbsent: true }),
+        error => error.name === 'AlreadyExistsError');
+    await Promise.all([first, conflict]);
+    assert.deepEqual(await n.flush([tree]), []);
+    assert.deepEqual(await n.getHeads(tree), [id(1)]);
+    await n.removeSedimentree(tree);
+    await n.add(tree, { commits: [input(2)] }, { ifAbsent: true });
+});
+
+test('a native flush captures scoped in-flight storage failures only once', async t => {
+    const storage = createMemoryStorage();
+    const tree = id(9);
+    let entered, release;
+    const started = new Promise(r => { entered = r; });
+    const gate = new Promise(r => { release = r; });
+    storage.saveBatchAll = async () => {
+        entered();
+        await gate;
+        throw new Error('disk failed');
+    };
+    const n = node(t, { storage });
+    const write = assert.rejects(n.add(tree, { commits: [input(), input(3)] }), /disk failed/);
+    try {
+        await deadline(started);
+        assert.deepEqual(await n.flush([id(10)]), []);
+        const flushing = n.flush([tree]);
+        release();
+        const result = await deadline(flushing);
+        assert.deepEqual(result.map(failure => failure.id), [tree]);
+        assert.match(result[0].message, /disk failed/);
+        await write;
+        assert.deepEqual(await n.flush(), []);
+    } finally { release(); }
+});
+
+test('flush, delete and close capture a valid call even while its signer is stalled', async t => {
+    const tree = id(91);
+    const signer = createMemorySigner();
+    const storage = createMemoryStorage();
+    const { promise: signing, resolve: entered } = Promise.withResolvers();
+    const { promise: gate, resolve: release } = Promise.withResolvers();
+    const n = node(t, { storage, signer: {
+        verifyingKey: () => signer.verifyingKey(),
+        sign: async bytes => { entered(); await gate; return signer.sign(bytes); },
+    } });
+    const watch = n.loadAndWatch(tree, { lookup: true, events: true });
+    assert.deepEqual((await watch.next()).value, { type: 'storageChecked' });
+    const write = n.add(tree, { commits: [input()] });
+    const flush = n.flush([tree]);
+    const deleting = n.removeSedimentree(tree);
+    try {
+        await deadline(signing);
+        await assert.rejects(watch.next(), error => error.name === 'DocumentDeletedError');
+        await assert.rejects(n.add(tree, { commits: [input(4)] }), error => error.name === 'DocumentDeletedError');
+        assert.deepEqual(await n.flush([id(92)]), []);
+        const closing = n.close();
+        const sentinel = Symbol();
+        for (const pending of [flush, deleting, closing]) {
+            assert.equal(await Promise.race([pending, Promise.resolve(sentinel)]), sentinel);
+        }
+        release();
+        await deadline(Promise.all([write, deleting, closing]));
+        assert.deepEqual(await flush, []);
+        assert.equal(await storage.loadCommit(tree, id(2)) ?? null, null);
+    } finally { release(); watch.close(); }
+});
+
+test('lookup opt-in reports searching and settlement, and can search again', async t => {
+    const n = node(t);
+    const start = () => n.dial({ connect: () => new Promise(() => {}) }, {
+        audience: { serviceName: 'test' }, settleAfterMilliseconds: 60_000,
+    });
+    const dial = start();
+    const watch = n.loadAndWatch(id(1), { lookup: true });
+    try {
+        assert.deepEqual((await watch.next()).value, { type: 'storageChecked' });
+        assert.deepEqual((await watch.next()).value, { type: 'lookupLocal', heads: [] });
+        assert.deepEqual((await watch.next()).value, { type: 'peerStates', peers: [] });
+        assert.deepEqual((await deadline(watch.next())).value, { type: 'lookupSearching' });
+        await dial.close();
+        const settled = (await deadline(watch.next())).value;
+        plain(settled);
+        assert.deepEqual(settled, { type: 'lookupSettled', heads: [], peers: [] });
+        const later = start();
+        try {
+            assert.deepEqual((await deadline(watch.next())).value, { type: 'lookupSearching' });
+            watch.stopLookup();
+        } finally { await later.close(); }
+        await n.add(id(1), { commits: [input()] });
+        assert.equal((await deadline(watch.next())).value.type, 'commit');
+    } finally { await dial.close(); watch.close(); }
+});
+
 test('arguments are captured before any async work and frozen input is optional', async t => {
     const n = node(t);
     const commit = input();
@@ -138,6 +235,7 @@ test('built records validate metadata and tree identity in the same batch API', 
     await other.add(id(1), { commits: [{ metadata, blob }] });
     assert.deepEqual(await other.getHeads(id(1)), [id(2)]);
     await other.add(id(1), {});
+    await assert.rejects(other.add(id(1), {}, { ifAbsent: true }), /nonempty batch/);
 });
 
 test('callback storage failures retain their cause and corrupt blobs are rejected', async t => {
