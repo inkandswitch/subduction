@@ -303,12 +303,12 @@ opt-level = 2
 [profile.wasm-debug.package.sedimentree_core]
 opt-level = 2
 
-# keyhive integration branch (inkandswitch/keyhive#417): main plus #396 and #404
+# keyhive integration branch (inkandswitch/keyhive#417, `integration/published-keys`): pin a rev from it
 [patch.crates-io]
-beekem = { git = "https://github.com/inkandswitch/keyhive", rev = "9c30b764655e825bbb5683cc2ac48ba45c66e18d" }
-keyhive_codec = { git = "https://github.com/inkandswitch/keyhive", rev = "9c30b764655e825bbb5683cc2ac48ba45c66e18d" }
-keyhive_content = { git = "https://github.com/inkandswitch/keyhive", rev = "9c30b764655e825bbb5683cc2ac48ba45c66e18d" }
-keyhive_core = { git = "https://github.com/inkandswitch/keyhive", rev = "9c30b764655e825bbb5683cc2ac48ba45c66e18d" }
-keyhive_crypto = { git = "https://github.com/inkandswitch/keyhive", rev = "9c30b764655e825bbb5683cc2ac48ba45c66e18d" }
-keyline = { git = "https://github.com/inkandswitch/keyhive", rev = "9c30b764655e825bbb5683cc2ac48ba45c66e18d" }
-keyline_memory = { git = "https://github.com/inkandswitch/keyhive", rev = "9c30b764655e825bbb5683cc2ac48ba45c66e18d" }
+beekem = { git = "https://github.com/inkandswitch/keyhive", rev = "3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30" }
+keyhive_codec = { git = "https://github.com/inkandswitch/keyhive", rev = "3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30" }
+keyhive_content = { git = "https://github.com/inkandswitch/keyhive", rev = "3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30" }
+keyhive_core = { git = "https://github.com/inkandswitch/keyhive", rev = "3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30" }
+keyhive_crypto = { git = "https://github.com/inkandswitch/keyhive", rev = "3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30" }
+keyline = { git = "https://github.com/inkandswitch/keyhive", rev = "3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30" }
+keyline_memory = { git = "https://github.com/inkandswitch/keyhive", rev = "3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30" }
