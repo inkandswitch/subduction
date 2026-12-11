@@ -5352,7 +5352,6 @@ dependencies = [
  "blake3",
  "bolero",
  "criterion",
- "dhat",
  "dupe",
  "ed25519-dalek",
  "future_form",
