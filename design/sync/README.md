@@ -9,7 +9,6 @@ Subduction uses two complementary sync protocols to keep sedimentrees consistent
 | [Batch](./batch.md) | Pull (request/response) | Entire sedimentree | Initial sync, reconnection |
 | [Incremental](./incremental.md) | Push (fire-and-forget) | Single commit/fragment | Real-time updates |
 | [Subscriptions](./subscriptions.md) | Opt-in | Per sedimentree | Live update filtering |
-| [Reconnection](./reconnection.md) | Automatic | Per connection | Connection recovery |
 
 Batch sync uses [fingerprint-based reconciliation](./batch.md#fingerprint-based-reconciliation) — compact 8-byte SipHash keyed hashes instead of full 32-byte digests — to minimize request payload (~75% reduction).
 

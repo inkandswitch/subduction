@@ -22,8 +22,8 @@ use subduction_core::{
     handler::sync::SyncHandler,
     minimized_tree_store::memory::MemoryMinimizedTreeStore,
     policy::open::OpenPolicy,
-    subduction::{Subduction, builder::SubductionBuilder},
-    test_utils::probe_storage::ProbeStorage,
+    subduction::{AddOptions, Subduction, builder::SubductionBuilder},
+    test_utils::{commit_record, fragment_record, probe_storage::ProbeStorage},
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use testresult::TestResult;
@@ -99,7 +99,11 @@ async fn get_blob_does_not_make_the_tree_resident() -> TestResult {
     let storage = ProbeStorage::default();
     let writer = node_for_storage(storage.clone());
     writer
-        .store_commit(TEST_TREE, commit_id(0), BTreeSet::new(), blob(0))
+        .add(
+            TEST_TREE,
+            commit_record(TEST_TREE, commit_id(0), BTreeSet::new(), blob(0)),
+            AddOptions::default(),
+        )
         .await?;
 
     let trees = MemoryMinimizedTreeStore::new();
@@ -116,16 +120,24 @@ async fn get_blob_loads_one_record_when_the_tree_is_resident() -> TestResult {
     let writer = node_for_storage(storage.clone());
     for n in 0..8 {
         writer
-            .store_commit(TEST_TREE, commit_id(n), BTreeSet::new(), blob(n))
+            .add(
+                TEST_TREE,
+                commit_record(TEST_TREE, commit_id(n), BTreeSet::new(), blob(n)),
+                AddOptions::default(),
+            )
             .await?;
     }
     writer
-        .store_fragment(
+        .add(
             TEST_TREE,
-            commit_id_with_depth(1, 1),
-            BTreeSet::new(),
-            &[],
-            blob(100),
+            fragment_record(
+                TEST_TREE,
+                commit_id_with_depth(1, 1),
+                BTreeSet::new(),
+                &[],
+                blob(100),
+            ),
+            AddOptions::default(),
         )
         .await?;
 
@@ -151,10 +163,18 @@ async fn get_blob_finds_the_blob_of_a_commit_a_fragment_covers() -> TestResult {
     // A loose commit and a fragment with the same head. Minimization keeps
     // only the fragment, but storage keeps both.
     let head = commit_id_with_depth(1, 1);
-    node.store_commit(TEST_TREE, head, BTreeSet::new(), blob(1))
-        .await?;
-    node.store_fragment(TEST_TREE, head, BTreeSet::new(), &[], blob(100))
-        .await?;
+    node.add(
+        TEST_TREE,
+        commit_record(TEST_TREE, head, BTreeSet::new(), blob(1)),
+        AddOptions::default(),
+    )
+    .await?;
+    node.add(
+        TEST_TREE,
+        fragment_record(TEST_TREE, head, BTreeSet::new(), &[], blob(100)),
+        AddOptions::default(),
+    )
+    .await?;
     let loose = node.get_commits(TEST_TREE).await.expect("tree exists");
     assert!(
         loose.is_empty(),
@@ -178,7 +198,11 @@ async fn get_blob_finds_each_blob_of_an_equivocating_head() -> TestResult {
     // both, but the resident tree and a load by head each have only one.
     for n in [1, 2] {
         writer
-            .store_commit(TEST_TREE, commit_id(0), BTreeSet::new(), blob(n))
+            .add(
+                TEST_TREE,
+                commit_record(TEST_TREE, commit_id(0), BTreeSet::new(), blob(n)),
+                AddOptions::default(),
+            )
             .await?;
     }
 
@@ -199,8 +223,12 @@ async fn get_blob_finds_each_blob_of_an_equivocating_head() -> TestResult {
 #[tokio::test]
 async fn get_blob_returns_none_for_unknown_digest_in_existing_tree() -> TestResult {
     let node = node_for_storage(ProbeStorage::default());
-    node.store_commit(TEST_TREE, commit_id(0), BTreeSet::new(), blob(0))
-        .await?;
+    node.add(
+        TEST_TREE,
+        commit_record(TEST_TREE, commit_id(0), BTreeSet::new(), blob(0)),
+        AddOptions::default(),
+    )
+    .await?;
 
     let digest = BlobMeta::new(&blob(99)).digest();
     assert_eq!(node.get_blob(TEST_TREE, digest).await?, None);

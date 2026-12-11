@@ -36,7 +36,8 @@ use subduction_core::{
     policy::{connection::ConnectionPolicy, open::OpenPolicy, storage::StoragePolicy},
     remote_heads::{FilteredHeadsNotifier, RemoteHeads, RemoteHeadsObserver},
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{AddOptions, Subduction, WriteSync, builder::SubductionBuilder},
+    test_utils::commit_record,
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -218,11 +219,18 @@ async fn repeated_sync_of_converged_trees_stops_notifying() -> TestResult {
 
     let doc = SedimentreeId::new([9u8; 32]);
 
-    b.add_commit(
+    b.add(
         doc,
-        CommitId::new([1u8; 32]),
-        BTreeSet::new(),
-        Blob::new(b"only commit".to_vec()),
+        commit_record(
+            doc,
+            CommitId::new([1u8; 32]),
+            BTreeSet::new(),
+            Blob::new(b"only commit".to_vec()),
+        ),
+        AddOptions {
+            sync: WriteSync::Forward,
+            ..Default::default()
+        },
     )
     .await?;
 
@@ -257,11 +265,18 @@ async fn changed_heads_still_notify() -> TestResult {
     let doc = SedimentreeId::new([8u8; 32]);
 
     for i in 1..=3u8 {
-        b.add_commit(
+        b.add(
             doc,
-            CommitId::new([i; 32]),
-            BTreeSet::new(),
-            Blob::new(vec![i; 16]),
+            commit_record(
+                doc,
+                CommitId::new([i; 32]),
+                BTreeSet::new(),
+                Blob::new(vec![i; 16]),
+            ),
+            AddOptions {
+                sync: WriteSync::Forward,
+                ..Default::default()
+            },
         )
         .await?;
         a.sync_with_peer(&peer_id(4), doc, true, CallTimeout::TimeoutMillis(500))
@@ -277,7 +292,6 @@ async fn changed_heads_still_notify() -> TestResult {
 #[derive(Debug, Clone, Copy)]
 enum Disconnect {
     FromPeer,
-    All,
     Connection,
 }
 
@@ -290,11 +304,18 @@ async fn reported_again_after(how: Disconnect, doc: SedimentreeId) -> TestResult
     let b = node(6, RecordingObserver::default());
     let a_side = connect_nodes(&a, 5, &b, 6).await?;
 
-    b.add_commit(
+    b.add(
         doc,
-        CommitId::new([1u8; 32]),
-        BTreeSet::new(),
-        Blob::new(b"before".to_vec()),
+        commit_record(
+            doc,
+            CommitId::new([1u8; 32]),
+            BTreeSet::new(),
+            Blob::new(b"before".to_vec()),
+        ),
+        AddOptions {
+            sync: WriteSync::Forward,
+            ..Default::default()
+        },
     )
     .await?;
     a.sync_with_peer(&peer_id(6), doc, true, CallTimeout::TimeoutMillis(500))
@@ -306,7 +327,6 @@ async fn reported_again_after(how: Disconnect, doc: SedimentreeId) -> TestResult
         Disconnect::FromPeer => {
             a.disconnect_from_peer(&peer_id(6)).await?;
         }
-        Disconnect::All => a.disconnect_all().await?,
         Disconnect::Connection => {
             a.disconnect(&a_side).await?;
         }
@@ -326,11 +346,6 @@ async fn reported_again_after(how: Disconnect, doc: SedimentreeId) -> TestResult
 #[tokio::test]
 async fn disconnect_from_peer_clears_filter_state() -> TestResult {
     reported_again_after(Disconnect::FromPeer, SedimentreeId::new([3u8; 32])).await
-}
-
-#[tokio::test]
-async fn disconnect_all_clears_filter_state() -> TestResult {
-    reported_again_after(Disconnect::All, SedimentreeId::new([4u8; 32])).await
 }
 
 #[tokio::test]

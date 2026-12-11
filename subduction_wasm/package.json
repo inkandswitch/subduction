@@ -1,6 +1,6 @@
 {
   "name": "@automerge/subduction",
-  "version": "0.28.0",
+  "version": "0.29.0-automerge-repo-niceties.1",
   "description": "Wasm/JavaScript bindings for Subduction (browser and Node.js)",
   "publishConfig": {
     "access": "public"
@@ -127,6 +127,7 @@
   "devDependencies": {
     "@playwright/test": "^1.62.1",
     "@types/node": "^22.20.1",
+    "@types/ws": "^8.18.1",
     "fake-indexeddb": "^6.2.5",
     "html-webpack-plugin": "^5.6.8",
     "ts-loader": "^9.6.2",
@@ -135,7 +136,8 @@
     "vite-plugin-wasm": "^3.6.0",
     "webpack": "^5.109.2",
     "webpack-cli": "^5.1.4",
-    "webpack-dev-server": "^5.2.6"
+    "webpack-dev-server": "^5.2.6",
+    "ws": "^8.23.1"
   },
   "imports": {
     "#wasm-bodge/bindings": {

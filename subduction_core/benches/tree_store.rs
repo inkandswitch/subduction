@@ -1,8 +1,6 @@
 //! Minimized-tree hot paths through the public node API.
 //!
-//! Uses only the builder's default store and methods that exist both before
-//! and after the store became an effect, so the same file measures either
-//! side of that change:
+//! Uses the builder's default store:
 //!
 //! - `hot_heads`: heads of a resident tree, the per-commit hot path.
 //! - `hot_commits`: every commit of a resident tree (clones the tree).
@@ -22,12 +20,17 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use future_form::Sendable;
-use sedimentree_core::{blob::Blob, id::SedimentreeId, loose_commit::id::CommitId};
+use sedimentree_core::{
+    blob::Blob,
+    id::SedimentreeId,
+    loose_commit::{LooseCommit, id::CommitId},
+};
 use subduction_core::{
     connection::test_utils::{InstantTimeout, MockConnection, TokioSpawn},
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::builder::SubductionBuilder,
+    subduction::{AddOptions, Batch, builder::SubductionBuilder},
+    test_utils::commit_record,
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
@@ -69,7 +72,7 @@ macro_rules! node {
 }
 
 /// A linear chain of `commits` commits, in one batch.
-fn chain(commits: u32) -> Vec<(CommitId, BTreeSet<CommitId>, Blob)> {
+fn chain(commits: u32) -> Vec<(LooseCommit, Blob)> {
     (0..commits)
         .map(|n| {
             let parents = if n == 0 {
@@ -77,7 +80,7 @@ fn chain(commits: u32) -> Vec<(CommitId, BTreeSet<CommitId>, Blob)> {
             } else {
                 BTreeSet::from([head(n - 1)])
             };
-            (head(n), parents, blob(n))
+            commit_record(ID, head(n), parents, blob(n))
         })
         .collect()
 }
@@ -86,8 +89,12 @@ fn chain(commits: u32) -> Vec<(CommitId, BTreeSet<CommitId>, Blob)> {
 fn seeded_storage(rt: &Runtime, commits: u32) -> MemoryStorage {
     let storage = MemoryStorage::new();
     let node = node!(storage.clone());
-    rt.block_on(node.store_commits_batch(ID, chain(commits)))
-        .expect("seed");
+    rt.block_on(node.add(
+        ID,
+        Batch::new(chain(commits), Vec::new()),
+        AddOptions::default(),
+    ))
+    .expect("seed");
     storage
 }
 
@@ -129,11 +136,10 @@ fn bench_write(c: &mut Criterion) {
                     node
                 },
                 |node| {
-                    rt.block_on(node.store_commit(
+                    rt.block_on(node.add(
                         ID,
-                        head(size),
-                        BTreeSet::from([head(size - 1)]),
-                        blob(size),
+                        commit_record(ID, head(size), BTreeSet::from([head(size - 1)]), blob(size)),
+                        AddOptions::default(),
                     ))
                     .expect("write");
                     // Returned so the node is dropped outside the timing.

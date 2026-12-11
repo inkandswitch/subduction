@@ -172,8 +172,7 @@ impl KeyhiveSync {
                 );
                 // Peers that connected earlier, when `add_peer` could not
                 // create the handler.
-                let connected: Vec<PeerId> =
-                    self.connections.lock().await.keys().copied().collect();
+                let connected: Vec<PeerId> = self.connections.peer_ids().await;
                 for peer in connected {
                     handler.add_peer(peer).await;
                 }
@@ -212,16 +211,6 @@ impl KeyhiveSync {
             .await?
             .protocol()
             .sync_with_peer(&KeyhivePeerId::from_bytes(*peer.as_bytes()), mode)
-            .await
-            .map_err(KeyhiveError::from_display)
-    }
-
-    /// Rebuild the event cache if keyhive's op count has changed.
-    pub(crate) async fn refresh_cache(&self) -> Result<(), KeyhiveError> {
-        self.handler()
-            .await?
-            .protocol()
-            .refresh_cache()
             .await
             .map_err(KeyhiveError::from_display)
     }

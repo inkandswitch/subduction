@@ -6,6 +6,10 @@
 #![allow(clippy::expect_used, clippy::indexing_slicing)]
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use subduction_core::{
+    subduction::{AddOptions, WriteSync},
+    test_utils::commit_record,
+};
 
 use core::convert::Infallible;
 use future_form::Sendable;
@@ -43,6 +47,11 @@ use subduction_core::{
 };
 use subduction_crypto::{signer::memory::MemorySigner, verified_author::VerifiedAuthor};
 use testresult::TestResult;
+
+const FORWARD: AddOptions = AddOptions {
+    sync: WriteSync::Forward,
+    if_absent: false,
+};
 
 type Conn = MessageTransport<ChannelTransport>;
 
@@ -107,7 +116,7 @@ const fn make_head(seed: u8) -> CommitId {
     CommitId::new(bytes)
 }
 
-/// Unsigned `(LooseCommit, Blob)` pair for `add_built_batch`. Mirrors
+/// Unsigned `(LooseCommit, Blob)` pair for `Batch`. Mirrors
 /// what the Automerge wasm adapter builds.
 fn make_commit_pair(sed_id: SedimentreeId, seed: u8) -> (LooseCommit, Blob) {
     let blob = make_blob(seed);
@@ -174,12 +183,15 @@ async fn relay_topology_converges_on_initial_sync() -> TestResult {
     let sed_id = SedimentreeId::new([7u8; 32]);
     let r_peer = PeerId::from(r_signer.verifying_key());
 
-    a.add_commit(sed_id, make_head(1), BTreeSet::new(), make_blob(1))
-        .await?;
+    a.add(
+        sed_id,
+        commit_record(sed_id, make_head(1), BTreeSet::new(), make_blob(1)),
+        AddOptions::default(),
+    )
+    .await?;
     tokio::time::sleep(PROPAGATION_PAUSE).await;
 
-    // Nobody has subscribed to `sed_id` yet, so `add_commit` pushes to no
-    // one: the commit is local to A until A opens a subscribing sync.
+    // The seed was stored locally; A explicitly starts a subscribing sync below.
     assert_eq!(a.get_commits(sed_id).await.map(|c| c.len()), Some(1));
     assert_eq!(
         r.get_commits(sed_id).await.map(|c| c.len()),
@@ -227,15 +239,23 @@ async fn relay_topology_repeated_sync_after_convergence_is_empty() -> TestResult
     let sed_id = SedimentreeId::new([8u8; 32]);
 
     for i in 0..5_u8 {
-        a.add_commit(sed_id, make_head(i + 1), BTreeSet::new(), make_blob(i + 1))
-            .await?;
+        a.add(
+            sed_id,
+            commit_record(sed_id, make_head(i + 1), BTreeSet::new(), make_blob(i + 1)),
+            FORWARD,
+        )
+        .await?;
     }
     for i in 0..5_u8 {
-        b.add_commit(
+        b.add(
             sed_id,
-            make_head(100 + i),
-            BTreeSet::new(),
-            make_blob(100 + i),
+            commit_record(
+                sed_id,
+                make_head(100 + i),
+                BTreeSet::new(),
+                make_blob(100 + i),
+            ),
+            FORWARD,
         )
         .await?;
     }
@@ -268,15 +288,23 @@ async fn relay_topology_rapid_fire_then_idle_sync_is_empty() -> TestResult {
     let sed_id = SedimentreeId::new([9u8; 32]);
 
     for i in 0..10_u8 {
-        a.add_commit(sed_id, make_head(i + 1), BTreeSet::new(), make_blob(i + 1))
-            .await?;
+        a.add(
+            sed_id,
+            commit_record(sed_id, make_head(i + 1), BTreeSet::new(), make_blob(i + 1)),
+            FORWARD,
+        )
+        .await?;
     }
     for i in 0..10_u8 {
-        b.add_commit(
+        b.add(
             sed_id,
-            make_head(100 + i),
-            BTreeSet::new(),
-            make_blob(100 + i),
+            commit_record(
+                sed_id,
+                make_head(100 + i),
+                BTreeSet::new(),
+                make_blob(100 + i),
+            ),
+            FORWARD,
         )
         .await?;
     }
@@ -331,8 +359,12 @@ async fn relay_topology_propagates_subscriptions_upstream() -> TestResult {
     // A. This exercises the full update path:
     //   B --LooseCommit--> R (because R subscribed to B above)
     //   R --LooseCommit--> A (because A subscribed to R first)
-    b.add_commit(sed_id, make_head(99), BTreeSet::new(), make_blob(99))
-        .await?;
+    b.add(
+        sed_id,
+        commit_record(sed_id, make_head(99), BTreeSet::new(), make_blob(99)),
+        FORWARD,
+    )
+    .await?;
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     assert_eq!(b.get_commits(sed_id).await.map(|c| c.len()), Some(1));
@@ -361,15 +393,23 @@ async fn relay_topology_one_more_commit_transfers_only_the_delta() -> TestResult
     let sed_id = SedimentreeId::new([11u8; 32]);
 
     for i in 0..8_u8 {
-        a.add_commit(sed_id, make_head(i + 1), BTreeSet::new(), make_blob(i + 1))
-            .await?;
+        a.add(
+            sed_id,
+            commit_record(sed_id, make_head(i + 1), BTreeSet::new(), make_blob(i + 1)),
+            FORWARD,
+        )
+        .await?;
     }
     for i in 0..8_u8 {
-        b.add_commit(
+        b.add(
             sed_id,
-            make_head(100 + i),
-            BTreeSet::new(),
-            make_blob(100 + i),
+            commit_record(
+                sed_id,
+                make_head(100 + i),
+                BTreeSet::new(),
+                make_blob(100 + i),
+            ),
+            FORWARD,
         )
         .await?;
     }
@@ -388,8 +428,12 @@ async fn relay_topology_one_more_commit_transfers_only_the_delta() -> TestResult
     // mutual subscriptions, so `add_commit` pushes to R (and R forwards
     // to B); without the pause its delivery races with the explicit sync
     // we're about to invoke.
-    a.add_commit(sed_id, make_head(99), BTreeSet::new(), make_blob(99))
-        .await?;
+    a.add(
+        sed_id,
+        commit_record(sed_id, make_head(99), BTreeSet::new(), make_blob(99)),
+        FORWARD,
+    )
+    .await?;
     tokio::time::sleep(PROPAGATION_PAUSE).await;
 
     let (_, a_stats, _, _) = a.full_sync_with_all_peers(SYNC_TIMEOUT).await;
@@ -419,8 +463,7 @@ async fn relay_topology_one_more_commit_transfers_only_the_delta() -> TestResult
     Ok(())
 }
 
-/// `add_built_batch` is the wasm `addBatch` path: local insert+minimize
-/// then `sync_with_all_peers(subscribe=true)`. Each call should leave A
+/// Add locally and then explicitly sync and subscribe. Each write should leave A
 /// with monotonically growing commit count.
 #[tokio::test]
 async fn relay_topology_add_built_batch_each_call_is_incremental() -> TestResult {
@@ -433,13 +476,10 @@ async fn relay_topology_add_built_batch_each_call_is_incremental() -> TestResult
     let mut prior_count = 0usize;
     for seed in 1..=10_u8 {
         let n = seed as usize;
-        a.add_built_batch(
-            sed_id,
-            vec![make_commit_pair(sed_id, seed)],
-            Vec::new(),
-            CallTimeout::Default,
-        )
-        .await?;
+        let pair = make_commit_pair(sed_id, seed);
+        a.add(sed_id, pair, AddOptions::default()).await?;
+        a.sync_with_all_peers(sed_id, true, CallTimeout::Default)
+            .await?;
         tokio::time::sleep(PROPAGATION_PAUSE).await;
 
         let a_count = a.get_commits(sed_id).await.map_or(0, |c| c.len());
@@ -451,7 +491,7 @@ async fn relay_topology_add_built_batch_each_call_is_incremental() -> TestResult
     Ok(())
 }
 
-/// After repeated `add_built_batch` calls, A and R must hold the same
+/// After repeated add-and-sync operations, A and R must hold the same
 /// commit set, and an explicit follow-up sync must be empty.
 #[tokio::test]
 async fn relay_topology_repeated_add_built_batch_then_sync_is_empty() -> TestResult {
@@ -462,13 +502,10 @@ async fn relay_topology_repeated_add_built_batch_then_sync_is_empty() -> TestRes
     tokio::time::sleep(PROPAGATION_PAUSE).await;
 
     for seed in 1..=10_u8 {
-        a.add_built_batch(
-            sed_id,
-            vec![make_commit_pair(sed_id, seed)],
-            Vec::new(),
-            CallTimeout::Default,
-        )
-        .await?;
+        let pair = make_commit_pair(sed_id, seed);
+        a.add(sed_id, pair, AddOptions::default()).await?;
+        a.sync_with_all_peers(sed_id, true, CallTimeout::Default)
+            .await?;
         tokio::time::sleep(PROPAGATION_PAUSE).await;
     }
 
@@ -481,7 +518,7 @@ async fn relay_topology_repeated_add_built_batch_then_sync_is_empty() -> TestRes
     Ok(())
 }
 
-/// Interleaved `add_built_batch` from A and B; the relay must end up
+/// Interleaved writes and syncs from A and B; the relay must end up
 /// with the union, and a follow-up sync from either client must be empty.
 #[tokio::test]
 async fn relay_topology_two_clients_add_built_batch_converge_via_relay() -> TestResult {
@@ -497,15 +534,16 @@ async fn relay_topology_two_clients_add_built_batch_converge_via_relay() -> Test
 
     let total_pairs: u8 = 12;
     for i in 0..total_pairs {
-        if i % 2 == 0 {
-            let pair = make_commit_pair(sed_id, i + 1);
-            a.add_built_batch(sed_id, vec![pair], Vec::new(), CallTimeout::Default)
-                .await?;
+        let (client, seed) = if i % 2 == 0 {
+            (&a, i + 1)
         } else {
-            let pair = make_commit_pair(sed_id, 100 + i);
-            b.add_built_batch(sed_id, vec![pair], Vec::new(), CallTimeout::Default)
-                .await?;
-        }
+            (&b, 100 + i)
+        };
+        let pair = make_commit_pair(sed_id, seed);
+        client.add(sed_id, pair, AddOptions::default()).await?;
+        client
+            .sync_with_all_peers(sed_id, true, CallTimeout::Default)
+            .await?;
         tokio::time::sleep(PROPAGATION_PAUSE).await;
     }
 
@@ -523,7 +561,7 @@ async fn relay_topology_two_clients_add_built_batch_converge_via_relay() -> Test
     Ok(())
 }
 
-/// Many concurrent `add_built_batch` calls from A. Each issues an
+/// Many concurrent add-and-sync operations from A. Each issues an
 /// embedded `BatchSyncRequest`, so the relay sees a burst of concurrent
 /// requests interleaved with `LooseCommit` pushes. Probes the
 /// load-vs-save race window in the responder.
@@ -542,9 +580,11 @@ async fn relay_topology_concurrent_add_built_batch_calls_converge() -> TestResul
     for pair in pairs {
         let a_clone = a.clone();
         handles.push(tokio::spawn(async move {
+            a_clone.add(sed_id, pair, AddOptions::default()).await?;
             a_clone
-                .add_built_batch(sed_id, vec![pair], Vec::new(), CallTimeout::Default)
-                .await
+                .sync_with_all_peers(sed_id, true, CallTimeout::Default)
+                .await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
         }));
     }
     for h in handles {
@@ -1120,8 +1160,12 @@ async fn relay_repropagates_subscription_after_peer_reconnect() -> TestResult {
     // received commits to *subscribers only* (no broadcast fallback on
     // the relay path), so delivery proves the push link to B was
     // re-established rather than assumed from stale state.
-    a.add_commit(sed_id, make_head(77), BTreeSet::new(), make_blob(77))
-        .await?;
+    a.add(
+        sed_id,
+        commit_record(sed_id, make_head(77), BTreeSet::new(), make_blob(77)),
+        FORWARD,
+    )
+    .await?;
     let delivered = wait_until(|| {
         let b = Arc::clone(&b);
         async move { b.get_commits(sed_id).await.map(|c| c.len()) == Some(1) }

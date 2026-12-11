@@ -6,6 +6,10 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
+use subduction_core::{
+    subduction::{AddOptions, WriteSync},
+    test_utils::commit_record,
+};
 use testresult::TestResult;
 
 use future_form::Sendable;
@@ -35,6 +39,11 @@ use subduction_websocket::{
     websocket::KeepAlive,
 };
 use tokio_util::task::TaskTracker;
+
+const FORWARD: AddOptions = AddOptions {
+    sync: WriteSync::Forward,
+    if_absent: false,
+};
 
 static TRACING: OnceLock<()> = OnceLock::new();
 
@@ -85,13 +94,12 @@ type TestSubduction = Arc<
         'static,
         Sendable,
         Cfg,
-        TokioWebSocketClient<MemorySigner>,
-        SyncHandler<Sendable, Cfg, TokioWebSocketClient<MemorySigner>, CountLeadingZeroBytes>,
+        TokioWebSocketClient,
+        SyncHandler<Sendable, Cfg, TokioWebSocketClient, CountLeadingZeroBytes>,
     >,
 >;
 
-type TestHandler =
-    Arc<SyncHandler<Sendable, Cfg, TokioWebSocketClient<MemorySigner>, CountLeadingZeroBytes>>;
+type TestHandler = Arc<SyncHandler<Sendable, Cfg, TokioWebSocketClient, CountLeadingZeroBytes>>;
 
 #[allow(clippy::type_complexity)]
 fn setup_client_subduction(
@@ -107,7 +115,7 @@ fn setup_client_subduction(
         .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
         .timer(TimeoutTokio)
-        .build::<Sendable, TokioWebSocketClient<MemorySigner>>()
+        .build::<Sendable, TokioWebSocketClient>()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -156,7 +164,11 @@ async fn batch_sync() -> TestResult {
     });
 
     server_subduction
-        .add_commit(sed_id, random_commit_id(), BTreeSet::new(), blob1)
+        .add(
+            sed_id,
+            commit_record(sed_id, random_commit_id(), BTreeSet::new(), blob1),
+            FORWARD,
+        )
         .await?;
 
     let inserted = server_subduction
@@ -204,10 +216,18 @@ async fn batch_sync() -> TestResult {
     assert_eq!(client.connected_peer_ids().await.len(), 1);
 
     client
-        .add_commit(sed_id, random_commit_id(), BTreeSet::new(), blob2)
+        .add(
+            sed_id,
+            commit_record(sed_id, random_commit_id(), BTreeSet::new(), blob2),
+            FORWARD,
+        )
         .await?;
     client
-        .add_commit(sed_id, random_commit_id(), BTreeSet::new(), blob3)
+        .add(
+            sed_id,
+            commit_record(sed_id, random_commit_id(), BTreeSet::new(), blob3),
+            FORWARD,
+        )
         .await?;
 
     assert_eq!(server_subduction.connected_peer_ids().await.len(), 1);
@@ -318,19 +338,27 @@ async fn second_sync_round_is_empty() -> TestResult {
 
     // Server has 2 commits
     server
-        .add_commit(
+        .add(
             sed_id,
-            random_commit_id(),
-            BTreeSet::new(),
-            Blob::new(blob_bytes[0].to_vec()),
+            commit_record(
+                sed_id,
+                random_commit_id(),
+                BTreeSet::new(),
+                Blob::new(blob_bytes[0].to_vec()),
+            ),
+            FORWARD,
         )
         .await?;
     server
-        .add_commit(
+        .add(
             sed_id,
-            random_commit_id(),
-            BTreeSet::new(),
-            Blob::new(blob_bytes[1].to_vec()),
+            commit_record(
+                sed_id,
+                random_commit_id(),
+                BTreeSet::new(),
+                Blob::new(blob_bytes[1].to_vec()),
+            ),
+            FORWARD,
         )
         .await?;
 
@@ -360,19 +388,27 @@ async fn second_sync_round_is_empty() -> TestResult {
 
     // Client has 2 different commits
     client
-        .add_commit(
+        .add(
             sed_id,
-            random_commit_id(),
-            BTreeSet::new(),
-            Blob::new(blob_bytes[2].to_vec()),
+            commit_record(
+                sed_id,
+                random_commit_id(),
+                BTreeSet::new(),
+                Blob::new(blob_bytes[2].to_vec()),
+            ),
+            FORWARD,
         )
         .await?;
     client
-        .add_commit(
+        .add(
             sed_id,
-            random_commit_id(),
-            BTreeSet::new(),
-            Blob::new(blob_bytes[3].to_vec()),
+            commit_record(
+                sed_id,
+                random_commit_id(),
+                BTreeSet::new(),
+                Blob::new(blob_bytes[3].to_vec()),
+            ),
+            FORWARD,
         )
         .await?;
 

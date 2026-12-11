@@ -480,8 +480,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 [[package]]
 name = "beekem"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e9a2967663f821889200a59edc776a21bd4d0c950c2447f144eb85f3bae91ee"
+source = "git+https://github.com/inkandswitch/keyhive?rev=3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30#3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -2721,8 +2720,7 @@ dependencies = [
 [[package]]
 name = "keyhive_codec"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88bb801be05f13783d02b1814e4b3ec6e72daf7a8b8fd8dd71c26f646acd4403"
+source = "git+https://github.com/inkandswitch/keyhive?rev=3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30#3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30"
 dependencies = [
  "bijoux",
  "thiserror 2.0.21",
@@ -2730,9 +2728,8 @@ dependencies = [
 
 [[package]]
 name = "keyhive_content"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4db972435ec56ce3e22c1f22142e52f402e5ce760a0f02463190a5692da5133"
+version = "0.6.0"
+source = "git+https://github.com/inkandswitch/keyhive?rev=3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30#3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -2748,9 +2745,8 @@ dependencies = [
 
 [[package]]
 name = "keyhive_core"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e01d661b2a717334f8a3aa45fe25336c83afeb5bf09252540f395badc27200b"
+version = "0.14.1"
+source = "git+https://github.com/inkandswitch/keyhive?rev=3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30#3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30"
 dependencies = [
  "async-lock",
  "beekem",
@@ -2777,8 +2773,7 @@ dependencies = [
 [[package]]
 name = "keyhive_crypto"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd986bf67a29bf544d21e9b5b6414d4773c7a3b00b4c7e5e9527e4d46837b28b"
+source = "git+https://github.com/inkandswitch/keyhive?rev=3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30#3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -2800,8 +2795,7 @@ dependencies = [
 [[package]]
 name = "keyline"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6dea8a9a2f8dd162bd15d615f970a48067b55440e0e3c574e718608c2706032"
+source = "git+https://github.com/inkandswitch/keyhive?rev=3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30#3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30"
 dependencies = [
  "bijoux",
  "ed25519-dalek",
@@ -2815,8 +2809,7 @@ dependencies = [
 [[package]]
 name = "keyline_memory"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7207823eb73a255539a9dbbdcbd33a82cc4fe2589f9bb06cca96bfc9c2bb457"
+source = "git+https://github.com/inkandswitch/keyhive?rev=3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30#3aa6ae4f1bbe63d563b6f207d3cd0c00a2cb5e30"
 dependencies = [
  "async-lock",
  "future_form",
@@ -5271,7 +5264,6 @@ dependencies = [
  "blake3",
  "bolero",
  "criterion",
- "dhat",
  "dupe",
  "ed25519-dalek",
  "future_form",
@@ -5334,7 +5326,7 @@ dependencies = [
 
 [[package]]
 name = "subduction_wasm"
-version = "0.28.0"
+version = "0.29.0-automerge-repo-niceties.1"
 dependencies = [
  "async-channel",
  "async-lock",

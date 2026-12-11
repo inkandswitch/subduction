@@ -86,6 +86,8 @@
         workspaceCargoLock = {
           lockFile = ./Cargo.lock;
           outputHashes = {
+            # Covers every crate from the same keyhive rev (see `[patch.crates-io]`)
+            "keyhive_core-0.14.1" = "sha256-pPRDqBJYPP/Y6DakS7eqCokr0R+1FW1C08yHNplSdoc=";
             "wasm-tracing-3.0.0-alpha.0" = "sha256-b5XSxRM601ID/uT2aLMb0WrP3lSGALrh0bPB+7Va/6s=";
           };
         };

@@ -21,6 +21,7 @@ use subduction_core::{
     handler::{Handler, sync::SyncHandler},
     peer::id::PeerId,
     remote_heads::{RemoteHeads, RemoteHeadsNotifier},
+    spawn::Spawn,
     subduction::error::{IoError, ListenError},
     transport::message::MessageTransport,
 };
@@ -54,7 +55,7 @@ const TS_FRAME_HANDLER: &str = r#"
 export interface FrameHandler {
     /** Called with each inbound keyhive frame's payload, an encoded `SignedMessage` without its `SUK\x01` envelope. */
     onMessage(payload: Uint8Array, peerId: PeerId): void;
-    /** Called once when a peer's last connection is gone, including via `disconnectFromPeer` / `disconnectAll`. */
+    /** Called once when a peer's last connection is gone, including during shutdown. */
     onPeerDisconnect(peerId: PeerId): void;
 }
 "#;
@@ -182,6 +183,7 @@ pub(crate) struct WasmComposedHandler {
     sync: WasmSyncHandler,
     ephemeral: WasmEphemeralHandler,
     keyhive: WasmKeyhiveHandler,
+    spawner: WasmSpawn,
 }
 
 impl core::fmt::Debug for WasmComposedHandler {
@@ -196,11 +198,13 @@ impl WasmComposedHandler {
         sync: WasmSyncHandler,
         ephemeral: WasmEphemeralHandler,
         keyhive: WasmKeyhiveHandler,
+        spawner: WasmSpawn,
     ) -> Self {
         Self {
             sync,
             ephemeral,
             keyhive,
+            spawner,
         }
     }
 }
@@ -258,6 +262,20 @@ impl Handler<Local, WasmConn> for WasmComposedHandler {
             Handler::<Local, WasmConn>::on_peer_connect(&self.ephemeral, peer).await;
             Handler::<Local, WasmConn>::on_peer_connect(&self.keyhive, peer).await;
         })
+    }
+
+    fn on_connection_ready(&self, peer: PeerId) -> Option<LocalBoxFuture<'_, ()>> {
+        Some(Box::pin(async move {
+            let ephemeral = self.ephemeral.clone();
+            self.spawner.spawn(Box::pin(
+                async move { ephemeral.subscribe_peer(peer).await },
+            ));
+            if let Some(keyhive) = &self.keyhive.builtin
+                && let Err(error) = keyhive.add_peer(peer).await
+            {
+                tracing::warn!(%peer, %error, "keyhive could not register the peer");
+            }
+        }))
     }
 
     fn on_peer_disconnect(&self, peer: PeerId) -> LocalBoxFuture<'_, ()> {

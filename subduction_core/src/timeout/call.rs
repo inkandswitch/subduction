@@ -11,7 +11,7 @@
 //!
 //! | Variant | Meaning |
 //! |---|---|
-//! | [`Default`](CallTimeout::Default) | Inherit the connection's configured default deadline. |
+//! | [`Default`](CallTimeout::Default) | Inherit the node's configured default deadline. |
 //! | [`Uncapped`](CallTimeout::Uncapped) | No deadline; the bare cancel-safe future. |
 //! | [`TimeoutMillis`](CallTimeout::TimeoutMillis) | An explicit per-call deadline. |
 //!
@@ -29,13 +29,16 @@
 
 use core::time::Duration;
 
+/// Default total deadline for a roundtrip (send and response together).
+/// The node uses this for [`CallTimeout::Default`] unless configured otherwise.
+pub const DEFAULT_ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Per-call timeout policy for a roundtrip call.
 ///
 /// See the [module docs](crate::timeout::call) for the rationale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum CallTimeout {
-    /// Inherit the connection's configured default deadline
-    /// (see [`DEFAULT_ROUNDTRIP_TIMEOUT`](crate::multiplexer::DEFAULT_ROUNDTRIP_TIMEOUT)).
+    /// Inherit the node's configured default deadline (see [`DEFAULT_ROUNDTRIP_TIMEOUT`]).
     #[default]
     Default,
 
@@ -49,7 +52,7 @@ pub enum CallTimeout {
 }
 
 impl CallTimeout {
-    /// Resolve this policy against the connection's configured `default` into
+    /// Resolve this policy against the node's configured `default` into
     /// the low-level deadline consumed by
     /// [`call`](crate::connection::managed::ManagedConnection::call).
     ///

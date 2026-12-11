@@ -15,10 +15,7 @@
 //! [`BatchSyncResponse`]: crate::connection::message::BatchSyncResponse
 //! [`ManagedConnection::call`]: crate::connection::managed::ManagedConnection::call
 
-use core::{
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    time::Duration,
-};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_lock::Mutex;
 use futures::channel::oneshot;
@@ -29,28 +26,9 @@ use crate::{
     peer::id::PeerId,
 };
 
-/// Default per-call **total deadline** resolved by [`CallTimeout::Default`].
-///
-/// This is a caller-side deadline, not a transport-layer fuse and **not** an
-/// idle/progress timeout: the multiplexer holds no clock. The convenience
-/// layer (the high-level `Subduction` methods, the builder, and the Wasm
-/// bindings) applies this value when a caller does not supply an explicit
-/// per-call timeout. It exists so that calls are *bounded by default* —
-/// matching the Erlang/OTP `GenServer.call` convention — even on transports
-/// (e.g. HTTP long-poll) whose recv loop does not otherwise guarantee an
-/// eventual disconnect on a byte-alive but protocol-silent peer.
-///
-/// Single source of truth: the builder default and the Wasm bindings both
-/// reference this constant.
-///
-/// [`CallTimeout::Default`]: crate::timeout::call::CallTimeout::Default
-pub const DEFAULT_ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Generic request-response multiplexer.
 ///
-/// Holds the pending-response map, request ID counter, and the default
-/// per-call deadline. Transport backends embed this and delegate their
-/// request-response impls to it.
+/// Generates request IDs and routes responses to pending calls.
 ///
 /// # Timeouts are caller policy, not a transport fuse
 ///
@@ -74,7 +52,6 @@ pub struct Multiplexer {
     req_id_counter: AtomicU64,
     pending: Mutex<Map<RequestId, PendingValue>>,
     closed: AtomicBool,
-    default_roundtrip_timeout: Duration,
 }
 
 /// Pending-map value: the response sender, plus (with `metrics`) the instant
@@ -109,7 +86,7 @@ impl Multiplexer {
     /// Panics if the platform's random number generator is unavailable.
     #[must_use]
     #[allow(clippy::expect_used)]
-    pub fn new(peer_id: PeerId, default_roundtrip_timeout: Duration) -> Self {
+    pub fn new(peer_id: PeerId) -> Self {
         Self {
             peer_id,
             req_id_counter: AtomicU64::new({
@@ -119,21 +96,12 @@ impl Multiplexer {
             }),
             pending: Mutex::new(Map::new()),
             closed: AtomicBool::new(false),
-            default_roundtrip_timeout,
         }
     }
 
     /// The remote peer's identity.
     pub const fn peer_id(&self) -> PeerId {
         self.peer_id
-    }
-
-    /// The default per-call total deadline resolved by
-    /// [`CallTimeout::Default`]. See [`DEFAULT_ROUNDTRIP_TIMEOUT`].
-    ///
-    /// [`CallTimeout::Default`]: crate::timeout::call::CallTimeout::Default
-    pub const fn default_roundtrip_timeout(&self) -> Duration {
-        self.default_roundtrip_timeout
     }
 
     /// Generate the next request ID.
@@ -287,7 +255,7 @@ mod tests {
     use core::time::Duration;
 
     fn test_mux() -> Multiplexer {
-        Multiplexer::new(PeerId::new([1u8; 32]), Duration::from_secs(5))
+        Multiplexer::new(PeerId::new([1u8; 32]))
     }
 
     #[tokio::test]

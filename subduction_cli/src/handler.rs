@@ -32,7 +32,9 @@ use subduction_crypto::signer::memory::MemorySigner;
 use subduction_ephemeral::{
     clock::std_clock::StdClock, handler::EphemeralHandler, policy::OpenEphemeralPolicy,
 };
-use subduction_keyhive::{handler::KeyhiveHandler, runtime::SendableRuntimeKeyhive};
+use subduction_keyhive::{
+    handler::KeyhiveHandler, refresh::RefreshOnIngest, runtime::SendableRuntimeKeyhive,
+};
 use subduction_redb_storage::RedbStorage;
 use subduction_websocket::{timeout::FuturesTimerTimeout, tokio::TokioSpawn};
 
@@ -52,8 +54,11 @@ pub(crate) type CliKeyhiveProtocol = subduction_keyhive::handler::HandlerProtoco
 >;
 
 /// The concrete keyhive handler type for the CLI server.
+///
+/// Its observer wakes the keyhive refresh task whenever a frame changes
+/// keyhive.
 pub(crate) type CliKeyhiveHandler =
-    KeyhiveHandler<Sendable, SendableRuntimeKeyhive, FsKeyhiveStorage, CliConn>;
+    KeyhiveHandler<Sendable, SendableRuntimeKeyhive, FsKeyhiveStorage, CliConn, RefreshOnIngest>;
 
 /// Concrete `ListenError` for the CLI handler.
 type CliListenError = ListenError<Sendable, CliStorage, CliConn, CliWireMessage>;

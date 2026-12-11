@@ -12,16 +12,18 @@ use std::{
     time::Duration,
 };
 use subduction_core::{
-    connection::{Connection, Reconnect, message::SyncMessage},
     effects::config::Config,
     handler::sync::SyncHandler,
     handshake::audience::Audience,
     nonce_cache::NonceCache,
     peer::id::PeerId,
     policy::open::OpenPolicy,
-    remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder, listener_future::ListenerFuture},
+    subduction::{
+        AddOptions, Subduction, WriteSync, builder::SubductionBuilder,
+        listener_future::ListenerFuture,
+    },
+    test_utils::commit_record,
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -32,11 +34,15 @@ use subduction_websocket::{
         TimeoutTokio, TokioSpawn, TrackedTokioSpawn, client::TokioWebSocketClient,
         server::TokioWebSocketServer,
     },
-    websocket::KeepAlive,
 };
 use testresult::TestResult;
 use tokio_util::task::TaskTracker;
 use tungstenite::http::Uri;
+
+const FORWARD: AddOptions = AddOptions {
+    sync: WriteSync::Forward,
+    if_absent: false,
+};
 
 static TRACING: OnceLock<()> = OnceLock::new();
 
@@ -79,13 +85,12 @@ type TestSubduction = Arc<
         'static,
         Sendable,
         Cfg,
-        TokioWebSocketClient<MemorySigner>,
-        SyncHandler<Sendable, Cfg, TokioWebSocketClient<MemorySigner>, CountLeadingZeroBytes>,
+        TokioWebSocketClient,
+        SyncHandler<Sendable, Cfg, TokioWebSocketClient, CountLeadingZeroBytes>,
     >,
 >;
 
-type TestHandler =
-    Arc<SyncHandler<Sendable, Cfg, TokioWebSocketClient<MemorySigner>, CountLeadingZeroBytes>>;
+type TestHandler = Arc<SyncHandler<Sendable, Cfg, TokioWebSocketClient, CountLeadingZeroBytes>>;
 
 type TrackedCfg = Config<MemoryStorage, OpenPolicy, MemorySigner, TimeoutTokio, TrackedTokioSpawn>;
 
@@ -127,7 +132,7 @@ fn setup_client_subduction(
         .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
         .timer(TimeoutTokio)
-        .build::<Sendable, TokioWebSocketClient<MemorySigner>>()
+        .build::<Sendable, TokioWebSocketClient>()
 }
 
 #[allow(clippy::type_complexity)]
@@ -145,173 +150,6 @@ fn setup_server_subduction(
         .spawner(TrackedTokioSpawn::new(TaskTracker::new()))
         .timer(TimeoutTokio)
         .build::<Sendable, MessageTransport<subduction_websocket::tokio::unified::UnifiedWebSocket>>()
-}
-
-#[tokio::test]
-async fn client_reconnect() -> TestResult {
-    init_tracing();
-
-    let server_signer = test_signer(0);
-    let client_signer = test_signer(1);
-    let server_peer_id = PeerId::from(server_signer.verifying_key());
-
-    let addr: SocketAddr = "127.0.0.1:0".parse()?;
-    let (server_subduction, listener_fut, manager_fut) = {
-        let (sub, _handler, lfut, mfut) = setup_server_subduction(server_signer);
-        (sub, lfut, mfut)
-    };
-
-    tokio::spawn(async move {
-        listener_fut.await?;
-        Ok::<(), eyre::Report>(())
-    });
-
-    tokio::spawn(async move {
-        manager_fut.await?;
-        Ok::<(), eyre::Report>(())
-    });
-
-    let server = TokioWebSocketServer::new(
-        addr,
-        HANDSHAKE_MAX_DRIFT,
-        DEFAULT_MAX_MESSAGE_SIZE,
-        server_subduction.clone(),
-    )
-    .await?;
-
-    let bound = server.address();
-    let uri = format!("ws://{}:{}", bound.ip(), bound.port()).parse()?;
-
-    let (mut client_ws, listener_fut, sender_fut, _keepalive_task) =
-        TokioWebSocketClient::new(uri, client_signer, Audience::known(server_peer_id)).await?;
-
-    tokio::spawn(async {
-        listener_fut.await?;
-        Ok::<(), eyre::Report>(())
-    });
-
-    tokio::spawn(async {
-        sender_fut.await?;
-        Ok::<(), eyre::Report>(())
-    });
-
-    let initial_peer_id = client_ws.peer_id();
-
-    // Send a message to verify connection works
-    let test_msg = SyncMessage::HeadsUpdate {
-        id: sedimentree_core::id::SedimentreeId::new([0u8; 32]),
-        heads: RemoteHeads::default(),
-    };
-    client_ws.send(&test_msg).await?;
-
-    // Trigger reconnect
-    client_ws.reconnect().await?;
-
-    // Verify peer ID is preserved after reconnect
-    assert_eq!(client_ws.peer_id(), initial_peer_id);
-
-    // Verify connection still works after reconnect
-    client_ws.send(&test_msg).await?;
-
-    Ok(())
-}
-
-/// After reconnect, the new connection's listener answers server pings —
-/// otherwise the server would tear the connection down within
-/// `threshold × (ping + pong)` ms.
-#[tokio::test]
-async fn client_reconnect_keeps_keepalive_alive() -> TestResult {
-    init_tracing();
-
-    let server_signer = test_signer(40);
-    let client_signer = test_signer(41);
-    let server_peer_id = PeerId::from(server_signer.verifying_key());
-
-    let addr: SocketAddr = "127.0.0.1:0".parse()?;
-    let (server_subduction, listener_fut, manager_fut) = {
-        let (sub, _handler, lfut, mfut) = setup_server_subduction(server_signer);
-        (sub, lfut, mfut)
-    };
-    tokio::spawn(async move {
-        listener_fut.await?;
-        Ok::<(), eyre::Report>(())
-    });
-    tokio::spawn(async move {
-        manager_fut.await?;
-        Ok::<(), eyre::Report>(())
-    });
-
-    // Aggressive: server pings every 80ms with a 40ms pong deadline and
-    // tears connections down after 2 consecutive misses (~240ms).
-    let aggressive = KeepAlive {
-        ping_interval: Duration::from_millis(80),
-        pong_timeout: Duration::from_millis(40),
-        #[allow(clippy::expect_used, reason = "test-only literal")]
-        missed_pong_threshold: core::num::NonZeroU32::new(2).expect("2 is non-zero"),
-    };
-    let server = TokioWebSocketServer::new_with_keepalive(
-        addr,
-        HANDSHAKE_MAX_DRIFT,
-        DEFAULT_MAX_MESSAGE_SIZE,
-        aggressive,
-        server_subduction.clone(),
-        TaskTracker::new(),
-    )
-    .await?;
-    let bound = server.address();
-    let uri = format!("ws://{}:{}", bound.ip(), bound.port()).parse()?;
-
-    let (mut client_ws, listener_fut, sender_fut, keepalive_task) =
-        TokioWebSocketClient::with_options(
-            uri,
-            client_signer,
-            Audience::known(server_peer_id),
-            DEFAULT_MAX_MESSAGE_SIZE,
-            aggressive,
-        )
-        .await?;
-
-    tokio::spawn(async move {
-        let outcome = keepalive_task.await;
-        tracing::debug!(?outcome, "initial keepalive task exited");
-    });
-    tokio::spawn(async {
-        listener_fut.await?;
-        Ok::<(), eyre::Report>(())
-    });
-    tokio::spawn(async {
-        sender_fut.await?;
-        Ok::<(), eyre::Report>(())
-    });
-
-    // Let the initial connection settle and survive at least one keepalive
-    // cycle — proves the initial wiring is sound.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let before = server_subduction.connected_peer_ids().await.len();
-    assert!(
-        before >= 1,
-        "server should see the initial client connection (saw {before})"
-    );
-
-    // Reconnect — spawns a new connection and a new keepalive task.
-    client_ws.reconnect().await?;
-
-    // Idle past several keepalive cycles. The server's keepalive will
-    // ping the new connection; if the new connection's listener weren't
-    // alive (broken reconnect-keepalive wiring), the server would close
-    // it within ~240ms.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    // `>= 1` rather than `== 1`: the old connection may still be
-    // visible (its listener task lingers until the server's keepalive
-    // closes the dead socket — see the FIXME in
-    // `subduction_websocket::tokio::client::reconnect`).
-    let after = server_subduction.connected_peer_ids().await.len();
-    assert!(
-        after >= 1,
-        "server should still see the reconnected client after multiple keepalive cycles (saw {after})"
-    );
-    Ok(())
 }
 
 #[tokio::test]
@@ -416,7 +254,11 @@ async fn multiple_concurrent_clients() -> TestResult {
     // Add initial commit to server
     let (head1, parents1, blob1) = random_commit();
     server_subduction
-        .add_commit(sed_id, head1, parents1, blob1)
+        .add(
+            sed_id,
+            commit_record(sed_id, head1, parents1, blob1),
+            FORWARD,
+        )
         .await?;
 
     let server = TokioWebSocketServer::new(
@@ -489,7 +331,9 @@ async fn multiple_concurrent_clients() -> TestResult {
     // Phase 2: Each client adds its own commit
     for (client, _) in &clients {
         let (head, parents, blob) = random_commit();
-        client.add_commit(sed_id, head, parents, blob).await?;
+        client
+            .add(sed_id, commit_record(sed_id, head, parents, blob), FORWARD)
+            .await?;
     }
 
     // Phase 3: All clients sync again to push their commits to the server
@@ -626,7 +470,11 @@ async fn large_message_handling() -> TestResult {
 
     // Add large commit
     client
-        .add_commit(sed_id, random_commit_id(), BTreeSet::new(), large_blob)
+        .add(
+            sed_id,
+            commit_record(sed_id, random_commit_id(), BTreeSet::new(), large_blob),
+            FORWARD,
+        )
         .await?;
 
     // Sync with server
@@ -717,7 +565,9 @@ async fn message_ordering() -> TestResult {
     // Add multiple commits in order
     for _ in 0..5 {
         let (head, parents, blob) = random_commit();
-        client.add_commit(sed_id, head, parents, blob).await?;
+        client
+            .add(sed_id, commit_record(sed_id, head, parents, blob), FORWARD)
+            .await?;
     }
 
     // Sync all commits to server
@@ -965,7 +815,11 @@ async fn bidirectional_sync_multiple_commits() -> TestResult {
         let mut data = b"server-commit-".to_vec();
         data.push(i);
         server_subduction
-            .add_commit(sed_id, random_commit_id(), BTreeSet::new(), Blob::new(data))
+            .add(
+                sed_id,
+                commit_record(sed_id, random_commit_id(), BTreeSet::new(), Blob::new(data)),
+                FORWARD,
+            )
             .await?;
     }
 
@@ -974,7 +828,11 @@ async fn bidirectional_sync_multiple_commits() -> TestResult {
         let mut data = b"client-commit-".to_vec();
         data.push(i);
         client
-            .add_commit(sed_id, random_commit_id(), BTreeSet::new(), Blob::new(data))
+            .add(
+                sed_id,
+                commit_record(sed_id, random_commit_id(), BTreeSet::new(), Blob::new(data)),
+                FORWARD,
+            )
             .await?;
     }
 

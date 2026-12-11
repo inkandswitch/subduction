@@ -21,7 +21,7 @@ const node = new Subduction({
   storage: createMemoryStorage(),
 });
 try {
-  await node.storeBatch(treeId, {
+  await node.add(treeId, {
     commits: [{ head: commitHash, parents: parentHashes, blob: changeBytes }],
   });
   const results = await node.syncWithAllPeers(treeId, { subscribe: true });
@@ -39,6 +39,75 @@ ordinary buffers once a method returns. Inputs are neither consumed nor detached
 freezing is optional. Shared-memory payloads are rejected. Outputs own independent
 JS memory and remain usable after shutdown. Services (storage, signers, policies,
 transports, callbacks, and cancellation signals) remain live interfaces.
+
+### Managed outbound connections
+
+Use `node.dial(dialer, options)` when the node should own connecting and
+reconnecting. Supply a `connect(signal)` function that opens a fresh
+structural `Transport` for one attempt. The node runs the handshake, registers
+the authenticated peer, and optionally calls the dialer again using `retry`.
+The dialer should honour cancellation and reject if it could not open the wire.
+
+```javascript
+const server = node.dial({
+  // openTransport is supplied by the application, not by Subduction.
+  connect: signal => openTransport(url, signal),
+}, {
+  audience: { serviceName: new URL(url).host },
+  retry: { initialDelayMilliseconds: 250, maxDelayMilliseconds: 5_000 },
+  attemptTimeoutMilliseconds: 10_000,
+  settleAfterMilliseconds: 15_000,
+});
+
+const unsubscribe = server.subscribe(status => console.log(status));
+// On a browser `online` event, for example:
+server.retryNow();
+// When the connection is no longer wanted:
+unsubscribe();
+await server.close();
+```
+
+`dial()` admits the attempt before returning. Submit any startup dials before
+performing discovery-sensitive work. `settleAfterMilliseconds` caps how long this logical
+connection counts as pending during startup or recovery, including
+backoff; expiry does not stop retries. The status flag
+`blocksLookupSettlement` reports whether the window is open.
+A handle's `close()` waits for disconnects it owns; its attempt timeout does not
+abandon transport cleanup. A custom transport must finish disconnecting.
+If you already have an open transport, use `connectTransport()` or
+`acceptTransport()` instead.
+
+### Hosting a WebSocket endpoint
+
+`listenWebSocket` attaches to a caller-owned Node `ws.WebSocketServer`, including
+one in `noServer` mode. The host controls upgrades, TLS, frame size limits and
+any ping/pong keepalive. The helper authenticates each accepted socket and
+bounds its handshake (10 seconds by default). Use a service name agreed with
+the client; `connectDiscover(url)` defaults to the URL's host, including an
+explicit non-default port.
+
+```javascript
+import { WebSocketServer } from "ws";
+import { listenWebSocket } from "@automerge/subduction";
+
+const server = new WebSocketServer({ port: 8080 });
+const listener = listenWebSocket(node, server, {
+  audience: { serviceName: "localhost:8080" },
+});
+
+// When shutting down, detach and disconnect only the sockets it accepted.
+await listener.close();
+// The host is still responsible for closing `server`.
+```
+
+### Local writes
+
+`add(id, batch, { sync: "forward" })` opts into background forwarding; the
+promise reports local durability, not peer progress. Omit `sync` for a local-only
+write. With `ifAbsent: true`, an existing local ID rejects with
+`AlreadyExistsError` and nothing is added. Empty batches are no-ops unless
+`ifAbsent` is set. A former `addCommit` fragment hint can be computed with
+`commitDepth(head)`; a nonzero depth indicates a boundary.
 
 ### Watching document synchronization
 
@@ -81,6 +150,32 @@ predicates true; it does not establish document absence. There is no built-in
 peer deadline: timeouts/cancellation and interpreting the document contents are
 consumer responsibilities.
 
+For document lookup, opt in with `loadAndWatch(id, { lookup: true })`.
+`lookupLocal` follows the initial scan; `lookupReady` supplies heads for
+history the stream has delivered. `lookupSearching` means current work can still
+supply history; it can recur after a `lookupSettled` result if new work starts.
+`lookupSettled` adds the outcomes from current peer generations. Submit configured
+dials before opening lookups. A pending startup or recovery window delays settlement,
+not delivery of available history. An empty result is not proof of absence, and the watch
+continues delivering records. Once the application is ready, `stopLookup()`
+stops lookup markers without closing the watch.
+
+With `events: true`, a watch also delivers best-effort `remoteHeads` and
+`ephemeral` events for that tree. The first such watch acquires ephemeral
+interest and the last releases it; explicit subscriptions are independent.
+
+### Local persistence barriers
+
+`flush(ids?)` waits for already-admitted persistence on those trees (all trees if omitted), including
+inbound writes and deletes. It returns captured failures and does not wait for
+publication, peer replies, or remote durability.
+
+### Connection teardown
+
+Use `await node.close()` to shut down. It stops admission and waits for teardown;
+no preliminary `disconnectAll()` call is needed or supported. To remove links
+to one peer while keeping the node usable, call `await node.disconnectFromPeer(peerId)`.
+
 ### Migration from wrapper classes
 
 This is a breaking API change; there is no implicit legacy-wrapper conversion.
@@ -95,9 +190,9 @@ This is a breaking API change; there is no implicit legacy-wrapper conversion.
 | `WebCryptoSigner.setup()` | `createWebCryptoSigner()` |
 | `new CommitInput(new LooseCommit(...), blob)` | `{ head, parents, blob }` |
 | `new FragmentInput(new Fragment(...), blob)` | `{ head, boundary, checkpoints, blob }` |
-| `storeCommit(id, head, parents, blob)` | `storeCommit(id, { head, parents, blob })` |
-| `storeBuiltBatch(id, commits, fragments)` for ordinary publication | `storeBatch(id, { commits, fragments })` |
-| Precomputed metadata publication | `storeBuiltBatch(id, { commits: [{ metadata, blob }], fragments: [...] })` |
+| `storeCommit(id, head, parents, blob)` | `add(id, { commits: [{ head, parents, blob }] })` |
+| `store*` / `add*` record-write methods | `add(id, { commits, fragments }, options?)`; call explicit sync if needed |
+| Precomputed metadata publication | `add(id, { commits: [{ metadata, blob }], fragments: [...] })` |
 | Positional sync boolean/timeout | `{ subscribe, timeoutMilliseconds }` options |
 | `PeerResultMap.getResult(peer)` / `.entries()` | `results[peer]` / `Object.entries(results)` |
 | `Depth.value` | Numeric depth |

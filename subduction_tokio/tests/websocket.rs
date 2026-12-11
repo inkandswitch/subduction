@@ -11,7 +11,8 @@ use sedimentree_core::{
 use std::{future::IntoFuture, time::Duration};
 use subduction_core::{
     handshake::audience::Audience, nonce_cache::NonceCache, peer::id::PeerId,
-    policy::open::OpenPolicy, storage::memory::MemoryStorage, transport::Transport,
+    policy::open::OpenPolicy, storage::memory::MemoryStorage, subduction::AddOptions,
+    transport::Transport,
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use subduction_tokio::{CallTimeout, ExpectedPeer, Node, websocket::WebSocketConnector};
@@ -49,7 +50,7 @@ async fn managed_websocket_receives_history_and_drains() {
     .expect("valid metadata");
     server
         .subduction()
-        .store_built_batch(id, vec![(commit, blob.clone())], vec![])
+        .add(id, (commit, blob.clone()), AddOptions::default())
         .await
         .unwrap();
     let node = Node::builder()

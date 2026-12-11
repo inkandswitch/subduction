@@ -31,10 +31,8 @@ pub type PerPeerSyncMap<Conn, Async, SendErr> = Map<PeerId, PeerSyncEntry<Conn, 
 /// Per-peer outcome of a broadcast / sync round, keyed by [`PeerId`].
 ///
 /// Returned by [`sync_with_all_peers`](super::Subduction::sync_with_all_peers)
-/// and the round-trip `add_*` combinators
-/// ([`add_built_batch`](super::Subduction::add_built_batch),
-/// [`add_sedimentree`](super::Subduction::add_sedimentree)) so callers can
-/// observe which peers acked and which failed.
+/// so callers can observe which peers completed the round and which failed.
+/// It is not a remote durability acknowledgment.
 ///
 /// Each entry's value is a [`PeerSyncEntry`]. The newtype [`Deref`]s to the
 /// underlying [`Map`], so `.get(&peer)`, `.iter()`, `.is_empty()`, etc. work

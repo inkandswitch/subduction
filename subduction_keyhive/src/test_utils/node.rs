@@ -62,6 +62,7 @@ use crate::{
     KEYHIVE_SCHEMA, KeyhiveMessage, KeyhiveProtocolError, MemoryKeyhiveStorage,
     handler::{HandlerProtocol, KeyhiveHandler, PeerConnections},
     policy::SubductionKeyhive,
+    refresh::RefreshOnIngest,
     runtime::{RuntimeKeyline, SendableRuntimeKeyhive, init_sendable_keyhive},
 };
 
@@ -132,8 +133,13 @@ pub type NodeSyncHandler<T> =
     SyncHandler<Sendable, NodeEffects, NodeConn<T>, CountLeadingZeroBytes>;
 
 /// A node's keyhive handler.
-pub type NodeKeyhiveHandler<T> =
-    KeyhiveHandler<Sendable, SendableRuntimeKeyhive, MemoryKeyhiveStorage, NodeConn<T>>;
+pub type NodeKeyhiveHandler<T> = KeyhiveHandler<
+    Sendable,
+    SendableRuntimeKeyhive,
+    MemoryKeyhiveStorage,
+    NodeConn<T>,
+    RefreshOnIngest,
+>;
 
 /// A node's Subduction instance.
 pub type NodeSubduction<T> =
@@ -153,6 +159,10 @@ pub struct Node<T: NodeTransport> {
     /// The node's Keyhive. Changes are visible to the protocol and the policy.
     pub keyhive: SendableRuntimeKeyhive,
 
+    /// Woken whenever a keyhive frame changes the Keyhive, for a
+    /// [`refresh_loop`](crate::refresh::refresh_loop).
+    pub refresh_on_ingest: RefreshOnIngest,
+
     signer: MemorySigner,
 }
 
@@ -164,7 +174,16 @@ impl<T: NodeTransport> Node<T> {
     ///
     /// Returns [`NodeError::Init`] if the Keyhive can't be generated.
     pub async fn new(seed: u8) -> Result<Self, NodeError> {
-        let key = [seed; 32];
+        Self::from_key([seed; 32]).await
+    }
+
+    /// A node whose Subduction and Keyhive identities share the signing key
+    /// `key`, as the CLI derives them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeError::Init`] if the Keyhive can't be generated.
+    pub async fn from_key(key: [u8; 32]) -> Result<Self, NodeError> {
         let keyhive_signer: keyhive_crypto::signer::memory::MemorySigner =
             ed25519_dalek::SigningKey::from_bytes(&key).into();
         let (keyhive, keyhive_peer_id, contact_card) = init_sendable_keyhive(keyhive_signer)
@@ -180,6 +199,8 @@ impl<T: NodeTransport> Node<T> {
 
         let policy = Arc::new(SubductionKeyhive::new(keyhive.dupe()));
         let signer = MemorySigner::from_bytes(&key);
+        let refresh_on_ingest = RefreshOnIngest::new();
+        let observer = refresh_on_ingest.clone();
         let (subduction, listener, manager, keyhive_handler) = SubductionBuilder::new()
             .signer(signer.clone())
             .storage(MemoryStorage::new(), policy)
@@ -187,7 +208,7 @@ impl<T: NodeTransport> Node<T> {
             .timer(TokioTimeout)
             .build_composed::<Sendable, NodeConn<T>, NodeHandler<T>, _>(|sync| {
                 let keyhive: NodeKeyhiveHandler<T> =
-                    KeyhiveHandler::new(protocol, sync.connections(), ());
+                    KeyhiveHandler::new(protocol, sync.connections(), observer);
                 (
                     Arc::new(NodeHandler {
                         sync,
@@ -203,6 +224,7 @@ impl<T: NodeTransport> Node<T> {
             subduction,
             keyhive_handler,
             keyhive,
+            refresh_on_ingest,
             signer,
         })
     }

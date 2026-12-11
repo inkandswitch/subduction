@@ -9,7 +9,7 @@ use crate::{
     clock::JsClock,
     error::{
         WasmAddConnectionError, WasmConnectError, WasmDisconnectionError, WasmHandshakeError,
-        WasmInitError, WasmIoError, WasmLongPollConnectError, WasmWriteError,
+        WasmInitError, WasmIoError, WasmLongPollConnectError,
     },
     handler::{JsFrameHandler, WasmComposedHandler, WasmKeyhiveHandler},
     keyhive::{KeyhiveSync, access::JsKeyhiveAccess},
@@ -17,6 +17,7 @@ use crate::{
         JsPolicy,
         ephemeral::{JsEphemeralPolicy, make_open_ephemeral_policy},
         make_open_policy,
+        signals::{JsPolicySignals, PolicyWatch, make_policy_signals},
     },
     remote_heads::JsRemoteHeadsObserver,
     runtime::{CLOSE_TIMEOUT, ManagedTransport, Runtime, TransportLease},
@@ -31,7 +32,6 @@ use crate::{
 };
 use alloc::{
     boxed::Box,
-    collections::BTreeSet,
     rc::Rc,
     string::{String, ToString},
     sync::Arc,
@@ -56,16 +56,14 @@ use subduction_core::{
     handler::sync::SyncHandler,
     handshake::audience::DiscoveryId,
     minimized_tree_store::memory::MemoryMinimizedTreeStore,
-    multiplexer::DEFAULT_ROUNDTRIP_TIMEOUT,
     nonce_cache::NonceCache,
     peer::{counter::PeerCounter, id::PeerId},
     spawn::Spawn,
     subduction::{
-        StorageTasks, Subduction,
+        AddOptions, Batch, StorageTasks, Subduction,
         per_peer_sync::{PeerSyncEntry, PerPeerSync},
-        request::FragmentRequested,
     },
-    timeout::call::CallTimeout,
+    timeout::call::{CallTimeout, DEFAULT_ROUNDTRIP_TIMEOUT},
     timestamp::TimestampSeconds,
     transport::message::MessageTransport,
 };
@@ -81,6 +79,8 @@ use wasm_bindgen::prelude::*;
 
 #[path = "api.rs"]
 mod api;
+#[path = "dial.rs"]
+mod dial;
 pub use crate::runtime::WasmSpawn;
 pub use api::SubductionApi;
 
@@ -100,7 +100,8 @@ pub(crate) type WasmEffects =
 pub(crate) type WasmTreeStore = MemoryMinimizedTreeStore<WASM_SHARD_COUNT>;
 type NodeCore =
     Subduction<'static, Local, WasmEffects, NodeConnection, WasmComposedHandler, JsDepthMetric>;
-type NodeEphemeral = EphemeralHandler<Local, NodeConnection, JsEphemeralPolicy, JsClock, WasmSpawn>;
+pub(crate) type NodeEphemeral =
+    EphemeralHandler<Local, NodeConnection, JsEphemeralPolicy, JsClock, WasmSpawn>;
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn date_now_micros_seed() -> u64 {
@@ -112,6 +113,7 @@ fn date_now_micros_seed() -> u64 {
 /// Async methods run under the same close/cancellation guard as the public API.
 /// Already-started JS storage promises are not rolled back by cancellation.
 pub struct Node {
+    policy_signals: Option<JsPolicySignals>,
     core: Arc<NodeCore>,
     js_storage: JsValue,
     ephemeral_handler: NodeEphemeral,
@@ -119,6 +121,7 @@ pub struct Node {
     keyhive: Option<Rc<KeyhiveSync>>,
     runtime: Runtime,
     ephemeral_task: AbortHandle,
+    watch_events: crate::stored::events::Events,
 }
 impl core::fmt::Debug for Node {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -156,11 +159,16 @@ impl Node {
             Some(n) if n > 0 => n as usize,
             _ => WASM_DEFAULT_MAX_RESIDENT_TREES,
         };
-        let policy = opts.policy().unwrap_or_else(make_open_policy);
+        let policy_signals = opts.sync_policy().map(make_policy_signals);
+        let policy = if let Some(signals) = &policy_signals {
+            signals.storage(opts.policy().map_or(JsValue::UNDEFINED, JsValue::from))
+        } else {
+            opts.policy().unwrap_or_else(make_open_policy)
+        };
 
         let runtime = Runtime::default();
         let spawner = runtime.spawner();
-        let connections = Arc::new(Mutex::new(Map::new()));
+        let connections = subduction_core::subduction::links::LinkRegistry::default();
         let subscriptions = Arc::new(Mutex::new(Map::new()));
         let minimized_tree_store = WasmTreeStore::with_capacity(max_resident);
         let powerbox =
@@ -171,13 +179,12 @@ impl Node {
                 spawner.clone(),
             );
 
-        let observer = match opts.on_remote_heads() {
-            Some(f) => JsRemoteHeadsObserver::with_callback(f),
-            None => JsRemoteHeadsObserver::new(),
-        };
+        let watch_events = crate::stored::events::Events::default();
+        let observer =
+            JsRemoteHeadsObserver::for_watches(opts.on_remote_heads(), watch_events.clone());
         let sync_handler = SyncHandler::with_remote_heads_observer(
             minimized_tree_store.clone(),
-            connections.clone(),
+            connections.view(),
             subscriptions.clone(),
             powerbox.clone(),
             depth_metric.clone(),
@@ -187,11 +194,17 @@ impl Node {
         // Not required: receivers reset their marks on each new connection.
         // Kept until the seeding is removed across the workspace.
         .with_send_counter(PeerCounter::with_seed(date_now_micros_seed));
-        let eph_policy = opts
-            .ephemeral_policy()
-            .unwrap_or_else(make_open_ephemeral_policy);
+        let eph_policy = if let Some(signals) = &policy_signals {
+            signals.ephemeral(
+                opts.ephemeral_policy()
+                    .map_or(JsValue::UNDEFINED, JsValue::from),
+            )
+        } else {
+            opts.ephemeral_policy()
+                .unwrap_or_else(make_open_ephemeral_policy)
+        };
         let (ephemeral_handler, ephemeral_rx) = EphemeralHandler::new(
-            connections.clone(),
+            connections.view(),
             eph_policy,
             EphemeralConfig::default(),
             JsClock,
@@ -204,13 +217,14 @@ impl Node {
             Rc::new(KeyhiveSync::new(
                 access,
                 opts.on_keyhive_outcome(),
-                connections.clone(),
+                connections.view(),
             ))
         });
         let handler = Arc::new(WasmComposedHandler::new(
             sync_handler,
             ephemeral_handler,
             WasmKeyhiveHandler::new(keyhive_handler.clone(), keyhive.clone()),
+            spawner.clone(),
         ));
         let (core, listener_fut, manager_fut) = Subduction::new(
             handler,
@@ -243,6 +257,7 @@ impl Node {
         let observer = opts
             .on_ephemeral()
             .map(crate::ephemeral::JsEphemeralObserver::new);
+        let interests = watch_events.clone();
         let ephemeral_task = spawner.spawn(
             async move {
                 // Always drain, including when no observer is installed.
@@ -250,11 +265,15 @@ impl Node {
                     if let Some(ref obs) = observer {
                         obs.on_event(event.id, event.sender, &event.payload);
                     }
+                    interests.emit(event.id.into(), || {
+                        crate::stored::events::Event::Ephemeral(event.sender, event.payload)
+                    });
                 }
             }
             .boxed_local(),
         );
         Ok(Self {
+            policy_signals,
             core,
             js_storage,
             ephemeral_handler: ephemeral_for_node,
@@ -262,6 +281,7 @@ impl Node {
             keyhive,
             runtime,
             ephemeral_task,
+            watch_events,
         })
     }
 
@@ -270,31 +290,16 @@ impl Node {
         authenticated: AuthenticatedTransport,
         lease: &TransportLease,
     ) -> Result<bool, WasmAddConnectionError> {
-        let peer = authenticated.peer_id();
         let managed = authenticated.map(|_| MessageTransport::new(lease.transport()));
-        let fresh = self.core.add_connection(managed).await?;
-        if fresh {
-            self.ephemeral_handler.subscribe_peer(peer).await;
-            if let Some(keyhive) = &self.keyhive
-                && let Err(e) = keyhive.add_peer(peer).await
-            {
-                tracing::warn!(%peer, "keyhive could not register the peer: {e}");
-            }
-        }
-        Ok(fresh)
+        Ok(self.core.add_connection(managed).await?)
     }
     fn start_close(&self) {
+        self.watch_events.close();
         self.ephemeral_task.abort();
-        let core = self.core.clone();
-        let shutdown_core = core.clone();
-        self.runtime.close(
-            move || shutdown_core.shutdown(),
-            async move {
-                drop(core.disconnect_all().await);
-            }
-            .boxed_local(),
-            CLOSE_TIMEOUT,
-        );
+        self.runtime.close(|| self.core.shutdown(), CLOSE_TIMEOUT);
+        if let Some(signals) = &self.policy_signals {
+            signals.dispose();
+        }
     }
     /// Start bounded shutdown immediately, sharing its completion across callers.
     pub fn close(&self) -> js_sys::Promise {
@@ -491,12 +496,6 @@ impl Node {
             }))
             .await
     }
-    /// Disconnect every peer without closing the node.
-    pub async fn disconnect_all(&self) -> Result<(), JsValue> {
-        self.runtime
-            .run::<_, WasmDisconnectionError>(async { Ok(self.core.disconnect_all().await?) })
-            .await
-    }
     /// Disconnect all connections to a peer.
     pub async fn disconnect_from_peer(&self, peer: &PeerId) -> Result<bool, JsValue> {
         self.runtime
@@ -561,65 +560,54 @@ impl Node {
         options: Option<crate::stored::JsLoadAndWatchOptions>,
     ) -> Result<crate::stored::JsStoredUpdates, JsValue> {
         self.runtime.ensure_open()?;
-        let signal = crate::stored::signal(options)?;
-        crate::stored::wrap(self.core.load_and_watch(*id), self.runtime.clone(), signal)
-    }
-    /// Persist a commit using core values (also used by lifecycle integration tests).
-    pub async fn store_commit(
-        &self,
-        id: &SedimentreeId,
-        head: &CommitId,
-        parents: Vec<CommitId>,
-        blob: Blob,
-    ) -> Result<Option<FragmentRequested>, JsValue> {
-        self.runtime
-            .run::<_, WasmWriteError>(async {
-                Ok(self
-                    .core
-                    .store_commit(
-                        *id,
-                        *head,
-                        parents.into_iter().collect::<BTreeSet<_>>(),
-                        blob,
-                    )
-                    .await?)
+        let options = crate::stored::options(options)?;
+        self.runtime.ensure_open()?;
+        let signal = options.get(0);
+        let lookup = options.get(1).as_bool() == Some(true);
+        let policy = self.policy_signals.as_ref().map(|signals| {
+            let core = Arc::downgrade(&self.core);
+            let tree = *id;
+            PolicyWatch::new(
+                signals,
+                sedimentree_wasm::pojo::hex(id.as_bytes()),
+                move || {
+                    if let Some(core) = core.upgrade() {
+                        core.notify_policy_changed(tree);
+                    }
+                },
+            )
+        });
+        let stream = if lookup {
+            self.core.load_and_watch_lookup(*id)
+        } else {
+            self.core.load_and_watch(*id)
+        };
+        let events = if options.get(2).as_bool() == Some(true) {
+            stream.producer_stopped().map(|stopped| {
+                self.watch_events.watch(
+                    *id,
+                    stopped,
+                    self.ephemeral_handler.clone(),
+                    &self.runtime.spawner(),
+                )
             })
-            .await
+        } else {
+            None
+        };
+        crate::stored::wrap(stream, self.runtime.clone(), signal, policy, events)
     }
-    /// Persist a commit and push to subscribers.
-    pub async fn add_commit(
+    /// Admit and observe a local write without waiting for peers.
+    pub fn add<B: Into<Batch>>(
         &self,
-        id: &SedimentreeId,
-        head: &CommitId,
-        parents: Vec<CommitId>,
-        blob: Blob,
-    ) -> Result<Option<FragmentRequested>, JsValue> {
-        self.runtime
-            .run::<_, WasmWriteError>(async {
-                Ok(self
-                    .core
-                    .add_commit(
-                        *id,
-                        *head,
-                        parents.into_iter().collect::<BTreeSet<_>>(),
-                        blob,
-                    )
-                    .await?)
-            })
-            .await
-    }
-    /// Persist a batch of core metadata/blob pairs.
-    pub async fn store_built_batch(
-        &self,
-        id: &SedimentreeId,
-        commits: Vec<(LooseCommit, Blob)>,
-        fragments: Vec<(Fragment, Blob)>,
-    ) -> Result<(), JsValue> {
-        self.runtime
-            .run::<_, WasmWriteError>(async {
-                Ok(self.core.store_built_batch(*id, commits, fragments).await?)
-            })
-            .await
+        id: SedimentreeId,
+        batch: B,
+        options: AddOptions,
+    ) -> impl core::future::Future<Output = Result<(), JsValue>> + use<B> {
+        let result = self
+            .runtime
+            .ensure_open()
+            .map(|()| self.core.add(id, batch, options));
+        async move { result?.await.map_err(|error| api::add_error(&error)) }
     }
     /// Sync one tree with a peer, preserving the core result and error identities.
     pub async fn sync_with_peer(
@@ -771,16 +759,10 @@ impl Node {
             })
             .await
     }
-    /// Rebuild the keyhive event cache if keyhive's op count has changed.
-    pub async fn refresh_keyhive_cache(&self) -> Result<(), JsValue> {
-        self.runtime
-            .run::<_, JsValue>(async {
-                self.builtin_keyhive()?
-                    .refresh_cache()
-                    .await
-                    .map_err(|e| JsValue::from_str(&e.to_string()))
-            })
-            .await
+    /// Does nothing: replies come from keyhive, which caches each agent's
+    /// events itself. Kept so existing callers keep working.
+    pub fn refresh_keyhive_cache(&self) -> Result<(), JsValue> {
+        self.builtin_keyhive().map(|_| ())
     }
     fn builtin_keyhive(&self) -> Result<&KeyhiveSync, JsValue> {
         self.keyhive
@@ -864,6 +846,8 @@ extern "C" {
     fn max_resident_trees(this: &JsSubductionOptions) -> Option<u32>;
     #[wasm_bindgen(method, getter)]
     fn policy(this: &JsSubductionOptions) -> Option<JsPolicy>;
+    #[wasm_bindgen(method, getter, js_name = syncPolicy)]
+    fn sync_policy(this: &JsSubductionOptions) -> Option<js_sys::Function>;
     #[wasm_bindgen(method, getter, js_name = ephemeralPolicy)]
     fn ephemeral_policy(this: &JsSubductionOptions) -> Option<JsEphemeralPolicy>;
     #[wasm_bindgen(method, getter, js_name = onRemoteHeads)]
