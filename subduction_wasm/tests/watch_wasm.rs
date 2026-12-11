@@ -210,6 +210,24 @@ async fn entered(storage: &JsValue) {
         .await
         .unwrap();
 }
+// Both ends remain usable for a subsequent link.
+async fn unlink(a: &Node, b: &Node) {
+    let [peer_b] = a
+        .connected_peer_ids()
+        .await
+        .unwrap()
+        .try_into()
+        .expect("one peer");
+    let [peer_a] = b
+        .connected_peer_ids()
+        .await
+        .unwrap()
+        .try_into()
+        .expect("one peer");
+    a.disconnect_from_peer(&peer_b).await.unwrap();
+    b.disconnect_from_peer(&peer_a).await.unwrap();
+}
+
 async fn close(node: &Node) {
     JsFuture::from(node.close()).await.unwrap();
 }
@@ -633,8 +651,7 @@ async fn follows_connections_for_stream_lifetime(cached: bool) {
         .unwrap();
     assert_eq!(kind(&event(&iterator).await), "commit");
 
-    a.disconnect_all().await.unwrap();
-    b.disconnect_all().await.unwrap();
+    unlink(&a, &b).await;
     b.store_commit(&id(), &CommitId::new([4; 32]), vec![], Blob::new(vec![4]))
         .await
         .unwrap();
@@ -771,8 +788,7 @@ async fn peer_snapshots_replace_membership_and_synced_follows_data() {
         check_single_peer(&raw_event(&iterator).await, "synced"),
         peer_id
     );
-    a.disconnect_all().await.unwrap();
-    b.disconnect_all().await.unwrap();
+    unlink(&a, &b).await;
     assert_eq!(peer_snapshot(&raw_event(&iterator).await).length(), 0);
     Node::link(&a, &b).await.unwrap();
     assert_eq!(

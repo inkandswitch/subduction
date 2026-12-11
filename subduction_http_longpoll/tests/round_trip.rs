@@ -600,7 +600,7 @@ async fn disconnect_and_reconnect() -> TestResult {
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     // Disconnect
-    client1.disconnect_all().await?;
+    client1.disconnect_from_peer(&server_peer_id).await?;
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     // Server adds a commit while client is disconnected

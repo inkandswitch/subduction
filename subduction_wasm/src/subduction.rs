@@ -56,7 +56,6 @@ use subduction_core::{
     handler::sync::SyncHandler,
     handshake::audience::DiscoveryId,
     minimized_tree_store::memory::MemoryMinimizedTreeStore,
-    multiplexer::DEFAULT_ROUNDTRIP_TIMEOUT,
     nonce_cache::NonceCache,
     peer::{counter::PeerCounter, id::PeerId},
     spawn::Spawn,
@@ -65,7 +64,7 @@ use subduction_core::{
         per_peer_sync::{PeerSyncEntry, PerPeerSync},
         request::FragmentRequested,
     },
-    timeout::call::CallTimeout,
+    timeout::call::{CallTimeout, DEFAULT_ROUNDTRIP_TIMEOUT},
     timestamp::TimestampSeconds,
     transport::message::MessageTransport,
 };
@@ -81,6 +80,8 @@ use wasm_bindgen::prelude::*;
 
 #[path = "api.rs"]
 mod api;
+#[path = "dial.rs"]
+mod dial;
 pub use crate::runtime::WasmSpawn;
 pub use api::SubductionApi;
 
@@ -160,7 +161,7 @@ impl Node {
 
         let runtime = Runtime::default();
         let spawner = runtime.spawner();
-        let connections = Arc::new(Mutex::new(Map::new()));
+        let connections = subduction_core::subduction::links::LinkRegistry::default();
         let subscriptions = Arc::new(Mutex::new(Map::new()));
         let minimized_tree_store = WasmTreeStore::with_capacity(max_resident);
         let powerbox =
@@ -177,7 +178,7 @@ impl Node {
         };
         let sync_handler = SyncHandler::with_remote_heads_observer(
             minimized_tree_store.clone(),
-            connections.clone(),
+            connections.view(),
             subscriptions.clone(),
             powerbox.clone(),
             depth_metric.clone(),
@@ -191,7 +192,7 @@ impl Node {
             .ephemeral_policy()
             .unwrap_or_else(make_open_ephemeral_policy);
         let (ephemeral_handler, ephemeral_rx) = EphemeralHandler::new(
-            connections.clone(),
+            connections.view(),
             eph_policy,
             EphemeralConfig::default(),
             JsClock,
@@ -204,7 +205,7 @@ impl Node {
             Rc::new(KeyhiveSync::new(
                 access,
                 opts.on_keyhive_outcome(),
-                connections.clone(),
+                connections.view(),
             ))
         });
         let handler = Arc::new(WasmComposedHandler::new(
@@ -270,31 +271,12 @@ impl Node {
         authenticated: AuthenticatedTransport,
         lease: &TransportLease,
     ) -> Result<bool, WasmAddConnectionError> {
-        let peer = authenticated.peer_id();
         let managed = authenticated.map(|_| MessageTransport::new(lease.transport()));
-        let fresh = self.core.add_connection(managed).await?;
-        if fresh {
-            self.ephemeral_handler.subscribe_peer(peer).await;
-            if let Some(keyhive) = &self.keyhive
-                && let Err(e) = keyhive.add_peer(peer).await
-            {
-                tracing::warn!(%peer, "keyhive could not register the peer: {e}");
-            }
-        }
-        Ok(fresh)
+        Ok(self.core.add_connection(managed).await?)
     }
     fn start_close(&self) {
         self.ephemeral_task.abort();
-        let core = self.core.clone();
-        let shutdown_core = core.clone();
-        self.runtime.close(
-            move || shutdown_core.shutdown(),
-            async move {
-                drop(core.disconnect_all().await);
-            }
-            .boxed_local(),
-            CLOSE_TIMEOUT,
-        );
+        self.runtime.close(|| self.core.shutdown(), CLOSE_TIMEOUT);
     }
     /// Start bounded shutdown immediately, sharing its completion across callers.
     pub fn close(&self) -> js_sys::Promise {
@@ -489,12 +471,6 @@ impl Node {
                 lease_b.disarm_cleanup();
                 Ok(())
             }))
-            .await
-    }
-    /// Disconnect every peer without closing the node.
-    pub async fn disconnect_all(&self) -> Result<(), JsValue> {
-        self.runtime
-            .run::<_, WasmDisconnectionError>(async { Ok(self.core.disconnect_all().await?) })
             .await
     }
     /// Disconnect all connections to a peer.

@@ -53,6 +53,38 @@ export type PeerResults = Record<PeerId, PeerSyncResult>;
 export interface SedimentreeHeads { id: SedimentreeId; heads: CommitId[] }
 export type TransportAudience = { expectedPeerId: PeerId; serviceName?: never } | { serviceName: string; expectedPeerId?: never };
 
+export interface DialBackoff {
+    initialDelayMilliseconds?: number;
+    maxDelayMilliseconds?: number;
+    healthyAfterMilliseconds?: number;
+}
+export interface Dialer {
+    /** Open a fresh transport for this attempt, without authenticating or retrying. */
+    connect(signal: AbortSignal): Promise<Transport>;
+}
+export interface DialOptions {
+    /** Omit to disable automatic retries. */
+    retry?: DialBackoff;
+    audience: TransportAudience;
+    attemptTimeoutMilliseconds?: number;
+    /** Maximum settlement wait per startup or recovery window. Omit to never block. */
+    settleAfterMilliseconds?: number;
+    /** Allow discovery to authenticate a new identity on replacement. Default: false. */
+    rediscoverOnReconnect?: boolean;
+}
+export interface DialStatus {
+    state: "connecting" | "connected" | "backoff" | "closed";
+    peerId?: PeerId;
+    lastFailure?: string;
+    blocksLookupSettlement: boolean;
+}
+export interface DialHandle {
+    readonly status: DialStatus;
+    subscribe(listener: (status: DialStatus) => void): () => void;
+    retryNow(): void;
+    close(): Promise<void>;
+}
+
 /** Data arguments are converted synchronously into owned Rust values before the
  * returned promise is scheduled. No input is consumed or detached. Outputs need
  * no disposal. Services are retained interfaces, not snapshots. */
@@ -95,10 +127,10 @@ export class Subduction {
     connectDiscover(address: string | URL, serviceName?: string): Promise<PeerId>;
     connectLongPoll(address: string, expectedPeerId: PeerId): Promise<PeerId>;
     connectDiscoverLongPoll(address: string, serviceName?: string): Promise<PeerId>;
+    dial(dialer: Dialer, options: DialOptions): DialHandle;
     connectTransport(transport: Transport, audience: TransportAudience): Promise<PeerId>;
     acceptTransport(transport: Transport, audience: TransportAudience): Promise<PeerId>;
     static link(a: Subduction, b: Subduction): Promise<void>;
-    disconnectAll(): Promise<void>;
     disconnectFromPeer(peer: PeerId): Promise<boolean>;
     publishEphemeral(topic: Topic, payload: Uint8Array): Promise<void>;
     subscribeEphemeral(topics: readonly Topic[]): Promise<void>;

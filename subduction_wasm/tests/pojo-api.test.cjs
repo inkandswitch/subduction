@@ -205,8 +205,7 @@ test('peer snapshots are complete plain objects and synced follows accepted data
         const synced = await next();
         assert.deepEqual(synced, { type: 'peerStates', peers: [{ peerId, status: { state: 'synced' } }] });
         assert.ok(synced.peers.every(p => p.status.state === 'synced'));
-        await a.disconnectAll();
-        await b.disconnectAll();
+        await a.disconnectFromPeer(peerId);
         assert.deepEqual(await next(), { type: 'peerStates', peers: [] });
         assert.deepEqual(syncing.peers[0].status, { state: 'syncing' }, 'old snapshots remain independent');
     } finally { stream.close(); }
@@ -223,6 +222,161 @@ test('custom structural transports authenticate known peers and clean up mismatc
         b.acceptTransport(tb, { expectedPeerId: signerA.peerId() }),
     ]));
     assert.deepEqual(peers, [signerB.peerId(), signerA.peerId()]);
+});
+
+function dialStatus(handle, predicate) {
+    let unsubscribe;
+    const status = new Promise(resolve => {
+        unsubscribe = handle.subscribe(value => { if (predicate(value)) resolve(value); });
+    });
+    return deadline(status).finally(() => unsubscribe());
+}
+
+test('managed dial waits through backoff and can recover in the background', async t => {
+    const signerB = createMemorySigner();
+    const a = node(t), b = node(t, { signer: signerB });
+    let opens = 0;
+    const admissions = [];
+    const wires = [];
+    const dial = a.dial({
+        async connect(signal) {
+            assert.equal(signal.aborted, false);
+            if (++opens === 1) throw new Error('offline');
+            const channel = new MessageChannel();
+            const outgoing = wasm.makeMessagePortTransport(channel.port1);
+            const incoming = wasm.makeMessagePortTransport(channel.port2);
+            wires.push(outgoing, incoming);
+            admissions.push(b.acceptTransport(incoming, { serviceName: 'dial-test' }).catch(error => error));
+            return outgoing;
+        },
+    }, { retry: { initialDelayMilliseconds: 10_000, maxDelayMilliseconds: 10_000 }, audience: { serviceName: 'dial-test' }, settleAfterMilliseconds: 300 });
+    try {
+        assert.equal(opens, 0, 'admission does not invoke JS inline');
+        assert.equal(dial.status.blocksLookupSettlement, true);
+        const failed = await dialStatus(dial, s => s.state === 'backoff');
+        assert.equal(failed.lastFailure, 'offline');
+        assert.equal(failed.blocksLookupSettlement, true);
+        dial.retryNow();
+        const connected = await dialStatus(dial, s => s.state === 'connected');
+        assert.equal(connected.peerId, signerB.peerId());
+        assert.equal(connected.blocksLookupSettlement, false);
+        await Promise.all(admissions);
+
+        // Closing the old structural transport wakes its native receive loop.
+        await Promise.all(wires.map(wire => wire.disconnect()));
+        const recovering = await dialStatus(dial, s => s.state === 'backoff');
+        assert.equal(recovering.blocksLookupSettlement, true);
+        await dialStatus(dial, s => !s.blocksLookupSettlement);
+        assert.equal(dial.status.state, 'backoff');
+        assert.equal(dial.status.blocksLookupSettlement, false);
+        dial.retryNow();
+        await dialStatus(dial, s => s.state === 'connected');
+        assert.equal(opens, 3);
+    } finally {
+        await deadline(dial.close());
+        await Promise.all(wires.map(wire => wire.disconnect()));
+    }
+});
+
+test('each managed registration onboards ephemeral topics without a status subscriber', async t => {
+    const signer = createMemorySigner(), topic = id(66), received = new Set();
+    const a = node(t, { onEphemeral: (_topic, _peer, bytes) => received.add(bytes[0]) });
+    await a.subscribeEphemeral([topic]);
+    // A restarted server keeps its identity but has no subscriptions carried over.
+    const servers = [node(t, { signer }), node(t, { signer })];
+    const accepted = servers.map(() => Promise.withResolvers());
+    const wires = [];
+    const handle = a.dial({ async connect() {
+        const i = wires.length;
+        const { port1, port2 } = new MessageChannel();
+        const outgoing = wasm.makeMessagePortTransport(port1);
+        wires.push(outgoing);
+        servers[i].acceptTransport(wasm.makeMessagePortTransport(port2), { serviceName: 'topics' })
+            .then(accepted[i].resolve, accepted[i].reject);
+        return outgoing;
+    } }, { audience: { serviceName: 'topics' }, retry: { initialDelayMilliseconds: 10 } });
+    try {
+        for (const [i, server] of servers.entries()) {
+            await deadline(accepted[i].promise);
+            // Subscribing has no acknowledgement. Publish until the remote has
+            // processed the registration hook, without polling dial status.
+            for (let n = 0; n < 100 && !received.has(i); n++) {
+                await server.publishEphemeral(topic, Uint8Array.of(i));
+                await new Promise(resolve => setTimeout(resolve, 10));
+            }
+            assert.ok(received.has(i), `registration ${i} did not subscribe`);
+            if (i === 0) await wires[i].disconnect();
+        }
+    } finally { await deadline(handle.close()); }
+});
+
+test('timed-out and cancelled JS dialers close transports returned late', async t => {
+    const a = node(t);
+    for (const cancel of [false, true]) {
+        let publish, release;
+        const opening = new Promise(resolve => { publish = resolve; });
+        const late = new Promise(resolve => { release = resolve; });
+        const handle = a.dial({ connect(signal) { publish(signal); return late; } }, {
+            audience: { serviceName: 'late' }, attemptTimeoutMilliseconds: cancel ? 10_000 : 35,
+            settleAfterMilliseconds: 1000,
+        });
+        const signal = await deadline(opening);
+        if (cancel) await deadline(handle.close());
+        const closed = await dialStatus(handle, s => s.state === 'closed');
+        if (!cancel) assert.match(closed.lastFailure, /timed out/);
+        assert.equal(closed.blocksLookupSettlement, false);
+        assert.equal(signal.aborted, true);
+        let count = 0, disposed;
+        const cleaned = new Promise(resolve => { disposed = resolve; });
+        release({ async disconnect() { count++; disposed(); } });
+        await deadline(cleaned);
+        assert.equal(count, 1);
+        assert.deepEqual(await a.getConnectedPeerIds(), []);
+    }
+});
+
+test('the dial attempt deadline includes authentication and cleans up an opened wire', async t => {
+    const a = node(t);
+    let disconnected = 0;
+    let sent = false;
+    const dial = a.dial({
+        async connect() {
+            return {
+                async sendBytes() { sent = true; },
+                recvBytes() { return new Promise(() => {}); },
+                async disconnect() { disconnected++; },
+                onDisconnect() {},
+            };
+        },
+    }, { audience: { serviceName: 'no-response' }, attemptTimeoutMilliseconds: 100, settleAfterMilliseconds: 1000 });
+    const closed = await dialStatus(dial, s => s.state === 'closed');
+    assert.match(closed.lastFailure, /timed out/);
+    assert.equal(closed.blocksLookupSettlement, false);
+    assert.equal(sent, true, 'the timeout happened after opening the wire');
+    assert.equal(disconnected, 1);
+    assert.deepEqual(await a.getConnectedPeerIds(), []);
+});
+
+test('settlement expiry and close do not abandon an owned disconnect', async t => {
+    const a = node(t);
+    const ready = Promise.withResolvers(), cleaning = Promise.withResolvers(), release = Promise.withResolvers();
+    const dial = a.dial({ async connect() {
+        return {
+            async sendBytes() { ready.resolve(); }, recvBytes() { return new Promise(() => {}); },
+            async disconnect() { cleaning.resolve(); await release.promise; }, onDisconnect() {},
+        };
+    } }, { audience: { serviceName: 'cleanup' }, attemptTimeoutMilliseconds: 150, settleAfterMilliseconds: 25 });
+    try {
+        await deadline(ready.promise);
+        await dialStatus(dial, status => !status.blocksLookupSettlement);
+        let closed = false;
+        const closing = dial.close().then(() => { closed = true; });
+        await deadline(cleaning.promise);
+        await new Promise(resolve => setTimeout(resolve, 175));
+        assert.equal(closed, false, 'the attempt timeout does not cut short owned cleanup');
+        release.resolve();
+        await deadline(closing);
+    } finally { release.resolve(); await deadline(dial.close()); }
 });
 
 test('single-fragment publication preserves checkpoint prefixes exactly', async t => {
@@ -436,7 +590,7 @@ test('reported heads are sorted and deduplicated', async t => {
     assert.deepEqual(reported, [...heads].sort());
 });
 
-test('disconnectAll clears the filter, so a re-linked peer is reported again', async t => {
+test('disconnectFromPeer clears the filter, so a re-linked peer is reported again', async t => {
     const a = watched(t), b = watched(t);
     await deadline(Subduction.link(a.n, b.n));
     await a.n.storeCommit(id(5), input(4));
@@ -444,7 +598,7 @@ test('disconnectAll clears the filter, so a re-linked peer is reported again', a
     await deadline(b.n.syncWithPeer(a.peer, id(5)));
     const before = b.seen.length;
     assert.equal(before, 1, 'an unchanged re-sync reports nothing');
-    await deadline(b.n.disconnectAll());
+    await deadline(b.n.disconnectFromPeer(a.peer));
     await deadline(Subduction.link(a.n, b.n));
     await deadline(b.n.syncWithPeer(a.peer, id(5)));
     assert.equal(b.seen.length, before + 1);
