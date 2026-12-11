@@ -132,7 +132,6 @@ const KEYHIVE_ACCESS_METHODS: &[&str] = &[
     "pendingEventHashes",
     "isKnownAgent",
     "eventsForAgent",
-    "allAgentEvents",
     "signBytes",
     "ingestEvents",
     "receiveContactCard",
@@ -648,12 +647,13 @@ impl SubductionApi {
             |node, peer| async move { node.sync_keyhive_with_peer(&peer, SyncMode::Full).await },
         )
     }
-    /// Rebuild the keyhive event cache if keyhive's op count has changed.
+    /// Does nothing; kept so existing callers keep working. Replies come from
+    /// keyhive, which caches each agent's events itself.
     #[wasm_bindgen(js_name = refreshKeyhiveCache)]
     pub fn refresh_keyhive_cache(&self) -> js_sys::Promise {
         self.admit(
             || Ok(()),
-            |node, ()| async move { node.refresh_keyhive_cache().await },
+            |node, ()| async move { node.refresh_keyhive_cache() },
         )
     }
     /// Send opaque keyhive frame contents to a connected peer.

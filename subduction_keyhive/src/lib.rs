@@ -6,22 +6,13 @@
 
 extern crate alloc;
 
-// Heap-profiling global allocator for the in-crate periodic-cache membench
-// (`cache::tests::serving_membench`). Only installed under the `dhat-heap`
-// feature so normal builds and `cargo test` are unaffected.
-#[cfg(feature = "dhat-heap")]
-#[global_allocator]
-static DHAT_ALLOC: dhat::Alloc = dhat::Alloc;
-
 mod awaiting_confirmation;
-mod cache;
 mod codec;
 mod collections;
 mod connected_peers;
 mod syncpoints;
 
 pub mod access;
-pub mod all_agent_events;
 pub mod change_id;
 pub mod connection;
 pub mod error;
@@ -53,16 +44,13 @@ pub mod wire;
 )]
 pub mod test_utils;
 
-pub use access::{AgentEventIndex, AgentId, ArchiveBytes, KeyhiveAccess, NotIngested, Undecodable};
-pub use all_agent_events::AllAgentEvents;
+pub use access::{ArchiveBytes, KeyhiveAccess, NotIngested, Undecodable};
 pub use connection::KeyhiveConnection;
 pub use error::{ProtocolError, SigningError, StorageError, VerificationError, WireDecodeError};
 pub use message::Message;
 pub use native::NativeKeyhiveError;
 pub use peer_id::KeyhivePeerId;
-pub use protocol::{
-    CacheVersion, Candidates, KeyhiveProtocol, KeyhiveProtocolError, MessageOutcome, SyncMode,
-};
+pub use protocol::{Candidates, KeyhiveProtocol, KeyhiveProtocolError, MessageOutcome, SyncMode};
 pub use signed_message::{SignedMessage, VerifiedMessage};
 pub use storage::{KeyhiveStorage, MemoryKeyhiveStorage, StorageHash};
 pub use storage_ops::{

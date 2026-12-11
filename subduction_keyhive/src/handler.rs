@@ -198,7 +198,7 @@ where
         }
     }
 
-    /// The protocol, for starting rounds and refreshing its cache.
+    /// The protocol, for starting rounds.
     #[must_use]
     pub const fn protocol(&self) -> &Arc<HandlerProtocol<K, Store, Conn, Async>> {
         &self.protocol

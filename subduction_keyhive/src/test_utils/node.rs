@@ -174,7 +174,16 @@ impl<T: NodeTransport> Node<T> {
     ///
     /// Returns [`NodeError::Init`] if the Keyhive can't be generated.
     pub async fn new(seed: u8) -> Result<Self, NodeError> {
-        let key = [seed; 32];
+        Self::from_key([seed; 32]).await
+    }
+
+    /// A node whose Subduction and Keyhive identities share the signing key
+    /// `key`, as the CLI derives them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeError::Init`] if the Keyhive can't be generated.
+    pub async fn from_key(key: [u8; 32]) -> Result<Self, NodeError> {
         let keyhive_signer: keyhive_crypto::signer::memory::MemorySigner =
             ed25519_dalek::SigningKey::from_bytes(&key).into();
         let (keyhive, keyhive_peer_id, contact_card) = init_sendable_keyhive(keyhive_signer)

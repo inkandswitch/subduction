@@ -19,7 +19,6 @@ base64 = { workspace = true }
 bijoux = { workspace = true }
 blake3 = { workspace = true }
 bolero = { workspace = true, optional = true, features = ["arbitrary"] }
-dhat = { workspace = true, optional = true }
 dupe = "0.9"
 ed25519-dalek = { workspace = true, optional = true }
 future_form = { workspace = true }
@@ -65,11 +64,6 @@ test-utils = [
   "std",
   "subduction_core/test_utils",
 ]
-# In-crate heap-profiling harness (the periodic-cache serving/refresh membench
-# in cache/membench.rs). Installs dhat as the global allocator. Run with:
-#   cargo test -p subduction_keyhive --release --features test-utils,dhat-heap \
-#       serving_membench -- --nocapture --exact
-dhat-heap = ["dep:dhat", "test-utils"]
 
 [dev-dependencies]
 async-channel = { workspace = true }
@@ -91,16 +85,6 @@ required-features = ["runtime"]
 
 [[bench]]
 name = "grant_latency"
-harness = false
-required-features = ["runtime", "test-utils"]
-
-[[bench]]
-name = "periodic_cache"
-harness = false
-required-features = ["test-utils"]
-
-[[bench]]
-name = "refresh_contention"
 harness = false
 required-features = ["runtime", "test-utils"]
 
