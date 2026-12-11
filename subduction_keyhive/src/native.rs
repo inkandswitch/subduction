@@ -256,10 +256,9 @@ where
 
     fn is_current_archive(&self, archive: &[u8]) -> Result<bool, NativeKeyhiveError<K::Error>> {
         Ok(archive
-            .split_first_chunk::<4>()
-            .is_some_and(|(magic, rest)| {
-                *magic == Archive::<T>::MAGIC && rest.first() == Some(&Archive::<T>::FORMAT)
-            }))
+            .strip_prefix(Archive::<T>::MAGIC.as_slice())
+            .and_then(<[u8]>::first)
+            == Some(&Archive::<T>::VERSION))
     }
 
     fn ingest_archive<'a>(
