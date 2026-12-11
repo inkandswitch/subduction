@@ -1,8 +1,8 @@
-//! The defining contract of the `store_*` tier: it never touches the network.
+//! A `LocalOnly` write never starts network work.
 //!
 //! Two responsive nodes A and B are connected over `ChannelTransport`. After
-//! `store_built_batch` on A, B must still hold nothing for that sedimentree —
-//! proving the durable write did not broadcast. As a positive control (so the
+//! `add` with `LocalOnly` on A, B must still hold
+//! nothing for that sedimentree. As a positive control (so the
 //! "B got nothing" assertion can't pass merely because the harness never
 //! propagates anything), the same data is then made to reach B via an explicit
 //! `sync_with_peer`, which must succeed.
@@ -10,6 +10,7 @@
 #![allow(clippy::expect_used, clippy::indexing_slicing)]
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use subduction_core::{subduction::AddOptions, test_utils::commit_record};
 
 use future_form::Sendable;
 use sedimentree_core::{
@@ -121,7 +122,7 @@ async fn connect_pair(
     Ok(())
 }
 
-/// `store_built_batch` must not propagate: with a responsive peer connected,
+/// A `LocalOnly` batch must not propagate: with a responsive peer connected,
 /// B receives nothing. The positive control then pulls the data via
 /// `sync_with_peer`, proving the harness *can* observe propagation (so the
 /// negative assertion is meaningful).
@@ -140,7 +141,7 @@ async fn store_built_batch_does_not_broadcast() -> TestResult {
         (0..5).map(|i| make_commit(sed_id, i + 100, i)).collect();
 
     // Durable, local-only write.
-    a.store_built_batch(sed_id, commits, Vec::new()).await?;
+    a.add(sed_id, commits, AddOptions::default()).await?;
 
     // A holds the data.
     assert_eq!(
@@ -154,7 +155,7 @@ async fn store_built_batch_does_not_broadcast() -> TestResult {
     tokio::time::sleep(PROPAGATION_PAUSE).await;
     assert!(
         b.get_commits(sed_id).await.is_none(),
-        "store_built_batch must NOT broadcast: B should have received nothing"
+        "local-only add must NOT broadcast: B should have received nothing"
     );
 
     // Positive control: an explicit sync from B pulls the data, confirming
@@ -175,7 +176,7 @@ async fn store_built_batch_does_not_broadcast() -> TestResult {
     Ok(())
 }
 
-/// `store_commit` (single, local-only) likewise must not broadcast.
+/// A single-commit local add likewise must not broadcast.
 #[tokio::test]
 async fn store_commit_does_not_broadcast() -> TestResult {
     let a_signer = make_signer(61);
@@ -189,11 +190,15 @@ async fn store_commit_does_not_broadcast() -> TestResult {
     let sed_id = SedimentreeId::new([2u8; 32]);
 
     // Non-boundary head so this is a plain loose commit.
-    a.store_commit(
+    a.add(
         sed_id,
-        CommitId::new([0xAB; 32]),
-        BTreeSet::new(),
-        make_blob(1),
+        commit_record(
+            sed_id,
+            CommitId::new([0xAB; 32]),
+            BTreeSet::new(),
+            make_blob(1),
+        ),
+        AddOptions::default(),
     )
     .await?;
 
@@ -206,7 +211,7 @@ async fn store_commit_does_not_broadcast() -> TestResult {
     tokio::time::sleep(PROPAGATION_PAUSE).await;
     assert!(
         b.get_commits(sed_id).await.is_none(),
-        "store_commit must NOT broadcast: B should have received nothing"
+        "single-commit add must NOT broadcast: B should have received nothing"
     );
 
     Ok(())

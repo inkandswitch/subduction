@@ -1,97 +1,52 @@
-//! Tests for sedimentree operations (add, get, remove).
+//! Tests for adding, reading, and removing trees.
 
-use sedimentree_core::{id::SedimentreeId, sedimentree::Sedimentree};
-use subduction_core::{connection::test_utils::new_test_subduction, timeout::call::CallTimeout};
+use sedimentree_core::{
+    blob::Blob,
+    fragment::Fragment,
+    id::SedimentreeId,
+    loose_commit::{LooseCommit, id::CommitId},
+};
+use subduction_core::{connection::test_utils::new_test_subduction, subduction::AddOptions};
 use testresult::TestResult;
 
+const ID: SedimentreeId = SedimentreeId::new([1; 32]);
+
 #[tokio::test]
-async fn test_add_sedimentree_increases_count() -> TestResult {
-    let (subduction, _listener_fut, _actor_fut) = new_test_subduction();
-
-    let id = SedimentreeId::new([1u8; 32]);
-    let tree = Sedimentree::default();
-    let blobs = Vec::new();
-
-    subduction
-        .add_sedimentree(id, tree, blobs, CallTimeout::Default)
+async fn add_and_remove_update_registered_ids() -> TestResult {
+    let (node, _, _) = new_test_subduction();
+    let blob = Blob::new(vec![1]);
+    let commit = LooseCommit::new(
+        ID,
+        CommitId::new([2; 32]),
+        std::collections::BTreeSet::new(),
+        blob.meta(),
+    )?;
+    assert!(node.get_commits(ID).await.is_none());
+    assert!(node.get_fragments(ID).await.is_none());
+    node.add(ID, (commit.clone(), blob), AddOptions::default())
         .await?;
-
-    let ids = subduction.sedimentree_ids().await;
-    assert_eq!(ids.len(), 1);
-    assert!(ids.contains(&id));
-
+    assert_eq!(node.sedimentree_ids().await.len(), 1);
+    assert_eq!(node.get_commits(ID).await, Some(vec![commit]));
+    assert_eq!(node.get_fragments(ID).await, Some(vec![]));
+    node.remove_sedimentree(ID).await?;
+    assert!(node.sedimentree_ids().await.is_empty());
     Ok(())
 }
 
 #[tokio::test]
-async fn test_get_commits_returns_none_for_missing_tree() {
-    let (subduction, _listener_fut, _actor_fut) = new_test_subduction();
-
-    let id = SedimentreeId::new([1u8; 32]);
-    let commits = subduction.get_commits(id).await;
-    assert!(commits.is_none());
-}
-
-#[tokio::test]
-async fn test_get_commits_returns_empty_for_empty_tree() -> TestResult {
-    let (subduction, _listener_fut, _actor_fut) = new_test_subduction();
-
-    let id = SedimentreeId::new([1u8; 32]);
-    let tree = Sedimentree::default();
-    let blobs = Vec::new();
-
-    subduction
-        .add_sedimentree(id, tree, blobs, CallTimeout::Default)
+async fn fragment_only_tree_has_no_loose_commits() -> TestResult {
+    let (node, _, _) = new_test_subduction();
+    let blob = Blob::new(vec![1]);
+    let fragment = Fragment::new(
+        ID,
+        CommitId::new([2; 32]),
+        std::collections::BTreeSet::new(),
+        &[],
+        blob.meta(),
+    )?;
+    node.add(ID, (fragment.clone(), blob), AddOptions::default())
         .await?;
-
-    let commits = subduction.get_commits(id).await;
-    assert_eq!(commits, Some(Vec::new()));
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_get_fragments_returns_none_for_missing_tree() {
-    let (subduction, _listener_fut, _actor_fut) = new_test_subduction();
-
-    let id = SedimentreeId::new([1u8; 32]);
-    let fragments = subduction.get_fragments(id).await;
-    assert!(fragments.is_none());
-}
-
-#[tokio::test]
-async fn test_get_fragments_returns_empty_for_empty_tree() -> TestResult {
-    let (subduction, _listener_fut, _actor_fut) = new_test_subduction();
-
-    let id = SedimentreeId::new([1u8; 32]);
-    let tree = Sedimentree::default();
-    let blobs = Vec::new();
-
-    subduction
-        .add_sedimentree(id, tree, blobs, CallTimeout::Default)
-        .await?;
-
-    let fragments = subduction.get_fragments(id).await;
-    assert_eq!(fragments, Some(Vec::new()));
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_remove_sedimentree_removes_from_ids() -> TestResult {
-    let (subduction, _listener_fut, _actor_fut) = new_test_subduction();
-
-    let id = SedimentreeId::new([1u8; 32]);
-    let tree = Sedimentree::default();
-    let blobs = Vec::new();
-
-    subduction
-        .add_sedimentree(id, tree, blobs, CallTimeout::Default)
-        .await?;
-    assert_eq!(subduction.sedimentree_ids().await.len(), 1);
-
-    subduction.remove_sedimentree(id).await?;
-    assert_eq!(subduction.sedimentree_ids().await.len(), 0);
-
+    assert_eq!(node.get_commits(ID).await, Some(vec![]));
+    assert_eq!(node.get_fragments(ID).await, Some(vec![fragment]));
     Ok(())
 }

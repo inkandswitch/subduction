@@ -21,6 +21,7 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
+    subduction::AddOptions,
     transport::Transport,
 };
 use subduction_crypto::signer::memory::MemorySigner;
@@ -157,7 +158,7 @@ async fn offline_storage_and_handles_do_not_keep_runtime_alive() {
     )
     .expect("valid metadata");
     handle
-        .store_built_batch(id, vec![(commit, blob.clone())], vec![])
+        .add(id, (commit, blob.clone()), AddOptions::default())
         .await
         .unwrap();
     assert_eq!(handle.get_blobs(id).await.unwrap(), vec![blob]);
@@ -228,7 +229,7 @@ async fn heterogeneous_transports_share_one_node_and_sync() {
     )
     .expect("valid metadata");
     a.handle()
-        .store_built_batch(id, vec![(commit, blob.clone())], vec![])
+        .add(id, (commit, blob.clone()), AddOptions::default())
         .await
         .unwrap();
     let result = b

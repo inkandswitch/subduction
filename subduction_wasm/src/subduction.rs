@@ -9,7 +9,7 @@ use crate::{
     clock::JsClock,
     error::{
         WasmAddConnectionError, WasmConnectError, WasmDisconnectionError, WasmHandshakeError,
-        WasmInitError, WasmIoError, WasmLongPollConnectError, WasmWriteError,
+        WasmInitError, WasmIoError, WasmLongPollConnectError,
     },
     handler::{JsFrameHandler, WasmComposedHandler, WasmKeyhiveHandler},
     keyhive::{KeyhiveSync, access::JsKeyhiveAccess},
@@ -31,7 +31,6 @@ use crate::{
 };
 use alloc::{
     boxed::Box,
-    collections::BTreeSet,
     rc::Rc,
     string::{String, ToString},
     sync::Arc,
@@ -60,9 +59,8 @@ use subduction_core::{
     peer::{counter::PeerCounter, id::PeerId},
     spawn::Spawn,
     subduction::{
-        StorageTasks, Subduction,
+        AddOptions, Batch, StorageTasks, Subduction,
         per_peer_sync::{PeerSyncEntry, PerPeerSync},
-        request::FragmentRequested,
     },
     timeout::call::{CallTimeout, DEFAULT_ROUNDTRIP_TIMEOUT},
     timestamp::TimestampSeconds,
@@ -540,60 +538,19 @@ impl Node {
         let signal = crate::stored::signal(options)?;
         crate::stored::wrap(self.core.load_and_watch(*id), self.runtime.clone(), signal)
     }
-    /// Persist a commit using core values (also used by lifecycle integration tests).
-    pub async fn store_commit(
+    /// Persist a local write without waiting for peers.
+    pub async fn add(
         &self,
-        id: &SedimentreeId,
-        head: &CommitId,
-        parents: Vec<CommitId>,
-        blob: Blob,
-    ) -> Result<Option<FragmentRequested>, JsValue> {
-        self.runtime
-            .run::<_, WasmWriteError>(async {
-                Ok(self
-                    .core
-                    .store_commit(
-                        *id,
-                        *head,
-                        parents.into_iter().collect::<BTreeSet<_>>(),
-                        blob,
-                    )
-                    .await?)
-            })
-            .await
-    }
-    /// Persist a commit and push to subscribers.
-    pub async fn add_commit(
-        &self,
-        id: &SedimentreeId,
-        head: &CommitId,
-        parents: Vec<CommitId>,
-        blob: Blob,
-    ) -> Result<Option<FragmentRequested>, JsValue> {
-        self.runtime
-            .run::<_, WasmWriteError>(async {
-                Ok(self
-                    .core
-                    .add_commit(
-                        *id,
-                        *head,
-                        parents.into_iter().collect::<BTreeSet<_>>(),
-                        blob,
-                    )
-                    .await?)
-            })
-            .await
-    }
-    /// Persist a batch of core metadata/blob pairs.
-    pub async fn store_built_batch(
-        &self,
-        id: &SedimentreeId,
-        commits: Vec<(LooseCommit, Blob)>,
-        fragments: Vec<(Fragment, Blob)>,
+        id: SedimentreeId,
+        batch: impl Into<Batch>,
+        options: AddOptions,
     ) -> Result<(), JsValue> {
         self.runtime
-            .run::<_, WasmWriteError>(async {
-                Ok(self.core.store_built_batch(*id, commits, fragments).await?)
+            .run::<_, JsValue>(async {
+                self.core
+                    .add(id, batch, options)
+                    .await
+                    .map_err(|error| api::add_error(&error))
             })
             .await
     }

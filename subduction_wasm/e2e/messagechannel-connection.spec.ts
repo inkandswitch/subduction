@@ -24,7 +24,7 @@ for (const mode of ['known', 'discovery', 'link'] as const) {
           ]);
         }
         const tree = '11'.repeat(32), head = '22'.repeat(32);
-        await a.storeCommit(tree, { head, parents: [], blob: Uint8Array.of(1, 2, 3) });
+        await a.add(tree, { commits: [{ head, parents: [], blob: Uint8Array.of(1, 2, 3) }] });
         const stream = b.loadAndWatch(tree, { signal: AbortSignal.timeout(10000) });
         let received;
         for await (const event of stream) {
