@@ -17,6 +17,7 @@ mod awaiting_confirmation;
 mod cache;
 mod codec;
 mod collections;
+mod connected_peers;
 mod syncpoints;
 
 pub mod access;
@@ -31,6 +32,8 @@ pub mod peer_id;
 #[cfg(feature = "handler")]
 pub mod policy;
 pub mod protocol;
+#[cfg(feature = "runtime")]
+pub mod refresh;
 #[cfg(feature = "runtime")]
 pub mod runtime;
 pub mod signed_message;
@@ -57,7 +60,9 @@ pub use error::{ProtocolError, SigningError, StorageError, VerificationError, Wi
 pub use message::Message;
 pub use native::NativeKeyhiveError;
 pub use peer_id::KeyhivePeerId;
-pub use protocol::{KeyhiveProtocol, KeyhiveProtocolError, MessageOutcome, SyncMode};
+pub use protocol::{
+    CacheVersion, Candidates, KeyhiveProtocol, KeyhiveProtocolError, MessageOutcome, SyncMode,
+};
 pub use signed_message::{SignedMessage, VerifiedMessage};
 pub use storage::{KeyhiveStorage, MemoryKeyhiveStorage, StorageHash};
 pub use storage_ops::{

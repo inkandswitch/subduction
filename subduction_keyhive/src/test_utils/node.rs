@@ -62,6 +62,7 @@ use crate::{
     KEYHIVE_SCHEMA, KeyhiveMessage, KeyhiveProtocolError, MemoryKeyhiveStorage,
     handler::{HandlerProtocol, KeyhiveHandler, PeerConnections},
     policy::SubductionKeyhive,
+    refresh::RefreshOnIngest,
     runtime::{RuntimeKeyline, SendableRuntimeKeyhive, init_sendable_keyhive},
 };
 
@@ -132,8 +133,13 @@ pub type NodeSyncHandler<T> =
     SyncHandler<Sendable, NodeEffects, NodeConn<T>, CountLeadingZeroBytes>;
 
 /// A node's keyhive handler.
-pub type NodeKeyhiveHandler<T> =
-    KeyhiveHandler<Sendable, SendableRuntimeKeyhive, MemoryKeyhiveStorage, NodeConn<T>>;
+pub type NodeKeyhiveHandler<T> = KeyhiveHandler<
+    Sendable,
+    SendableRuntimeKeyhive,
+    MemoryKeyhiveStorage,
+    NodeConn<T>,
+    RefreshOnIngest,
+>;
 
 /// A node's Subduction instance.
 pub type NodeSubduction<T> =
@@ -152,6 +158,10 @@ pub struct Node<T: NodeTransport> {
 
     /// The node's Keyhive. Changes are visible to the protocol and the policy.
     pub keyhive: SendableRuntimeKeyhive,
+
+    /// Woken whenever a keyhive frame changes the Keyhive, for a
+    /// [`refresh_loop`](crate::refresh::refresh_loop).
+    pub refresh_on_ingest: RefreshOnIngest,
 
     signer: MemorySigner,
 }
@@ -180,6 +190,8 @@ impl<T: NodeTransport> Node<T> {
 
         let policy = Arc::new(SubductionKeyhive::new(keyhive.dupe()));
         let signer = MemorySigner::from_bytes(&key);
+        let refresh_on_ingest = RefreshOnIngest::new();
+        let observer = refresh_on_ingest.clone();
         let (subduction, listener, manager, keyhive_handler) = SubductionBuilder::new()
             .signer(signer.clone())
             .storage(MemoryStorage::new(), policy)
@@ -187,7 +199,7 @@ impl<T: NodeTransport> Node<T> {
             .timer(TokioTimeout)
             .build_composed::<Sendable, NodeConn<T>, NodeHandler<T>, _>(|sync| {
                 let keyhive: NodeKeyhiveHandler<T> =
-                    KeyhiveHandler::new(protocol, sync.connections(), ());
+                    KeyhiveHandler::new(protocol, sync.connections(), observer);
                 (
                     Arc::new(NodeHandler {
                         sync,
@@ -203,6 +215,7 @@ impl<T: NodeTransport> Node<T> {
             subduction,
             keyhive_handler,
             keyhive,
+            refresh_on_ingest,
             signer,
         })
     }

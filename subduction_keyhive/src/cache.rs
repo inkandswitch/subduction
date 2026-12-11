@@ -13,6 +13,7 @@ use alloc::{
     sync::Arc,
 };
 
+use async_lock::{Mutex, MutexGuard};
 use dupe::Dupe;
 
 use crate::{
@@ -42,6 +43,10 @@ pub(crate) struct PeriodicEventCache {
     /// Last keyhive `total_ops` seen, so refresh can skip rebuilds
     /// when nothing has changed.
     last_total_ops: Option<u64>,
+
+    /// How many rebuilds have been swapped in, so a reader can tell whether
+    /// the cache changed since it last looked.
+    rebuilds: u64,
 }
 
 impl PeriodicEventCache {
@@ -51,7 +56,13 @@ impl PeriodicEventCache {
             agent_hashes: BTreeMap::new(),
             event_data: BTreeMap::new(),
             last_total_ops: None,
+            rebuilds: 0,
         }
+    }
+
+    /// How many rebuilds have been swapped in.
+    pub(crate) const fn rebuilds(&self) -> u64 {
+        self.rebuilds
     }
 
     /// Whether the cache has no agent entries.
@@ -94,6 +105,15 @@ impl PeriodicEventCache {
 
     /// Refresh the cache from the protocol's keyhive view.
     ///
+    /// The rebuild is the expensive part and runs without the cache lock, so
+    /// sync rounds keep reading the previous cache meanwhile. The op count is
+    /// read before taking the lock; the lock is taken only to compare it and
+    /// copy the known hashes, and to swap the result in.
+    ///
+    /// Two refreshes must not overlap, or an older rebuild could be swapped
+    /// in over a newer one, so the caller passes its guard of the protocol's
+    /// `refreshing` lock as a witness that it holds it.
+    ///
     /// Returns `Ok(true)` if the cache was rebuilt, `Ok(false)` if the
     /// total op count was unchanged since the last refresh.
     ///
@@ -101,7 +121,8 @@ impl PeriodicEventCache {
     ///
     /// Returns [`KeyhiveProtocolError`] if keyhive cannot count or list its events.
     pub(crate) async fn refresh<K, Conn, Store, Async>(
-        &mut self,
+        cache: &Mutex<Self>,
+        _refreshing: &MutexGuard<'_, ()>,
         protocol: &KeyhiveProtocol<K, Conn, Store, Async>,
     ) -> Result<bool, KeyhiveProtocolError<K, Conn, Async>>
     where
@@ -111,20 +132,26 @@ impl PeriodicEventCache {
         Store: KeyhiveStorage<Async>,
         Async: future_form::FutureForm,
     {
+        // Read the count before the rebuild: events ingested during it make
+        // the next refresh rebuild again rather than being missed.
         let total = protocol.total_ops().await?;
-        if self.last_total_ops == Some(total) {
-            return Ok(false);
-        }
+        let known: BTreeSet<EventHash> = {
+            let cache = cache.lock().await;
+            if cache.last_total_ops == Some(total) {
+                return Ok(false);
+            }
+            cache.event_data.keys().copied().collect()
+        };
 
-        let known: alloc::collections::BTreeSet<_> = self.event_data.keys().copied().collect();
         let all_agent_events = protocol.all_agent_events(&known).await?;
 
+        let mut cache = cache.lock().await;
         for (h, data) in all_agent_events.event_data {
-            self.event_data.entry(h).or_insert(data);
+            cache.event_data.entry(h).or_insert(data);
         }
-
-        self.agent_hashes = all_agent_events.agent_hashes;
-        self.last_total_ops = Some(total);
+        cache.agent_hashes = all_agent_events.agent_hashes;
+        cache.last_total_ops = Some(total);
+        cache.rebuilds += 1;
         Ok(true)
     }
 }

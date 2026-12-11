@@ -16,6 +16,7 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use future_form::Sendable;
+use futures::FutureExt as _;
 use keyhive_core::principal::document::id::DocumentId;
 use keyhive_crypto::identifier::Identifier;
 use keyline::power::Power;
@@ -39,6 +40,7 @@ use subduction_crypto::signer::memory::MemorySigner;
 use subduction_keyhive::{
     change_id::ChangeId,
     protocol::is_known_agent,
+    refresh::{RefreshOnIngest, RefreshSchedule, refresh_loop},
     test_utils::node::{CONVERGENCE_TIMEOUT, Node, SETTLE_WINDOW, TokioTimeout, eventually, stays},
 };
 use testresult::TestResult;
@@ -267,6 +269,130 @@ async fn readers_get_cgka_state_through_a_relay() -> TestResult {
             .is_err(),
         "the relay can't decrypt"
     );
+    Ok(())
+}
+
+/// A refresh schedule whose tick never comes within a test.
+const AN_HOUR: Option<RefreshSchedule> = RefreshSchedule::new(
+    std::time::Duration::from_secs(3600),
+    std::time::Duration::ZERO,
+);
+
+/// A relay running `refresh_loop` starts the round that brings a grant to
+/// its grantee, so Bob decrypts without ever syncing himself. The loop's tick
+/// is an hour away, it does not rebuild at startup, and the wake left over
+/// from setup is consumed first, so only the grant's own ingest can have
+/// woken it.
+#[tokio::test]
+async fn a_relay_brings_a_grant_to_its_grantee_unasked() -> TestResult {
+    const PLAINTEXT: &[u8] = b"no need to ask";
+
+    let scene = Scene::new().await?;
+    scene.alice_publishes().await?;
+    let Scene {
+        server, alice, bob, ..
+    } = &scene;
+    let doc = scene.doc;
+    tokio::time::sleep(SETTLE).await;
+    let _setup_wake = server.refresh_on_ingest.woken().now_or_never();
+    let refresh = tokio::spawn(refresh_loop(
+        Arc::clone(server.keyhive_handler.protocol()),
+        AN_HOUR.ok_or("an hour is non-zero")?,
+        server.refresh_on_ingest.clone(),
+    ));
+
+    alice
+        .keyhive
+        .add_member(bob.identifier(), doc, Power::Read)
+        .await?;
+    let sealed = alice
+        .keyhive
+        .try_encrypt_content(doc, &change(9), &[], PLAINTEXT)
+        .await?;
+    alice.sync_keyhive().await?;
+
+    let sealed = sealed.encrypted_content();
+    let reader = bob;
+    let decrypted = eventually(
+        "bob decrypts without syncing",
+        CONVERGENCE_TIMEOUT,
+        move || async move {
+            reader
+                .keyhive
+                .try_decrypt_content(doc, sealed)
+                .await
+                .is_ok_and(|opened| opened.plaintext == PLAINTEXT)
+        },
+    )
+    .await;
+    refresh.abort();
+    decrypted?;
+    Ok(())
+}
+
+/// The control for the test above: a relay whose loop no ingest wakes
+/// holds a grant it has ingested until something wakes the loop.
+#[tokio::test]
+async fn a_relay_holds_a_grant_until_its_loop_is_woken() -> TestResult {
+    const PLAINTEXT: &[u8] = b"wait for it";
+
+    let scene = Scene::new().await?;
+    scene.alice_publishes().await?;
+    let Scene {
+        server, alice, bob, ..
+    } = &scene;
+    let doc = scene.doc;
+    let unwired = RefreshOnIngest::new();
+    let refresh = tokio::spawn(refresh_loop(
+        Arc::clone(server.keyhive_handler.protocol()),
+        AN_HOUR.ok_or("an hour is non-zero")?,
+        unwired.clone(),
+    ));
+
+    alice
+        .keyhive
+        .add_member(bob.identifier(), doc, Power::Read)
+        .await?;
+    let sealed = alice
+        .keyhive
+        .try_encrypt_content(doc, &change(9), &[], PLAINTEXT)
+        .await?;
+    alice.sync_keyhive().await?;
+    let bob_id = bob.identifier();
+    eventually(
+        "the server ingests the grant",
+        CONVERGENCE_TIMEOUT,
+        move || async move {
+            server
+                .keyhive
+                .docs_reachable_by_agent(bob_id)
+                .await
+                .is_ok_and(|docs| docs.contains_key(&doc))
+        },
+    )
+    .await?;
+
+    let sealed = sealed.encrypted_content();
+    let reader = bob;
+    let bob_decrypts = move || async move {
+        reader
+            .keyhive
+            .try_decrypt_content(doc, sealed)
+            .await
+            .is_ok_and(|opened| opened.plaintext == PLAINTEXT)
+    };
+    let held = stays(
+        "bob cannot decrypt yet",
+        SETTLE_WINDOW,
+        move || async move { !bob_decrypts().await },
+    )
+    .await;
+
+    unwired.wake();
+    let decrypted = eventually("bob decrypts once woken", CONVERGENCE_TIMEOUT, bob_decrypts).await;
+    refresh.abort();
+    held?;
+    decrypted?;
     Ok(())
 }
 
