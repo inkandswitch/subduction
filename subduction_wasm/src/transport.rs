@@ -7,7 +7,11 @@ mod on_disconnect;
 pub mod websocket;
 
 use crate::error::WasmHandshakeError;
-use alloc::{string::ToString, vec::Vec};
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
 use future_form::Local;
 use futures::{FutureExt, future::LocalBoxFuture};
 use js_sys::Promise;
@@ -127,13 +131,13 @@ impl Handshake<Local> for JsTransport {
 #[derive(Error, Debug, Clone)]
 pub enum JsTransportError {
     /// Disconnect failed.
-    #[error("Disconnect error")]
+    #[error("Disconnect error: {}", describe_js_error(.0))]
     Disconnect(JsValue),
     /// Send failed.
-    #[error("Send error")]
+    #[error("Send error: {}", describe_js_error(.0))]
     Send(JsValue),
     /// Receive failed.
-    #[error("Recv error")]
+    #[error("Recv error: {}", describe_js_error(.0))]
     Recv(JsValue),
 }
 impl From<JsTransportError> for JsValue {
@@ -142,4 +146,11 @@ impl From<JsTransportError> for JsValue {
         error.set_name("TransportError");
         error.into()
     }
+}
+/// Render a rejection as `name: message` when it is an `Error`, else via `Debug`.
+fn describe_js_error(value: &JsValue) -> String {
+    value.dyn_ref::<js_sys::Error>().map_or_else(
+        || format!("{value:?}"),
+        |e| format!("{}: {}", String::from(e.name()), String::from(e.message())),
+    )
 }
