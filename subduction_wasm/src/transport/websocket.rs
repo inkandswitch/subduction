@@ -8,7 +8,7 @@ use futures::{FutureExt, channel::oneshot, future::LocalBoxFuture};
 use subduction_core::transport::Transport;
 use thiserror::Error;
 use wasm_bindgen::{JsCast, closure::Closure, prelude::*};
-use web_sys::{BinaryType, Event, MessageEvent, Url, WebSocket, js_sys};
+use web_sys::{BinaryType, CloseEvent, Event, MessageEvent, Url, WebSocket, js_sys};
 
 /// Byte budget for frames received but not yet consumed.
 ///
@@ -42,7 +42,7 @@ pub struct WasmWebSocket {
 struct SocketCallbacks {
     socket: WebSocket,
     _message: Closure<dyn FnMut(MessageEvent)>,
-    _close: Closure<dyn FnMut(Event)>,
+    _close: Closure<dyn FnMut(CloseEvent)>,
 }
 impl SocketCallbacks {
     fn detach(&self) {
@@ -120,7 +120,13 @@ impl WasmWebSocket {
         });
         let close_writer = inbound_writer.clone();
         let close_callback = on_disconnect.clone();
-        let onclose = Closure::<dyn FnMut(_)>::new(move |_event: Event| {
+        let onclose = Closure::<dyn FnMut(_)>::new(move |event: CloseEvent| {
+            let (code, reason) = (event.code(), event.reason());
+            if event.was_clean() && code == 1000 {
+                tracing::debug!(code, reason, "WebSocket closed by peer");
+            } else {
+                tracing::warn!(code, reason, clean = event.was_clean(), "WebSocket closed");
+            }
             close_writer.close();
             close_callback.take_and_fire();
         });
