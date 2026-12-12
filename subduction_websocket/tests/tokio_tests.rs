@@ -536,6 +536,80 @@ async fn multiple_concurrent_clients() -> TestResult {
     Ok(())
 }
 
+/// Before authenticating, a peer may send only the handshake budget. A frame
+/// declared at 1 MiB is cut off once the budget has arrived, rather than
+/// buffered whole under `max_message_size` while the server waits for the
+/// rest.
+#[tokio::test]
+async fn unauthenticated_upload_is_cut_off_at_the_handshake_budget() -> TestResult {
+    use subduction_websocket::counted::HANDSHAKE_READ_BUDGET;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    init_tracing();
+
+    let (server_subduction, listener_fut, manager_fut) = {
+        let (sub, _handler, lfut, mfut) = setup_server_subduction(test_signer(0));
+        (sub, lfut, mfut)
+    };
+    tokio::spawn(listener_fut);
+    tokio::spawn(manager_fut);
+
+    let server = TokioWebSocketServer::new(
+        "127.0.0.1:0".parse()?,
+        HANDSHAKE_MAX_DRIFT,
+        DEFAULT_MAX_MESSAGE_SIZE,
+        server_subduction,
+    )
+    .await?;
+    let bound = server.address();
+
+    let mut tcp = tokio::net::TcpStream::connect(bound).await?;
+    let upgrade = format!(
+        "GET / HTTP/1.1\r\nHost: {bound}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    tcp.write_all(upgrade.as_bytes()).await?;
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(tcp.read_u8().await?);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 101"), "upgrade refused");
+
+    // One binary frame, masked with a zero key, declaring 1 MiB.
+    let declared: u64 = 1 << 20;
+    let mut header = vec![0x82, 0x80 | 127];
+    header.extend_from_slice(&declared.to_be_bytes());
+    header.extend_from_slice(&[0; 4]);
+    tcp.write_all(&header).await?;
+
+    // Twice the budget, well short of the declared length. Writes may start
+    // failing once the server hangs up.
+    let chunk = vec![0u8; 16 * 1024];
+    let mut sent = 0u64;
+    while sent < 2 * HANDSHAKE_READ_BUDGET {
+        if tcp.write_all(&chunk).await.is_err() {
+            break;
+        }
+        sent += chunk.len() as u64;
+    }
+
+    let mut buf = [0u8; 64];
+    let hung_up = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match tcp.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        hung_up.is_ok(),
+        "the server must drop a peer that sends past the handshake budget"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn connection_to_invalid_address() -> TestResult {
     init_tracing();
