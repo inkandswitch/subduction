@@ -5242,6 +5242,7 @@ version = "0.14.0"
 dependencies = [
  "async-channel",
  "async-lock",
+ "bolero",
  "eyre",
  "future_form",
  "futures",

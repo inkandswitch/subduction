@@ -280,7 +280,8 @@ const POLL_FAILURE_BACKOFF: Duration = Duration::from_secs(1);
 /// raw bytes into the connection's inbound channel.
 ///
 /// Exits (closing the transport) when cancelled, when the server reports
-/// the session is gone (`410`), or after
+/// the session is gone (`410`) or unknown (`404`, after a server restart),
+/// or after
 /// [`MAX_CONSECUTIVE_POLL_FAILURES`] consecutive failures.
 async fn poll_loop<Async: FutureForm, H: HttpClient<Async>>(
     http: H,
@@ -321,6 +322,13 @@ async fn poll_loop<Async: FutureForm, H: HttpClient<Async>>(
                     }
                     410 => {
                         tracing::info!("session closed by server (410 Gone)");
+                        conn.close();
+                        break;
+                    }
+                    404 => {
+                        // The server no longer knows the session (it
+                        // restarted, or evicted it); retrying cannot succeed.
+                        tracing::info!("session unknown to server (404 Not Found)");
                         conn.close();
                         break;
                     }
@@ -558,5 +566,66 @@ mod poll_loop_tests {
             recv.is_err(),
             "transport must be closed after the poll loop gives up"
         );
+    }
+
+    /// An `HttpClient` whose `POST /lp/recv` always answers `status`,
+    /// counting calls.
+    #[derive(Clone)]
+    struct FixedStatusHttp {
+        status: u16,
+        calls: Arc<AtomicU32>,
+    }
+
+    impl HttpClient<Sendable> for FixedStatusHttp {
+        type Error = MockHttpError;
+
+        fn post(
+            &self,
+            _url: &str,
+            _headers: &[(&str, &str)],
+            _body: Vec<u8>,
+        ) -> <Sendable as FutureForm>::Future<'_, Result<HttpResponse, Self::Error>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let status = self.status;
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status,
+                    body: Vec::new(),
+                    headers: Vec::new(),
+                })
+            })
+        }
+    }
+
+    /// A session the server has ended (`410`) or no longer knows (`404`,
+    /// say after a restart) closes the transport on the first answer,
+    /// without retrying.
+    #[tokio::test]
+    async fn poll_loop_closes_at_once_when_the_session_is_gone() {
+        for status in [404, 410] {
+            let conn = HttpLongPollTransport::new(PeerId::new([4u8; 32]));
+            let calls = Arc::new(AtomicU32::new(0));
+            let http = FixedStatusHttp {
+                status,
+                calls: calls.clone(),
+            };
+            let (_cancel_tx, cancel_rx) = async_channel::bounded::<()>(1);
+
+            poll_loop::<Sendable, FixedStatusHttp>(
+                http,
+                "http://example.invalid/lp/recv".into(),
+                SessionId::random(),
+                conn.clone(),
+                cancel_rx,
+            )
+            .await;
+
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{status}: no retry");
+            let recv = <HttpLongPollTransport as subduction_core::transport::Transport<
+                Sendable,
+            >>::recv_bytes(&conn)
+            .await;
+            assert!(recv.is_err(), "{status}: transport closed");
+        }
     }
 }
