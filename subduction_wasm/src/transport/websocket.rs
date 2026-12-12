@@ -2,7 +2,7 @@
 //! using core witnesses; there are no JS authenticated-transport/value classes.
 use crate::transport::OnDisconnect;
 use alloc::{rc::Rc, string::ToString, vec::Vec};
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use future_form::Local;
 use futures::{FutureExt, channel::oneshot, future::LocalBoxFuture};
 use subduction_core::transport::Transport;
@@ -10,13 +10,31 @@ use thiserror::Error;
 use wasm_bindgen::{JsCast, closure::Closure, prelude::*};
 use web_sys::{BinaryType, Event, MessageEvent, Url, WebSocket, js_sys};
 
+/// Byte budget for frames received but not yet consumed.
+///
+/// The `WebSocket` API cannot apply backpressure: browsers and undici read and
+/// buffer without limit underneath `onmessage`, and undici dispatches every
+/// frame of one TCP read synchronously, before any microtask (and so any
+/// consumer) can run. A frame-count bound turns ordinary bursts of small
+/// frames into self-inflicted disconnects, so the bound is on bytes, and only
+/// stops a stalled consumer from accumulating forever. It must exceed the
+/// largest single message a peer may send (the CLI defaults to 50 MiB).
+///
+/// Queued frames stay in the JS heap as `ArrayBuffer`s and are copied into
+/// Wasm memory only when consumed, since Wasm linear memory never shrinks.
+const MAX_INBOUND_BUFFERED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// RFC 6455 "policy violation", sent when the inbound budget is exceeded.
+const CLOSE_INBOUND_OVERFLOW: u16 = 1008;
+
 /// Private driver holding the socket, buffers, and owned event callbacks.
 #[wasm_bindgen(js_name = SubductionWebSocket, private, skip_typescript)]
 #[derive(Debug, Clone)]
 pub struct WasmWebSocket {
     socket: WebSocket,
-    inbound_reader: async_channel::Receiver<Vec<u8>>,
-    inbound_closer: Rc<async_channel::Sender<Vec<u8>>>,
+    inbound_reader: async_channel::Receiver<js_sys::ArrayBuffer>,
+    inbound_closer: Rc<async_channel::Sender<js_sys::ArrayBuffer>>,
+    inbound_buffered: Rc<Cell<u64>>,
     on_disconnect: OnDisconnect,
     callbacks: Rc<SocketCallbacks>,
 }
@@ -59,20 +77,40 @@ impl WasmWebSocket {
         Ok(Self::from_open_socket(Self::wait_for_open(ws).await?))
     }
     fn from_open_socket(ws: WebSocket) -> Self {
-        let (inbound_writer, inbound_reader) = async_channel::bounded::<Vec<u8>>(64);
+        Self::with_inbound_budget(ws, MAX_INBOUND_BUFFERED_BYTES)
+    }
+    fn with_inbound_budget(ws: WebSocket, budget: u64) -> Self {
+        let (inbound_writer, inbound_reader) = async_channel::unbounded::<js_sys::ArrayBuffer>();
         let inbound_writer = Rc::new(inbound_writer);
+        let inbound_buffered = Rc::new(Cell::new(0_u64));
         let on_disconnect = OnDisconnect::default();
         let msg_writer = inbound_writer.clone();
+        let msg_buffered = inbound_buffered.clone();
         let overflow_socket = ws.clone();
         let onmessage = Closure::<dyn FnMut(_)>::new(move |event: MessageEvent| {
             if let Ok(buf) = event.data().dyn_into::<js_sys::ArrayBuffer>() {
-                let bytes = js_sys::Uint8Array::new(&buf).to_vec();
-                // Browser callbacks cannot await backpressure. Disconnect on
-                // overflow rather than silently losing frames or spawning tasks.
-                if msg_writer.try_send(bytes).is_err() {
-                    msg_writer.close();
-                    drop(overflow_socket.close());
+                if msg_writer.is_closed() {
+                    return;
                 }
+                let buffered = msg_buffered.get() + u64::from(buf.byte_length());
+                if buffered > budget {
+                    tracing::warn!(
+                        buffered,
+                        budget,
+                        "WebSocket inbound buffer overflow; closing connection"
+                    );
+                    msg_writer.close();
+                    if let Err(e) = overflow_socket.close_with_code_and_reason(
+                        CLOSE_INBOUND_OVERFLOW,
+                        "inbound buffer overflow",
+                    ) {
+                        tracing::debug!("WebSocket::close() failed: {e:?}");
+                    }
+                    return;
+                }
+                msg_buffered.set(buffered);
+                // Unbounded and open (checked above), so this cannot fail.
+                drop(msg_writer.try_send(buf));
             } else {
                 tracing::error!(
                     "unexpected message event (not ArrayBuffer): {:?}",
@@ -98,6 +136,7 @@ impl WasmWebSocket {
             socket: ws,
             inbound_reader,
             inbound_closer: inbound_writer,
+            inbound_buffered,
             on_disconnect,
             callbacks,
         }
@@ -140,6 +179,19 @@ impl WasmWebSocket {
         drop(onerror);
         Ok(ws)
     }
+    async fn recv_buffer(&self) -> Result<js_sys::ArrayBuffer, ReadFromClosedChannel> {
+        let buf = self
+            .inbound_reader
+            .recv()
+            .await
+            .map_err(|_| ReadFromClosedChannel)?;
+        self.inbound_buffered.set(
+            self.inbound_buffered
+                .get()
+                .saturating_sub(u64::from(buf.byte_length())),
+        );
+        Ok(buf)
+    }
 }
 #[wasm_bindgen(js_class = SubductionWebSocket)]
 impl WasmWebSocket {
@@ -156,8 +208,8 @@ impl WasmWebSocket {
     /// Returns an error when the channel closes.
     #[wasm_bindgen(js_name = recvBytes)]
     pub async fn recv_bytes(&self) -> Result<js_sys::Uint8Array, ReadFromClosedChannel> {
-        let bytes = Transport::<Local>::recv_bytes(self).await?;
-        Ok(js_sys::Uint8Array::from(bytes.as_slice()))
+        let buf = self.recv_buffer().await?;
+        Ok(js_sys::Uint8Array::new(&buf))
     }
     /// Disconnect and notify the runtime observer.
     #[wasm_bindgen(js_name = disconnect)]
@@ -195,10 +247,8 @@ impl Transport<Local> for WasmWebSocket {
     }
     fn recv_bytes(&self) -> LocalBoxFuture<'_, Result<Vec<u8>, Self::RecvError>> {
         async {
-            self.inbound_reader
-                .recv()
-                .await
-                .map_err(|_| ReadFromClosedChannel)
+            let buf = self.recv_buffer().await?;
+            Ok(js_sys::Uint8Array::new(&buf).to_vec())
         }
         .boxed_local()
     }
@@ -216,6 +266,9 @@ impl Transport<Local> for WasmWebSocket {
         .boxed_local()
     }
 }
+#[cfg(all(test, target_arch = "wasm32"))]
+mod tests;
+
 /// Socket send failure.
 #[derive(Debug, Error)]
 pub enum SendError {
