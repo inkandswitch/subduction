@@ -49,6 +49,7 @@ features = [
   "AbortController",
   "AbortSignal",
   "BinaryType",
+  "CloseEvent",
   "Crypto",
   "CryptoKey",
   "DomException",
