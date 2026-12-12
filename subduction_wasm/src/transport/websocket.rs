@@ -24,8 +24,18 @@ use web_sys::{BinaryType, CloseEvent, Event, MessageEvent, Url, WebSocket, js_sy
 /// Wasm memory only when consumed, since Wasm linear memory never shrinks.
 const MAX_INBOUND_BUFFERED_BYTES: u64 = 256 * 1024 * 1024;
 
-/// RFC 6455 "policy violation", sent when the inbound budget is exceeded.
-const CLOSE_INBOUND_OVERFLOW: u16 = 1008;
+/// Fixed cost charged per queued frame on top of its payload, so a flood of
+/// empty or tiny frames (each still a JS object, a heap slot, and a queue
+/// entry) cannot grow the queue without bound.
+const FRAME_OVERHEAD_BYTES: u64 = 64;
+
+/// Close code sent when the inbound budget is exceeded. Private-use range,
+/// since the `WebSocket` API rejects client-sent codes other than 1000 and
+/// 3000–4999; chosen to echo RFC 6455's 1008 "policy violation".
+const CLOSE_INBOUND_OVERFLOW: u16 = 4008;
+
+/// Clean closes with these codes are routine (normal, going away, no status).
+const ROUTINE_CLOSE_CODES: [u16; 3] = [1000, 1001, 1005];
 
 /// Private driver holding the socket, buffers, and owned event callbacks.
 #[wasm_bindgen(js_name = SubductionWebSocket, private, skip_typescript)]
@@ -92,7 +102,7 @@ impl WasmWebSocket {
                 if msg_writer.is_closed() {
                     return;
                 }
-                let buffered = msg_buffered.get() + u64::from(buf.byte_length());
+                let buffered = msg_buffered.get() + frame_cost(&buf);
                 if buffered > budget {
                     tracing::warn!(
                         buffered,
@@ -104,7 +114,10 @@ impl WasmWebSocket {
                         CLOSE_INBOUND_OVERFLOW,
                         "inbound buffer overflow",
                     ) {
-                        tracing::debug!("WebSocket::close() failed: {e:?}");
+                        tracing::error!("WebSocket close with code failed, closing without: {e:?}");
+                        if let Err(e) = overflow_socket.close() {
+                            tracing::debug!("WebSocket::close() failed: {e:?}");
+                        }
                     }
                     return;
                 }
@@ -122,7 +135,7 @@ impl WasmWebSocket {
         let close_callback = on_disconnect.clone();
         let onclose = Closure::<dyn FnMut(_)>::new(move |event: CloseEvent| {
             let (code, reason) = (event.code(), event.reason());
-            if event.was_clean() && code == 1000 {
+            if event.was_clean() && ROUTINE_CLOSE_CODES.contains(&code) {
                 tracing::debug!(code, reason, "WebSocket closed by peer");
             } else {
                 tracing::warn!(code, reason, clean = event.was_clean(), "WebSocket closed");
@@ -191,11 +204,8 @@ impl WasmWebSocket {
             .recv()
             .await
             .map_err(|_| ReadFromClosedChannel)?;
-        self.inbound_buffered.set(
-            self.inbound_buffered
-                .get()
-                .saturating_sub(u64::from(buf.byte_length())),
-        );
+        self.inbound_buffered
+            .set(self.inbound_buffered.get().saturating_sub(frame_cost(&buf)));
         Ok(buf)
     }
 }
@@ -272,9 +282,6 @@ impl Transport<Local> for WasmWebSocket {
         .boxed_local()
     }
 }
-#[cfg(all(test, target_arch = "wasm32"))]
-mod tests;
-
 /// Socket send failure.
 #[derive(Debug, Error)]
 pub enum SendError {
@@ -332,3 +339,11 @@ impl From<WasmSendError> for JsValue {
         error.into()
     }
 }
+
+/// Budget charged for one queued frame.
+fn frame_cost(buf: &js_sys::ArrayBuffer) -> u64 {
+    u64::from(buf.byte_length()) + FRAME_OVERHEAD_BYTES
+}
+
+#[cfg(all(test, target_arch = "wasm32"))]
+mod tests;

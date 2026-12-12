@@ -147,10 +147,41 @@ impl From<JsTransportError> for JsValue {
         error.into()
     }
 }
-/// Render a rejection as `name: message` when it is an `Error`, else via `Debug`.
+
+/// Render a rejection as `name: message` when it is an `Error` with string
+/// fields, else via `Debug`. Never throws, even for a malformed `Error`.
 fn describe_js_error(value: &JsValue) -> String {
-    value.dyn_ref::<js_sys::Error>().map_or_else(
-        || format!("{value:?}"),
-        |e| format!("{}: {}", String::from(e.name()), String::from(e.message())),
-    )
+    value
+        .dyn_ref::<js_sys::Error>()
+        .and_then(|e| Some((e.name().as_string()?, e.message().as_string()?)))
+        .map_or_else(
+            || format!("{value:?}"),
+            |(name, message)| format!("{name}: {message}"),
+        )
+}
+
+#[cfg(all(test, target_arch = "wasm32"))]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn display_includes_error_name_and_message() {
+        let error = js_sys::Error::new("Attempted to read from closed channel");
+        error.set_name("ReadFromClosedChannel");
+        assert_eq!(
+            JsTransportError::Recv(error.into()).to_string(),
+            "Recv error: ReadFromClosedChannel: Attempted to read from closed channel"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn display_does_not_throw_for_non_string_error_fields() {
+        let error = js_sys::Error::new("boom");
+        js_sys::Reflect::set(&error, &"message".into(), &JsValue::from(5))
+            .expect("plain property set on a fresh Error");
+        let shown = JsTransportError::Send(error.into()).to_string();
+        assert!(shown.starts_with("Send error: "), "{shown}");
+    }
 }
