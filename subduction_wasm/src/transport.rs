@@ -148,16 +148,28 @@ impl From<JsTransportError> for JsValue {
     }
 }
 
-/// Render a rejection as `name: message` when it is an `Error` with string
-/// fields, else via `Debug`. Never throws, even for a malformed `Error`.
+/// Render a rejection as `name: message`, for any error-like object
+/// (including `Error`s from another realm, which fail `instanceof`).
+///
+/// Never throws: fields are read with `Reflect` and kept only if they are
+/// strings. `Debug` is used only for values that are not `Error`s, because
+/// wasm-bindgen's `Debug` for an `Error` interpolates `name` and `message`
+/// and throws when either is a `Symbol` or a throwing getter.
 fn describe_js_error(value: &JsValue) -> String {
-    value
-        .dyn_ref::<js_sys::Error>()
-        .and_then(|e| Some((e.name().as_string()?, e.message().as_string()?)))
-        .map_or_else(
-            || format!("{value:?}"),
-            |(name, message)| format!("{name}: {message}"),
-        )
+    let field = |key: &str| {
+        js_sys::Reflect::get(value, &JsValue::from_str(key))
+            .ok()
+            .and_then(|v| v.as_string())
+    };
+    match (field("name"), field("message")) {
+        (Some(name), Some(message)) => format!("{name}: {message}"),
+        (name, message) if value.is_instance_of::<js_sys::Error>() => format!(
+            "{}: {}",
+            name.as_deref().unwrap_or("Error"),
+            message.as_deref().unwrap_or("<unreadable message>")
+        ),
+        _ => format!("{value:?}"),
+    }
 }
 
 #[cfg(all(test, target_arch = "wasm32"))]
@@ -165,6 +177,10 @@ fn describe_js_error(value: &JsValue) -> String {
 mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    fn set(target: &JsValue, key: &str, value: &JsValue) {
+        js_sys::Reflect::set(target, &key.into(), value).expect("plain property set");
+    }
 
     #[wasm_bindgen_test]
     fn display_includes_error_name_and_message() {
@@ -177,11 +193,39 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
-    fn display_does_not_throw_for_non_string_error_fields() {
+    fn display_reads_error_like_objects() {
+        let error = js_sys::Object::new();
+        set(&error, "name", &"AbortError".into());
+        set(&error, "message", &"aborted".into());
+        assert_eq!(
+            JsTransportError::Recv(error.into()).to_string(),
+            "Recv error: AbortError: aborted"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn display_tolerates_non_string_message() {
         let error = js_sys::Error::new("boom");
-        js_sys::Reflect::set(&error, &"message".into(), &JsValue::from(5))
-            .expect("plain property set on a fresh Error");
-        let shown = JsTransportError::Send(error.into()).to_string();
-        assert!(shown.starts_with("Send error: "), "{shown}");
+        set(&error, "message", &JsValue::from(5));
+        assert_eq!(
+            JsTransportError::Send(error.into()).to_string(),
+            "Send error: Error: <unreadable message>"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn display_tolerates_symbol_name() {
+        let error = js_sys::Error::new("boom");
+        set(&error, "name", &js_sys::Symbol::for_("weird").into());
+        assert_eq!(
+            JsTransportError::Send(error.into()).to_string(),
+            "Send error: Error: boom"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn display_falls_back_to_debug_for_non_errors() {
+        let shown = JsTransportError::Disconnect("gone".into()).to_string();
+        assert!(shown.contains("gone"), "{shown}");
     }
 }

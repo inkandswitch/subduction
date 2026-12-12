@@ -89,6 +89,7 @@ impl WasmWebSocket {
     fn from_open_socket(ws: WebSocket) -> Self {
         Self::with_inbound_budget(ws, MAX_INBOUND_BUFFERED_BYTES)
     }
+
     fn with_inbound_budget(ws: WebSocket, budget: u64) -> Self {
         let (inbound_writer, inbound_reader) = async_channel::unbounded::<js_sys::ArrayBuffer>();
         let inbound_writer = Rc::new(inbound_writer);
@@ -136,7 +137,7 @@ impl WasmWebSocket {
         let onclose = Closure::<dyn FnMut(_)>::new(move |event: CloseEvent| {
             let (code, reason) = (event.code(), event.reason());
             if event.was_clean() && ROUTINE_CLOSE_CODES.contains(&code) {
-                tracing::debug!(code, reason, "WebSocket closed by peer");
+                tracing::debug!(code, reason, "WebSocket closed");
             } else {
                 tracing::warn!(code, reason, clean = event.was_clean(), "WebSocket closed");
             }
@@ -160,6 +161,7 @@ impl WasmWebSocket {
             callbacks,
         }
     }
+
     async fn wait_for_open(
         ws: WebSocket,
     ) -> Result<WebSocket, WebSocketAuthenticatedTransportError> {
@@ -198,6 +200,7 @@ impl WasmWebSocket {
         drop(onerror);
         Ok(ws)
     }
+
     async fn recv_buffer(&self) -> Result<js_sys::ArrayBuffer, ReadFromClosedChannel> {
         let buf = self
             .inbound_reader
