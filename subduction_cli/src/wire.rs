@@ -11,7 +11,7 @@ use sedimentree_core::{
     codec::{
         decode::Decode,
         encode::Encode,
-        error::{DecodeError, InvalidSchema},
+        error::{DecodeError, UnknownSchema},
     },
     id::SedimentreeId,
 };
@@ -126,9 +126,9 @@ impl Decode for CliWireMessage {
             }
             EPHEMERAL_SCHEMA => EphemeralMessage::try_decode(buf).map(CliWireMessage::Ephemeral),
             KEYHIVE_SCHEMA => KeyhiveMessage::try_decode(buf).map(CliWireMessage::Keyhive),
-            _ => Err(InvalidSchema {
-                expected: MESSAGE_SCHEMA,
+            _ => Err(UnknownSchema {
                 got: schema,
+                accepted: &[MESSAGE_SCHEMA, EPHEMERAL_SCHEMA, KEYHIVE_SCHEMA],
             }
             .into()),
         }
@@ -225,5 +225,25 @@ mod tests {
             assert_eq!(decoded, msg);
             Ok(())
         }
+    }
+
+    /// The frame from the Patchwork outage: a Keyhive frame in the pre-`SUK\x01`
+    /// envelope. The error names what arrived and every schema this wire
+    /// type reads, not just `SUM`.
+    #[test]
+    fn an_unknown_schema_names_what_arrived_and_what_is_accepted() {
+        let expected = DecodeError::UnknownSchema(UnknownSchema {
+            got: *b"SUK\x00",
+            accepted: &[MESSAGE_SCHEMA, EPHEMERAL_SCHEMA, KEYHIVE_SCHEMA],
+        });
+
+        assert_eq!(
+            CliWireMessage::try_decode(b"SUK\x00\x00\x00\x00\x08"),
+            Err(expected)
+        );
+        assert_eq!(
+            expected.to_string(),
+            r"unknown schema SUK\x00: accepts SUM\x00, SUE\x00, SUK\x01"
+        );
     }
 }

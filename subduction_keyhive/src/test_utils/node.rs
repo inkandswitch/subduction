@@ -29,7 +29,7 @@ use sedimentree_core::{
     codec::{
         decode::Decode,
         encode::Encode,
-        error::{DecodeError, InvalidSchema},
+        error::{DecodeError, UnknownSchema},
     },
     depth::CountLeadingZeroBytes,
     id::SedimentreeId,
@@ -459,9 +459,9 @@ impl Decode for NodeMessage {
         match schema {
             MESSAGE_SCHEMA => SyncMessage::try_decode(buf).map(|m| Self::Sync(Box::new(m))),
             KEYHIVE_SCHEMA => KeyhiveMessage::try_decode(buf).map(Self::Keyhive),
-            _ => Err(InvalidSchema {
-                expected: MESSAGE_SCHEMA,
+            _ => Err(UnknownSchema {
                 got: schema,
+                accepted: &[MESSAGE_SCHEMA, KEYHIVE_SCHEMA],
             }
             .into()),
         }
