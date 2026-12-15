@@ -306,9 +306,9 @@ async fn disconnect_callback_can_reenter_close() {
 }
 
 #[wasm_bindgen_test]
-async fn decode_failure_uses_async_disconnect_and_close_tracks_its_result() {
+async fn undecodable_run_uses_async_disconnect_and_close_tracks_its_result() {
     use future_form::Local;
-    use subduction_core::transport::Transport;
+    use subduction_core::transport::{Transport, message::MAX_CONSECUTIVE_UNDECODABLE};
     for fail in [false, true] {
         let a = node(1, &storage(), None);
         let b = node(2, &storage(), None);
@@ -322,9 +322,12 @@ async fn decode_failure_uses_async_disconnect_and_close_tracks_its_result() {
         );
         connected.unwrap();
         accepted.unwrap();
-        Transport::<Local>::send_bytes(&tb, &[0xff, 0xff, 0xff])
-            .await
-            .unwrap();
+        // One undecodable frame is skipped; a full run ends the connection.
+        for _ in 0..MAX_CONSECUTIVE_UNDECODABLE {
+            Transport::<Local>::send_bytes(&tb, &[0xff, 0xff, 0xff])
+                .await
+                .unwrap();
+        }
         JsTimeout
             .timeout(
                 core::time::Duration::from_secs(3),
