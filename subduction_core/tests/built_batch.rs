@@ -1,9 +1,9 @@
-//! Tests for `add_built_batch` and `store_built_batch`.
+//! Tests for adding batches of prebuilt records.
 //!
 //! Coverage:
 //! - empty input is a true no-op (no sedimentree row, no panics)
 //! - happy path with mixed commits + fragments stores everything
-//! - blob-mismatch is rejected as `WriteError::Io(IoError::BlobMismatch(_))`
+//! - blob-mismatch is rejected as `AddError::BlobMismatch(_)`
 
 #![allow(clippy::expect_used, reason = "bounded test fixtures")]
 
@@ -17,7 +17,7 @@ use sedimentree_core::{
 };
 use subduction_core::{
     connection::test_utils::new_test_subduction,
-    subduction::error::{IoError, WriteError},
+    subduction::{AddError, AddOptions, Batch},
     timeout::call::CallTimeout,
 };
 use testresult::TestResult;
@@ -56,7 +56,8 @@ async fn store_built_batch_empty_is_noop() -> TestResult {
     let (sd, _listener, _manager) = new_test_subduction();
     let sed_id = SedimentreeId::new([1u8; 32]);
 
-    sd.store_built_batch(sed_id, Vec::new(), Vec::new()).await?;
+    sd.add(sed_id, Batch::default(), AddOptions::default())
+        .await?;
 
     assert!(
         sd.get_commits(sed_id).await.is_none(),
@@ -72,7 +73,9 @@ async fn add_built_batch_empty_is_noop_no_broadcast() -> TestResult {
     let sed_id = SedimentreeId::new([2u8; 32]);
 
     // No connected peers, no work to do — should be a clean no-op.
-    sd.add_built_batch(sed_id, Vec::new(), Vec::new(), CallTimeout::Default)
+    sd.add(sed_id, Batch::default(), AddOptions::default())
+        .await?;
+    sd.sync_with_all_peers(sed_id, true, CallTimeout::Default)
         .await?;
 
     assert!(
@@ -94,7 +97,12 @@ async fn store_built_batch_stores_commits_and_fragments() -> TestResult {
         .map(|i| make_fragment(sed_id, i + 200, i + 220, i + 240))
         .collect();
 
-    sd.store_built_batch(sed_id, commits, fragments).await?;
+    sd.add(
+        sed_id,
+        Batch::new(commits, fragments),
+        AddOptions::default(),
+    )
+    .await?;
 
     let stored_commits = sd.get_commits(sed_id).await;
     assert_eq!(
@@ -131,11 +139,11 @@ async fn store_built_batch_rejects_mismatched_commit_blob() -> TestResult {
     let actual = make_blob(0xBB); // different bytes -> different digest
 
     let result = sd
-        .store_built_batch(sed_id, vec![(commit, actual)], Vec::new())
+        .add(sed_id, (commit, actual), AddOptions::default())
         .await;
 
     assert!(
-        matches!(result, Err(WriteError::Io(IoError::BlobMismatch(_)))),
+        matches!(result, Err(AddError::BlobMismatch(_))),
         "mismatched blob should produce BlobMismatch, got: {result:?}"
     );
 
@@ -161,11 +169,11 @@ async fn store_built_batch_rejects_mismatched_fragment_blob() -> TestResult {
     let actual = make_blob(0xDD);
 
     let result = sd
-        .store_built_batch(sed_id, Vec::new(), vec![(fragment, actual)])
+        .add(sed_id, (fragment, actual), AddOptions::default())
         .await;
 
     assert!(
-        matches!(result, Err(WriteError::Io(IoError::BlobMismatch(_)))),
+        matches!(result, Err(AddError::BlobMismatch(_))),
         "mismatched blob should produce BlobMismatch, got: {result:?}"
     );
 

@@ -17,6 +17,10 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
+use subduction_core::{
+    subduction::{AddOptions, WriteSync},
+    test_utils::commit_record,
+};
 
 use future_form::Sendable;
 use iroh::endpoint::presets;
@@ -41,6 +45,10 @@ use subduction_crypto::signer::memory::MemorySigner;
 use subduction_iroh::transport::IrohTransport;
 use subduction_websocket::timeout::FuturesTimerTimeout;
 use testresult::TestResult;
+
+const FORWARD: AddOptions = AddOptions {
+    sync: WriteSync::Forward,
+};
 
 const REQUEST_TIMEOUT: CallTimeout = CallTimeout::TimeoutMillis(5_000);
 const HANDSHAKE_MAX_DRIFT: Duration = Duration::from_secs(60);
@@ -359,7 +367,11 @@ async fn client_to_server_sync() -> TestResult {
     let sed_id = SedimentreeId::new([42u8; 32]);
     client
         .subduction
-        .add_commit(sed_id, random_commit_id(), BTreeSet::new(), random_blob(64))
+        .add(
+            sed_id,
+            commit_record(sed_id, random_commit_id(), BTreeSet::new(), random_blob(64)),
+            FORWARD,
+        )
         .await?;
 
     let (had_success, _stats, call_errs, io_errs) = client
@@ -394,7 +406,11 @@ async fn bidirectional_sync() -> TestResult {
     let sed_id = SedimentreeId::new([99u8; 32]);
     client
         .subduction
-        .add_commit(sed_id, random_commit_id(), BTreeSet::new(), random_blob(64))
+        .add(
+            sed_id,
+            commit_record(sed_id, random_commit_id(), BTreeSet::new(), random_blob(64)),
+            FORWARD,
+        )
         .await?;
 
     // Client syncs to server
@@ -411,7 +427,11 @@ async fn bidirectional_sync() -> TestResult {
     // Server adds more data to the same sedimentree
     server
         .subduction
-        .add_commit(sed_id, random_commit_id(), BTreeSet::new(), random_blob(64))
+        .add(
+            sed_id,
+            commit_record(sed_id, random_commit_id(), BTreeSet::new(), random_blob(64)),
+            FORWARD,
+        )
         .await?;
 
     // Client syncs again (should pull server's new data)
@@ -473,11 +493,19 @@ async fn multiple_concurrent_clients() -> TestResult {
     let sed_id = SedimentreeId::new([77u8; 32]);
     client_a
         .subduction
-        .add_commit(sed_id, random_commit_id(), BTreeSet::new(), random_blob(64))
+        .add(
+            sed_id,
+            commit_record(sed_id, random_commit_id(), BTreeSet::new(), random_blob(64)),
+            FORWARD,
+        )
         .await?;
     client_b
         .subduction
-        .add_commit(sed_id, random_commit_id(), BTreeSet::new(), random_blob(64))
+        .add(
+            sed_id,
+            commit_record(sed_id, random_commit_id(), BTreeSet::new(), random_blob(64)),
+            FORWARD,
+        )
         .await?;
 
     let (ok_a, _, errs_a, io_a) = client_a
@@ -524,7 +552,11 @@ async fn server_to_client_sync() -> TestResult {
     let blob = Blob::new(b"hello from server".to_vec());
     server
         .subduction
-        .add_commit(sed_id, random_commit_id(), BTreeSet::new(), blob)
+        .add(
+            sed_id,
+            commit_record(sed_id, random_commit_id(), BTreeSet::new(), blob),
+            FORWARD,
+        )
         .await?;
 
     // sync_all (not full_sync) because the client doesn't know this tree yet
@@ -577,7 +609,11 @@ async fn large_message_handling() -> TestResult {
 
     client
         .subduction
-        .add_commit(sed_id, random_commit_id(), BTreeSet::new(), blob)
+        .add(
+            sed_id,
+            commit_record(sed_id, random_commit_id(), BTreeSet::new(), blob),
+            FORWARD,
+        )
         .await?;
 
     let (had_success, _stats, call_errs, io_errs) = client
@@ -631,7 +667,11 @@ async fn multiple_commits_all_delivered() -> TestResult {
         data.push(i);
         client
             .subduction
-            .add_commit(sed_id, random_commit_id(), BTreeSet::new(), Blob::new(data))
+            .add(
+                sed_id,
+                commit_record(sed_id, random_commit_id(), BTreeSet::new(), Blob::new(data)),
+                FORWARD,
+            )
             .await?;
     }
 
@@ -672,11 +712,15 @@ async fn disconnect_and_reconnect() -> TestResult {
     let sed_id = SedimentreeId::new([80u8; 32]);
     client1
         .subduction
-        .add_commit(
+        .add(
             sed_id,
-            random_commit_id(),
-            BTreeSet::new(),
-            Blob::new(b"before-disconnect".to_vec()),
+            commit_record(
+                sed_id,
+                random_commit_id(),
+                BTreeSet::new(),
+                Blob::new(b"before-disconnect".to_vec()),
+            ),
+            FORWARD,
         )
         .await?;
 
@@ -700,11 +744,15 @@ async fn disconnect_and_reconnect() -> TestResult {
     // Server adds a commit while client is disconnected
     server
         .subduction
-        .add_commit(
+        .add(
             sed_id,
-            random_commit_id(),
-            BTreeSet::new(),
-            Blob::new(b"while-disconnected".to_vec()),
+            commit_record(
+                sed_id,
+                random_commit_id(),
+                BTreeSet::new(),
+                Blob::new(b"while-disconnected".to_vec()),
+            ),
+            FORWARD,
         )
         .await?;
 
@@ -766,11 +814,15 @@ async fn discovery_mode_handshake() -> TestResult {
     let sed_id = SedimentreeId::new([88u8; 32]);
     client
         .subduction
-        .add_commit(
+        .add(
             sed_id,
-            random_commit_id(),
-            BTreeSet::new(),
-            Blob::new(b"discover-mode-data".to_vec()),
+            commit_record(
+                sed_id,
+                random_commit_id(),
+                BTreeSet::new(),
+                Blob::new(b"discover-mode-data".to_vec()),
+            ),
+            FORWARD,
         )
         .await?;
 
@@ -841,7 +893,11 @@ async fn multiple_concurrent_clients_full_convergence() -> TestResult {
     // Server adds an initial commit
     server
         .subduction
-        .add_commit(sed_id, random_commit_id(), BTreeSet::new(), random_blob(64))
+        .add(
+            sed_id,
+            commit_record(sed_id, random_commit_id(), BTreeSet::new(), random_blob(64)),
+            FORWARD,
+        )
         .await?;
 
     let num_clients = 3;
@@ -874,7 +930,11 @@ async fn multiple_concurrent_clients_full_convergence() -> TestResult {
         data.push(u8::try_from(i).expect("< 256 clients"));
         client
             .subduction
-            .add_commit(sed_id, random_commit_id(), BTreeSet::new(), Blob::new(data))
+            .add(
+                sed_id,
+                commit_record(sed_id, random_commit_id(), BTreeSet::new(), Blob::new(data)),
+                FORWARD,
+            )
             .await?;
     }
 
@@ -946,7 +1006,11 @@ async fn bidirectional_sync_multiple_commits() -> TestResult {
         data.push(i);
         server
             .subduction
-            .add_commit(sed_id, random_commit_id(), BTreeSet::new(), Blob::new(data))
+            .add(
+                sed_id,
+                commit_record(sed_id, random_commit_id(), BTreeSet::new(), Blob::new(data)),
+                FORWARD,
+            )
             .await?;
     }
 
@@ -956,7 +1020,11 @@ async fn bidirectional_sync_multiple_commits() -> TestResult {
         data.push(i);
         client
             .subduction
-            .add_commit(sed_id, random_commit_id(), BTreeSet::new(), Blob::new(data))
+            .add(
+                sed_id,
+                commit_record(sed_id, random_commit_id(), BTreeSet::new(), Blob::new(data)),
+                FORWARD,
+            )
             .await?;
     }
 

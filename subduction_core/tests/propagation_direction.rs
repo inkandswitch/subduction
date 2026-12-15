@@ -21,6 +21,10 @@ use std::{
     },
     time::Duration,
 };
+use subduction_core::{
+    subduction::AddOptions,
+    test_utils::{commit_record, fragment_record},
+};
 
 use future_form::Sendable;
 use sedimentree_core::{blob::BlobMeta, id::SedimentreeId, loose_commit::LooseCommit};
@@ -216,8 +220,12 @@ async fn client_does_not_receive_documents_it_never_asked_for() -> TestResult {
 
     // B: the automerge-repo write path — store, then subscribing sync.
     let x = SedimentreeId::new([7u8; 32]);
-    b.store_commit(x, make_head(1), BTreeSet::new(), make_blob(1))
-        .await?;
+    b.add(
+        x,
+        commit_record(x, make_head(1), BTreeSet::new(), make_blob(1)),
+        AddOptions::default(),
+    )
+    .await?;
     b.sync_with_all_peers(x, true, SYNC_TIMEOUT).await?;
     assert!(
         wait_until(|| has(&s, x)).await,
@@ -244,8 +252,12 @@ async fn client_does_not_receive_documents_it_never_asked_for() -> TestResult {
     );
 
     // Later edits must not leak either.
-    b.store_commit(x, make_head(2), BTreeSet::new(), make_blob(2))
-        .await?;
+    b.add(
+        x,
+        commit_record(x, make_head(2), BTreeSet::new(), make_blob(2)),
+        AddOptions::default(),
+    )
+    .await?;
     b.sync_with_all_peers(x, true, SYNC_TIMEOUT).await?;
     assert!(
         wait_until(|| async { s.get_commits(x).await.map(|c| c.len()) == Some(2) }).await,
@@ -284,8 +296,12 @@ async fn relay_forwards_data_it_pulled_from_upstream() -> TestResult {
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     let x = SedimentreeId::new([8u8; 32]);
-    b.store_commit(x, make_head(1), BTreeSet::new(), make_blob(1))
-        .await?;
+    b.add(
+        x,
+        commit_record(x, make_head(1), BTreeSet::new(), make_blob(1)),
+        AddOptions::default(),
+    )
+    .await?;
 
     // The initial response must include X, not complete empty and push later.
     let (success, _, _) = a.sync_with_peer(&r_peer, x, true, SYNC_TIMEOUT).await?;
@@ -313,8 +329,12 @@ async fn duplicate_items_in_a_response_are_pushed_once() -> TestResult {
 
     // Keep this a push-path test: a locally present tree is answered before
     // background propagation, so B is subscribed when U's data arrives.
-    hub.store_commit(x, make_head(2), BTreeSet::new(), make_blob(2))
-        .await?;
+    hub.add(
+        x,
+        commit_record(x, make_head(2), BTreeSet::new(), make_blob(2)),
+        AddOptions::default(),
+    )
+    .await?;
 
     // U answers the hub's propagated request with commit C, listed twice.
     let blob = make_blob(1);
@@ -384,12 +404,16 @@ async fn relay_forwards_fragments_it_pulled_from_upstream() -> TestResult {
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     let x = SedimentreeId::new([11u8; 32]);
-    b.store_fragment(
+    b.add(
         x,
-        make_head(1),
-        BTreeSet::from([make_head(200)]),
-        &[],
-        make_blob(1),
+        fragment_record(
+            x,
+            make_head(1),
+            BTreeSet::from([make_head(200)]),
+            &[],
+            make_blob(1),
+        ),
+        AddOptions::default(),
     )
     .await?;
 
@@ -417,8 +441,12 @@ async fn already_known_items_are_not_re_pushed() -> TestResult {
     let b = attach_mock(&hub, b_peer, Direction::Accepted).await;
     let up = attach_mock(&hub, up_peer, Direction::Dialed).await;
     let x = SedimentreeId::new([12u8; 32]);
-    hub.store_commit(x, make_head(2), BTreeSet::new(), make_blob(2))
-        .await?;
+    hub.add(
+        x,
+        commit_record(x, make_head(2), BTreeSet::new(), make_blob(2)),
+        AddOptions::default(),
+    )
+    .await?;
 
     let blob = make_blob(1);
     let commit = LooseCommit::new(x, make_head(1), BTreeSet::new(), BlobMeta::new(&blob))

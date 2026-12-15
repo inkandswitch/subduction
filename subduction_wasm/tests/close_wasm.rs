@@ -6,7 +6,10 @@
 use futures::{FutureExt, future::poll_fn};
 use js_sys::{Object, Reflect};
 use sedimentree_core::{blob::Blob, id::SedimentreeId, loose_commit::id::CommitId};
-use subduction_core::timeout::Timeout;
+use subduction_core::{
+    subduction::{AddOptions, Batch},
+    timeout::Timeout,
+};
 use subduction_wasm::{
     memory_signer::JsMemorySigner,
     signer::JsSigner,
@@ -364,7 +367,11 @@ async fn close_before_background_start_is_idempotent_and_rejects_new_work() {
     assert_eq!(
         name(
             &node
-                .store_built_batch(&SedimentreeId::new([1; 32]), vec![], vec![])
+                .add(
+                    SedimentreeId::new([1; 32]),
+                    Batch::default(),
+                    AddOptions::default()
+                )
                 .await
                 .unwrap_err()
         ),
@@ -426,7 +433,22 @@ async fn close_does_not_rollback_an_already_started_storage_write() {
     let id = SedimentreeId::new([1; 32]);
     let head = CommitId::new([2; 32]);
     let blob = Blob::new(vec![1]);
-    let writing = node.store_commit(&id, &head, vec![], blob);
+    let writing = node.add(
+        id,
+        {
+            (
+                sedimentree_core::loose_commit::LooseCommit::new(
+                    id,
+                    head,
+                    (vec![]).into_iter().collect(),
+                    blob.meta(),
+                )
+                .expect("valid commit"),
+                blob,
+            )
+        },
+        AddOptions::default(),
+    );
     let closing = async {
         while Reflect::get(&store, &"release".into())
             .unwrap()

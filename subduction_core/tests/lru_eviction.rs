@@ -10,6 +10,7 @@
 #![allow(clippy::expect_used, clippy::indexing_slicing)]
 
 use std::{collections::BTreeSet, sync::Arc};
+use subduction_core::{subduction::AddOptions, test_utils::commit_record};
 
 use future_form::Sendable;
 use sedimentree_core::{
@@ -76,8 +77,12 @@ async fn store_one_commit(
     head_seed: u32,
 ) -> TestResult<CommitId> {
     let head_id = commit_id(head_seed);
-    sd.store_commit(id, head_id, BTreeSet::new(), blob(head_seed))
-        .await?;
+    sd.add(
+        id,
+        commit_record(id, head_id, BTreeSet::new(), blob(head_seed)),
+        AddOptions::default(),
+    )
+    .await?;
     // Ensure the eviction tests fill the cache even though writes no longer do.
     assert!(sd.get_commits(id).await.is_some());
     Ok(head_id)

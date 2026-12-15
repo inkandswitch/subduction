@@ -1,4 +1,4 @@
-//! Tests for `add_sedimentree` — verifying that fragments and loose commits
+//! Tests for adding whole-tree batches — verifying that fragments and loose commits
 //! survive the full pipeline: sign → store → in-memory tree → minimize →
 //! fingerprint summary.
 
@@ -28,7 +28,11 @@ use sedimentree_core::{
     loose_commit::{LooseCommit, id::CommitId},
     sedimentree::Sedimentree,
 };
-use subduction_core::{connection::test_utils::new_test_subduction, timeout::call::CallTimeout};
+use subduction_core::{
+    connection::test_utils::new_test_subduction,
+    subduction::{AddOptions, Batch},
+    timeout::call::CallTimeout,
+};
 use testresult::TestResult;
 
 fn make_sed_id(seed: u8) -> SedimentreeId {
@@ -91,7 +95,7 @@ fn make_loose_commit(
     (commit, blob)
 }
 
-/// After `add_sedimentree`, `get_commits` and `get_fragments` should return
+/// After `add`, `get_commits` and `get_fragments` should return
 /// all items that were added.
 #[tokio::test]
 async fn add_sedimentree_stores_all_items() -> TestResult {
@@ -118,20 +122,19 @@ async fn add_sedimentree_stores_all_items() -> TestResult {
     ];
 
     let sedimentree = Sedimentree::new(fragments.clone(), commits.clone());
-    sd.add_sedimentree(sed_id, sedimentree, blobs, CallTimeout::Default)
+    let batch = Batch::from_tree(&sedimentree, blobs)?;
+    sd.add(sed_id, batch, AddOptions::default()).await?;
+    sd.sync_with_all_peers(sed_id, true, CallTimeout::Default)
         .await?;
 
     // Check in-memory state
     let stored_commits = sd.get_commits(sed_id).await;
     let stored_fragments = sd.get_fragments(sed_id).await;
 
-    assert!(
-        stored_commits.is_some(),
-        "commits should exist after add_sedimentree"
-    );
+    assert!(stored_commits.is_some(), "commits should exist after add");
     assert!(
         stored_fragments.is_some(),
-        "fragments should exist after add_sedimentree"
+        "fragments should exist after add"
     );
 
     let commit_count = stored_commits.as_ref().map(Vec::len).unwrap_or(0);
@@ -143,7 +146,7 @@ async fn add_sedimentree_stores_all_items() -> TestResult {
     Ok(())
 }
 
-/// After `add_sedimentree`, the in-memory tree should survive `minimize`
+/// After `add`, the in-memory tree should survive `minimize`
 /// without losing any items, PROVIDED that loose commit parents point to
 /// fragment heads (not interior members).
 #[tokio::test]
@@ -162,7 +165,9 @@ async fn add_sedimentree_survives_minimize() -> TestResult {
     let sedimentree = Sedimentree::new(vec![frag1.clone()], vec![c1, c2, c3]);
     let blobs = vec![frag1_blob, c1_blob, c2_blob, c3_blob];
 
-    sd.add_sedimentree(sed_id, sedimentree, blobs, CallTimeout::Default)
+    let batch = Batch::from_tree(&sedimentree, blobs)?;
+    sd.add(sed_id, batch, AddOptions::default()).await?;
+    sd.sync_with_all_peers(sed_id, true, CallTimeout::Default)
         .await?;
 
     // Verify all items survive in the in-memory tree.
@@ -205,7 +210,7 @@ fn minimize_keeps_loose_commits_with_interior_parents() {
 }
 
 /// The fingerprint summary should include all items from the in-memory tree.
-/// This verifies the full flow: `add_sedimentree` → `fingerprint_summarize`.
+/// This verifies the full flow: `add` → `fingerprint_summarize`.
 #[tokio::test]
 async fn fingerprint_summary_has_all_items_after_add_sedimentree() -> TestResult {
     let (sd, _listener, _manager) = new_test_subduction();

@@ -2,6 +2,7 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use subduction_core::{subduction::AddOptions, test_utils::commit_record};
 
 use future_form::Sendable;
 use sedimentree_core::{blob::BlobMeta, id::SedimentreeId, loose_commit::LooseCommit};
@@ -231,8 +232,12 @@ async fn local_document_and_non_subscribing_requests_do_not_wait() -> TestResult
     let client = attach_mock(&hub, peer, Direction::Accepted).await;
     let up = attach_mock(&hub, PeerId::new([2; 32]), Direction::Dialed).await;
     let id = SedimentreeId::new([12; 32]);
-    hub.store_commit(id, make_head(1), BTreeSet::new(), make_blob(1))
-        .await?;
+    hub.add(
+        id,
+        commit_record(id, make_head(1), BTreeSet::new(), make_blob(1)),
+        AddOptions::default(),
+    )
+    .await?;
     client.inbound_tx.send(subscribe_request(peer, id)).await?;
     assert_eq!(commit_count(response(&client).await), 1);
     let _unanswered = request(&up).await;
@@ -363,7 +368,11 @@ async fn multi_hop_response_contains_document() -> TestResult {
     dial(&b, bp, &source, sp).await;
     let id = SedimentreeId::new([17; 32]);
     source
-        .store_commit(id, make_head(1), BTreeSet::new(), make_blob(1))
+        .add(
+            id,
+            commit_record(id, make_head(1), BTreeSet::new(), make_blob(1)),
+            AddOptions::default(),
+        )
         .await?;
     let (success, _, _) = tokio::time::timeout(
         DEADLINE,

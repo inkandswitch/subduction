@@ -7,10 +7,7 @@ use crate::{
 };
 use future_form::Sendable;
 use futures::future::BoxFuture;
-use sedimentree_core::{
-    blob::Blob, depth::CountLeadingZeroBytes, fragment::Fragment, id::SedimentreeId,
-    loose_commit::LooseCommit,
-};
+use sedimentree_core::{blob::Blob, depth::CountLeadingZeroBytes, id::SedimentreeId};
 use std::{sync::Arc, time::Duration};
 use subduction_core::{
     authenticated::Authenticated,
@@ -20,7 +17,7 @@ use subduction_core::{
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
     storage::traits::Storage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{AddOptions, Batch, Subduction, builder::SubductionBuilder},
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
     watch::WatchStream,
@@ -49,11 +46,11 @@ pub(crate) trait Core: Send + Sync {
     fn load_and_watch(&self, id: SedimentreeId) -> WatchStream;
     fn add(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>>;
     fn remove(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>>;
-    fn store(
+    fn add_records(
         &self,
         id: SedimentreeId,
-        commits: Vec<(LooseCommit, Blob)>,
-        fragments: Vec<(Fragment, Blob)>,
+        batch: Batch,
+        options: AddOptions,
     ) -> BoxFuture<'_, Result<(), Error>>;
     fn blobs(&self, id: SedimentreeId) -> BoxFuture<'_, Result<Vec<Blob>, Error>>;
     fn ids(&self) -> BoxFuture<'_, Result<Vec<SedimentreeId>, Error>>;
@@ -99,17 +96,17 @@ where
     fn remove(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move { self.0.disconnect(&connection).await.map(|_| ()) })
     }
-    fn store(
+    fn add_records(
         &self,
         id: SedimentreeId,
-        commits: Vec<(LooseCommit, Blob)>,
-        fragments: Vec<(Fragment, Blob)>,
+        batch: Batch,
+        options: AddOptions,
     ) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move {
             self.0
-                .store_built_batch(id, commits, fragments)
+                .add(id, batch, options)
                 .await
-                .map_err(|e| Error::with_source(ErrorKind::Operation, "store batch", e))
+                .map_err(|e| Error::with_source(ErrorKind::Operation, "add records", e))
         })
     }
     fn blobs(&self, id: SedimentreeId) -> BoxFuture<'_, Result<Vec<Blob>, Error>> {

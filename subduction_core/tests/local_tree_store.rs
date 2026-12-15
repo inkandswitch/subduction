@@ -21,7 +21,8 @@ use subduction_core::{
     },
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::builder::SubductionBuilder,
+    subduction::{AddOptions, builder::SubductionBuilder},
+    test_utils::commit_record,
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use testresult::TestResult;
@@ -89,14 +90,22 @@ async fn a_local_node_writes_and_reads_through_a_store_that_is_not_send() -> Tes
                 .minimized_tree_store(store.clone())
                 .build::<Local, ChannelMockConnection<SyncMessage>>();
 
-            node.store_commit(ID, head(1), BTreeSet::new(), Blob::new(vec![1]))
-                .await?;
+            node.add(
+                ID,
+                commit_record(ID, head(1), BTreeSet::new(), Blob::new(vec![1])),
+                AddOptions::default(),
+            )
+            .await?;
             assert_eq!(node.get_heads(ID).await?, Some(vec![head(1)]));
             assert_eq!(store.inner.len().await, 1, "the read populated the store");
 
             // A write merges through the worker into the resident tree.
-            node.store_commit(ID, head(2), BTreeSet::from([head(1)]), Blob::new(vec![2]))
-                .await?;
+            node.add(
+                ID,
+                commit_record(ID, head(2), BTreeSet::from([head(1)]), Blob::new(vec![2])),
+                AddOptions::default(),
+            )
+            .await?;
             assert_eq!(node.get_heads(ID).await?, Some(vec![head(2)]));
             assert_eq!(store.inner.len().await, 1);
             Ok::<_, Box<dyn std::error::Error>>(())
