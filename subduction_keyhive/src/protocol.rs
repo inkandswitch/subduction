@@ -18,10 +18,9 @@
 //! ## Lightweight sync check
 //!
 //! When we have an established syncpoint for a peer, we can send
-//! a **Sync Check** instead of a full request. The check carries the sender's
-//! total and its syncpoint for the target. If both sides' totals match their
-//! respective syncpoints, no full sync is needed. Otherwise the protocol falls
-//! back to a full sync request.
+//! a **Sync Check** instead of a full request. The receiver falls back to a
+//! full sync request only if the check's digest of the pair set differs from
+//! its own.
 //!
 //! ## Contact card exchange
 //!
@@ -498,6 +497,8 @@ where
         self.sign_and_send(target, msg, false).await
     }
 
+    /// Start a full round with `peer` unless its digest of the pair matches
+    /// ours.
     async fn resolve_sync_check(
         &self,
         peer: &KeyhivePeerId,
@@ -510,12 +511,7 @@ where
         // requests its contact card.
         let ours = self.compute_total_and_digest_for_peer(peer).await?;
         let our_total = ours.map(|(total, _)| total);
-        let digests_match = ours.is_some_and(|(_, digest)| digest == sender_digest);
-        let in_sync = digests_match
-            && local_syncpoint_for_sender == sender_total
-            && our_total == Some(sender_syncpoint);
-
-        if in_sync {
+        if ours.is_some_and(|(_, digest)| digest == sender_digest) {
             tracing::debug!(
                 peer = %peer,
                 "sync check passed, peers are in sync"
@@ -527,7 +523,6 @@ where
                 sender_total,
                 sender_syncpoint,
                 local_syncpoint_for_sender,
-                digests_match,
                 "sync check mismatch, falling back to full sync"
             );
             self.sync_keyhive(Some(peer)).await?;
@@ -3535,6 +3530,19 @@ mod tests {
             .inbound_rx
             .try_recv()
             .expect("should have received fallback SyncRequest from bob");
+        assert!(
+            matches!(
+                Message::try_decode(
+                    &fallback_msg
+                        .clone()
+                        .verify(&bob_id)
+                        .expect("verify")
+                        .payload
+                ),
+                Ok(Message::SyncRequest { .. })
+            ),
+            "bob's fallback should be a SyncRequest"
+        );
         alice_proto
             .handle_message(&bob_id, fallback_msg, None)
             .await
@@ -3827,10 +3835,8 @@ mod tests {
         assert!(alice_proto.synced_digests.lock().await.is_empty());
     }
 
-    /// When the counts cross-match on crossed syncpoints and the digests also
-    /// match, `resolve_sync_check` short-circuits without a fallback sync.
     #[tokio::test(flavor = "current_thread")]
-    async fn resolve_sync_check_in_sync_when_counts_and_digest_match() {
+    async fn resolve_sync_check_in_sync_when_digests_match_despite_stale_syncpoints() {
         let TwoPeerHarness {
             alice_proto,
             alice_kh,
@@ -3838,36 +3844,30 @@ mod tests {
             bob_conn,
             ..
         } = exchange_contact_cards_and_setup().await;
-
-        // Give Alice some pair state with Bob so the digest is non-trivial.
         {
             let kh = alice_kh.lock().await;
             create_group_with_read_members(&kh, &[&bob_id]).await;
         }
         while bob_conn.inbound_rx.try_recv().is_ok() {}
-
         let (our_total, our_digest) = alice_proto
             .compute_total_and_digest_for_peer(&bob_id)
             .await
             .expect("compute total and digest")
             .expect("alice knows bob");
 
-        // local_syncpoint_for_sender == sender_total and sender_syncpoint ==
-        // our_total, so the counts pass; the digest matches too.
+        // Bob's syncpoint for alice lags her total, and alice has none for bob.
         alice_proto
-            .resolve_sync_check(&bob_id, our_total, our_total, our_digest, our_total)
+            .resolve_sync_check(&bob_id, our_total, our_total - 1, our_digest, 0)
             .await
             .expect("resolve_sync_check");
-
         assert!(
             bob_conn.inbound_rx.try_recv().is_err(),
-            "no fallback expected when counts and digest match"
+            "matching digests should need no round"
         );
     }
 
-    /// A digest mismatch forces a full sync even when the counts cross-match.
     #[tokio::test(flavor = "current_thread")]
-    async fn resolve_sync_check_falls_back_on_digest_mismatch_despite_matching_counts() {
+    async fn resolve_sync_check_falls_back_on_digest_mismatch() {
         let TwoPeerHarness {
             alice_proto,
             alice_kh,
@@ -3888,8 +3888,6 @@ mod tests {
             .expect("compute total and digest")
             .expect("alice knows bob");
 
-        // Identical crossed-syncpoint counts as the in-sync case, but a digest
-        // that differs by one byte.
         let mut wrong_bytes = *our_digest.as_bytes();
         wrong_bytes[0] ^= 0xFF;
         let wrong_digest = PairDigest::from_bytes(wrong_bytes);

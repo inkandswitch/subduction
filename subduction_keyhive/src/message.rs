@@ -179,10 +179,9 @@ pub enum Message {
     /// Lightweight sync check.
     ///
     /// Sent instead of a full `SyncRequest` when the protocol has an
-    /// established syncpoint for the target. Carries the sender's total
-    /// operation count and its syncpoint (the last confirmed total for the
-    /// target). If both sides' counts match their respective syncpoints,
-    /// no full sync is needed.
+    /// established syncpoint for the target. The receiver starts a full round
+    /// only if `sender_digest` differs from its own digest of the pair. Older
+    /// peers also compare the total and syncpoint.
     SyncCheck {
         /// The peer ID of the sender.
         sender_id: KeyhivePeerId,
