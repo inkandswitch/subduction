@@ -10,11 +10,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797370269,
-        "narHash": "sha256-GO6a1pUPN3Wi8hOX024zGmx5ukb36LNrea5imcWghjQ=",
+        "lastModified": 1797370911,
+        "narHash": "sha256-DFQLAYcRnLD5B7XHw5db/44iXjb60ccbdGAxS+LI9vo=",
         "ref": "refs/heads/main",
-        "rev": "df62f2b0c2a5c63628eb471eab5c77cd9e9cbfc4",
-        "revCount": 10,
+        "rev": "c95849c55412a495b1252cb920bc45668c5f8f46",
+        "revCount": 11,
         "type": "git",
         "url": "https://tangled.org/expede.wtf/nix-command-utils"
       },
