@@ -37,12 +37,12 @@ impl ReconnectPolicy {
         }
     }
     pub(crate) fn delay(&self, failures: u32) -> Duration {
-        let factor = 1_u32.checked_shl(failures.min(31)).unwrap_or(u32::MAX);
-        let cap = self
-            .initial_delay
-            .saturating_mul(factor)
-            .min(self.max_delay);
-        cap.mul_f64(rand::random::<f64>())
+        subduction_core::connection::backoff::exponential_delay(
+            self.initial_delay,
+            self.max_delay,
+            failures,
+            rand::random(),
+        )
     }
 }
 

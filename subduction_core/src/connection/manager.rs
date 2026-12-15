@@ -6,15 +6,13 @@
 //! - **Parallelism**: On multi-threaded runtimes, connections can run on different threads
 //! - **Active removal**: Connections can be aborted immediately
 //!
-//! The manager tracks connections using two separate ID types:
-//! - [`ConnectionId`]: Logical identifier that survives reconnects (returned to caller)
-//! - `TaskId`: Internal identifier for the spawned task (changes on reconnect)
+//! Each reader registration gets a fresh [`LinkId`], including replacements.
 
 use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicUsize, Ordering};
+use futures::future::{AbortRegistration, Abortable};
 
 use async_lock::{Mutex, Semaphore, SemaphoreGuardArc};
 use future_form::{FutureForm, Local, Sendable, future_form};
@@ -24,8 +22,8 @@ use sedimentree_core::{
     collections::Map,
 };
 
-use super::{Connection, id::ConnectionId};
-use crate::{peer::id::PeerId, spawn::Spawn};
+use super::Connection;
+use crate::{peer::id::PeerId, spawn::Spawn, subduction::links::LinkId};
 
 /// Maximum number of inbound handler-dispatch slots kept in flight per peer.
 ///
@@ -63,33 +61,17 @@ fn slots_for(peer: PeerId, registry: &mut Map<PeerId, Weak<Semaphore>>) -> Arc<S
     slots
 }
 
-/// Internal task identifier for abort handle tracking.
-///
-/// Changes each time a new task is spawned for a connection.
-type TaskId = usize;
-
 /// Commands that can be sent to the [`ConnectionManager`].
 #[derive(Debug)]
-pub enum Command<Conn> {
-    /// Add a new connection to be managed.
-    ///
-    /// The manager assigns a new [`ConnectionId`] and returns it via the closed channel
-    /// when the connection drops.
-    Add(Conn, PeerId),
-
-    /// Re-add a reconnected connection, preserving its [`ConnectionId`].
-    ///
-    /// Used after a successful reconnection to restore the connection to the manager
-    /// with the same logical identity.
-    ReAdd(ConnectionId, Conn, PeerId),
-
-    /// Remove a connection by its [`ConnectionId`] (aborts its task immediately).
-    RemoveById(ConnectionId),
-
-    /// Remove a connection by reference (aborts its task immediately).
-    ///
-    /// Useful when you have a connection object but not its ID.
-    Remove(Conn),
+pub struct Command<Conn> {
+    /// Registry-assigned identity of this reader.
+    pub id: LinkId,
+    /// The wire to read.
+    pub conn: Conn,
+    /// Authenticated peer for the dispatch budget.
+    pub peer: PeerId,
+    /// Detaching the link cancels its reader, even before handoff.
+    pub reader: AbortRegistration,
 }
 
 /// An inbound message admitted past the per-peer dispatch gate, waiting in
@@ -99,6 +81,8 @@ pub enum Command<Conn> {
 /// [`connection_loop`] before enqueueing, moved into the dispatch task, and
 /// released on drop when the handler completes.
 pub struct QueuedDispatch<Conn, WireMsg> {
+    /// Registration on which the message arrived.
+    pub id: LinkId,
     /// The connection the message arrived on.
     pub conn: Conn,
     /// The decoded wire message.
@@ -132,17 +116,8 @@ pub struct ConnectionManager<
 > {
     spawner: Spawner,
 
-    /// Counter for generating internal task IDs.
-    next_task_id: AtomicUsize,
-
-    /// Counter for generating logical connection IDs.
-    next_connection_id: AtomicUsize,
-
-    /// Active tasks: maps (`ConnectionId`, `TaskId`) to (`AbortHandle`, `Connection`).
-    ///
-    /// The connection is stored to enable `Remove(Conn)` lookup via `PartialEq`.
-    #[allow(clippy::type_complexity)]
-    tasks: Arc<Mutex<Vec<(ConnectionId, TaskId, AbortHandle, Conn)>>>,
+    /// Readers not yet finished; aborted together on manager shutdown.
+    tasks: Arc<Mutex<Vec<(LinkId, AbortHandle)>>>,
 
     /// Inbound commands (add/remove connections).
     commands: async_channel::Receiver<Command<Conn>>,
@@ -162,16 +137,15 @@ pub struct ConnectionManager<
     /// by a full request queue. Bounded at 8192 to cap memory usage if a
     /// peer floods fake responses; legitimate use never exceeds a few
     /// hundred concurrent in-flight requests.
-    responses: async_channel::Sender<(Conn, WireMsg)>,
+    responses: async_channel::Sender<(LinkId, PeerId, WireMsg)>,
 
     /// Predicate to identify response messages that should use the fast path.
     is_response: fn(&WireMsg) -> bool,
 
     /// Notification when a connection closes (either normally or due to error).
     ///
-    /// Sends the [`ConnectionId`] and connection object so the caller can
-    /// decide whether to attempt reconnection.
-    closed: async_channel::Sender<(ConnectionId, Conn)>,
+    /// Tags the event with the registration that actually lost its reader.
+    closed: async_channel::Sender<(LinkId, PeerId)>,
 
     _marker: core::marker::PhantomData<Async>,
 }
@@ -185,14 +159,12 @@ impl<Async: FutureForm, Conn, WireMsg: Encode + Decode, Spawner: Spawn<Async>>
         spawner: Spawner,
         commands: async_channel::Receiver<Command<Conn>>,
         messages: async_channel::Sender<QueuedDispatch<Conn, WireMsg>>,
-        responses: async_channel::Sender<(Conn, WireMsg)>,
+        responses: async_channel::Sender<(LinkId, PeerId, WireMsg)>,
         is_response: fn(&WireMsg) -> bool,
-        closed: async_channel::Sender<(ConnectionId, Conn)>,
+        closed: async_channel::Sender<(LinkId, PeerId)>,
     ) -> Self {
         Self {
             spawner,
-            next_task_id: AtomicUsize::new(0),
-            next_connection_id: AtomicUsize::new(0),
             tasks: Arc::new(Mutex::new(Vec::new())),
             commands,
             messages,
@@ -206,36 +178,6 @@ impl<Async: FutureForm, Conn, WireMsg: Encode + Decode, Spawner: Spawn<Async>>
     /// Get the number of active connections.
     pub async fn connection_count(&self) -> usize {
         self.tasks.lock().await.len()
-    }
-}
-
-impl<
-    Async: FutureForm,
-    Conn: Connection<Async, WireMsg>,
-    WireMsg: Encode + Decode,
-    Spawner: Spawn<Async>,
-> ConnectionManager<Async, Conn, WireMsg, Spawner>
-{
-    async fn remove_connection_by_ref(&self, conn: &Conn) {
-        let mut tasks = self.tasks.lock().await;
-        if let Some(pos) = tasks.iter().position(|(_, _, _, c)| c == conn) {
-            let (conn_id, task_id, handle, _) = tasks.swap_remove(pos);
-            tracing::debug!(conn = %conn_id, task = %task_id, "removing connection");
-            handle.abort();
-        } else {
-            tracing::debug!("connection not found for removal");
-        }
-    }
-
-    async fn remove_connection_by_id(&self, conn_id: ConnectionId) {
-        let mut tasks = self.tasks.lock().await;
-        if let Some(pos) = tasks.iter().position(|(id, _, _, _)| *id == conn_id) {
-            let (conn_id, task_id, handle, _) = tasks.swap_remove(pos);
-            tracing::debug!(conn = %conn_id, task = %task_id, "removing connection");
-            handle.abort();
-        } else {
-            tracing::debug!(conn = %conn_id, "connection not found for removal");
-        }
     }
 }
 
@@ -298,111 +240,60 @@ impl<Async: FutureForm, Conn, WireMsg: Encode + Decode> RunManager<Conn, WireMsg
             let mut dispatch_registry: Map<PeerId, Weak<Semaphore>> = Map::new();
 
             while let Ok(cmd) = manager.commands.recv().await {
-                match cmd {
-                    Command::Add(conn, peer_id) => {
-                        let conn_id = ConnectionId::new(
-                            manager.next_connection_id.fetch_add(1, Ordering::Relaxed),
-                        );
-                        tracing::debug!(conn = %conn_id, peer = %peer_id, "adding connection");
+                let Command {
+                    id: conn_id,
+                    conn,
+                    peer: peer_id,
+                    reader,
+                } = cmd;
+                tracing::debug!(conn = %conn_id, peer = %peer_id, "adding connection");
 
-                        let task_id = manager.next_task_id.fetch_add(1, Ordering::Relaxed);
-                        let tasks = manager.tasks.clone();
-                        let messages = manager.messages.clone();
-                        let responses = manager.responses.clone();
-                        let is_response = manager.is_response;
-                        let closed = manager.closed.clone();
-                        let conn_clone = conn.clone();
-                        let dispatch_slots = slots_for(peer_id, &mut dispatch_registry);
+                let tasks = manager.tasks.clone();
+                let messages = manager.messages.clone();
+                let responses = manager.responses.clone();
+                let is_response = manager.is_response;
+                let closed = manager.closed.clone();
 
-                        let fut = Async::from_future(async move {
-                            connection_loop(
-                                conn_clone.clone(),
-                                peer_id,
-                                messages,
-                                responses,
-                                is_response,
-                                dispatch_slots,
-                            )
-                            .await;
+                let dispatch_slots = slots_for(peer_id, &mut dispatch_registry);
 
-                            // Normal completion cleanup - remove from tasks
-                            // list. The guard must drop before the `closed`
-                            // send: it can park (bounded, listener-drained),
-                            // and parking while holding `tasks` deadlocks
-                            // the command loop above.
-                            {
-                                let mut tasks_guard = tasks.lock().await;
-                                let target_id: TaskId = task_id;
-                                if let Some(pos) = tasks_guard.iter().position(
-                                    |(_, id, _, _): &(ConnectionId, TaskId, AbortHandle, Conn)| {
-                                        *id == target_id
-                                    },
-                                ) {
-                                    tasks_guard.swap_remove(pos);
-                                }
-                            }
-                            drop(closed.send((conn_id, conn_clone)).await);
-                            tracing::debug!(conn = %conn_id, peer = %peer_id, "connection closed normally");
-                        });
+                let fut = Async::from_future(async move {
+                    let result = Abortable::new(
+                        connection_loop(
+                            conn,
+                            peer_id,
+                            conn_id,
+                            messages,
+                            responses,
+                            is_response,
+                            dispatch_slots,
+                        ),
+                        reader,
+                    )
+                    .await;
 
-                        // Publish the reader record before its completion
-                        // cleanup can run, including on another worker thread.
-                        let mut tasks = manager.tasks.lock().await;
-                        let handle = manager.spawner.spawn(fut);
-                        tasks.push((conn_id, task_id, handle, conn));
+                    // Normal completion cleanup - remove from tasks
+                    // list. The guard must drop before the `closed`
+                    // send: it can park (bounded, listener-drained),
+                    // and parking while holding `tasks` deadlocks
+                    // the command loop above.
+                    {
+                        let mut tasks_guard = tasks.lock().await;
+                        if let Some(pos) = tasks_guard.iter().position(|(id, _)| *id == conn_id) {
+                            tasks_guard.swap_remove(pos);
+                        }
                     }
-                    Command::ReAdd(conn_id, conn, peer_id) => {
-                        tracing::debug!(conn = %conn_id, peer = %peer_id, "re-adding connection");
-
-                        let task_id = manager.next_task_id.fetch_add(1, Ordering::Relaxed);
-                        let tasks = manager.tasks.clone();
-                        let messages = manager.messages.clone();
-                        let responses = manager.responses.clone();
-                        let is_response = manager.is_response;
-                        let closed = manager.closed.clone();
-                        let conn_clone = conn.clone();
-                        let dispatch_slots = slots_for(peer_id, &mut dispatch_registry);
-
-                        let fut = Async::from_future(async move {
-                            connection_loop(
-                                conn_clone.clone(),
-                                peer_id,
-                                messages,
-                                responses,
-                                is_response,
-                                dispatch_slots,
-                            )
-                            .await;
-
-                            // Normal completion cleanup - remove from tasks
-                            // list. Guard scoped for the same deadlock reason
-                            // as the `Command::Add` cleanup above.
-                            {
-                                let mut tasks_guard = tasks.lock().await;
-                                let target_id: TaskId = task_id;
-                                if let Some(pos) = tasks_guard.iter().position(
-                                    |(_, id, _, _): &(ConnectionId, TaskId, AbortHandle, Conn)| {
-                                        *id == target_id
-                                    },
-                                ) {
-                                    tasks_guard.swap_remove(pos);
-                                }
-                            }
-                            drop(closed.send((conn_id, conn_clone)).await);
-                            tracing::debug!(conn = %conn_id, peer = %peer_id, "connection closed normally");
-                        });
-
-                        let mut tasks = manager.tasks.lock().await;
-                        let handle = manager.spawner.spawn(fut);
-                        tasks.push((conn_id, task_id, handle, conn));
+                    // Explicitly detached links do not report a second, unexpected loss.
+                    if result.is_ok() {
+                        let _ = closed.send((conn_id, peer_id)).await;
                     }
-                    Command::RemoveById(conn_id) => {
-                        manager.remove_connection_by_id(conn_id).await;
-                    }
-                    Command::Remove(conn) => {
-                        manager.remove_connection_by_ref(&conn).await;
-                    }
-                }
+                    tracing::debug!(conn = %conn_id, peer = %peer_id, "connection closed normally");
+                });
+
+                // Publish the reader record before its completion
+                // cleanup can run, including on another worker thread.
+                let mut tasks = manager.tasks.lock().await;
+                let handle = manager.spawner.spawn(fut);
+                tasks.push((conn_id, handle));
             }
             tracing::debug!("command channel closed, shutting down");
 
@@ -413,7 +304,7 @@ impl<Async: FutureForm, Conn, WireMsg: Encode + Decode> RunManager<Conn, WireMsg
             let n = tasks_guard.len();
             if n > 0 {
                 tracing::debug!(count = n, "aborting connection_loop tasks");
-                for (_, _, handle, _) in tasks_guard.iter() {
+                for (_, handle) in tasks_guard.iter() {
                     handle.abort();
                 }
                 tasks_guard.clear();
@@ -429,8 +320,9 @@ async fn connection_loop<
 >(
     conn: Conn,
     peer_id: PeerId,
+    id: LinkId,
     messages: async_channel::Sender<QueuedDispatch<Conn, WireMsg>>,
-    responses: async_channel::Sender<(Conn, WireMsg)>,
+    responses: async_channel::Sender<(LinkId, PeerId, WireMsg)>,
     is_response: fn(&WireMsg) -> bool,
     dispatch_slots: Arc<Semaphore>,
 ) {
@@ -441,7 +333,7 @@ async fn connection_loop<
                 if is_response(&msg) {
                     // Responses use the fast path and are never throttled: they
                     // resolve a pending caller rather than spawning a handler.
-                    if responses.send((conn.clone(), msg)).await.is_err() {
+                    if responses.send((id, peer_id, msg)).await.is_err() {
                         tracing::warn!(peer = %peer_id, "connection response channel closed");
                         break;
                     }
@@ -464,6 +356,7 @@ async fn connection_loop<
                     #[cfg(not(feature = "metrics"))]
                     let permit = dispatch_slots.acquire_arc().await;
                     let queued = QueuedDispatch {
+                        id,
                         conn: conn.clone(),
                         msg,
                         permit,

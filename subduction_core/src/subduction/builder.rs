@@ -78,7 +78,6 @@ use sedimentree_core::{
 };
 
 use crate::{
-    authenticated::Authenticated,
     connection::{
         Connection,
         managed::{ManagedCall, ManagedConnection},
@@ -88,16 +87,14 @@ use crate::{
     handler::{Handler, sync::SyncHandler},
     handshake::audience::DiscoveryId,
     minimized_tree_store::{MinimizedTreeStore, memory::MemoryMinimizedTreeStore},
-    multiplexer::DEFAULT_ROUNDTRIP_TIMEOUT,
     nonce_cache::NonceCache,
     peer::{counter::PeerCounter, id::PeerId},
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
     remote_heads::{NoRemoteHeadsObserver, RemoteHeadsNotifier, RemoteHeadsObserver},
     spawn::Spawn,
     storage::traits::Storage,
-    timeout::Timeout,
+    timeout::{Timeout, call::DEFAULT_ROUNDTRIP_TIMEOUT},
 };
-use nonempty::NonEmpty;
 use subduction_crypto::signer::Signer;
 
 use super::{
@@ -670,8 +667,7 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, HeadsObserver: RemoteH
     {
         let minimized_tree_store = self.minimized_tree_store;
 
-        let connections: Arc<Mutex<Map<PeerId, NonEmpty<Authenticated<Conn, Async>>>>> =
-            Arc::new(Mutex::new(Map::new()));
+        let connections = super::links::LinkRegistry::default();
         let subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>> =
             Arc::new(Mutex::new(Map::new()));
         let nonce_cache = self.nonce_cache.unwrap_or_default();
@@ -684,7 +680,7 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, HeadsObserver: RemoteH
         );
         let mut handler = SyncHandler::with_remote_heads_observer(
             minimized_tree_store.clone(),
-            connections.clone(),
+            connections.view(),
             subscriptions.clone(),
             storage.clone(),
             self.depth_metric.clone(),
@@ -697,7 +693,6 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, HeadsObserver: RemoteH
         let handler = Arc::new(handler);
 
         let send_counter = handler.send_counter().clone();
-
         let (sd, listener, manager) = Subduction::new(
             handler.clone(),
             self.discovery_id,
@@ -797,8 +792,7 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees>
     {
         let minimized_tree_store = self.minimized_tree_store;
 
-        let connections: Arc<Mutex<Map<PeerId, NonEmpty<Authenticated<Conn, Async>>>>> =
-            Arc::new(Mutex::new(Map::new()));
+        let connections = super::links::LinkRegistry::default();
         let subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>> =
             Arc::new(Mutex::new(Map::new()));
         let nonce_cache = self.nonce_cache.unwrap_or_default();
@@ -925,8 +919,7 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, HeadsObserver: RemoteH
     {
         let minimized_tree_store = self.minimized_tree_store;
 
-        let connections: Arc<Mutex<Map<PeerId, NonEmpty<Authenticated<Conn, Async>>>>> =
-            Arc::new(Mutex::new(Map::new()));
+        let connections = super::links::LinkRegistry::default();
         let subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>> =
             Arc::new(Mutex::new(Map::new()));
         let nonce_cache = self.nonce_cache.unwrap_or_default();
@@ -939,7 +932,7 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, HeadsObserver: RemoteH
         );
         let mut sync_handler = SyncHandler::with_remote_heads_observer(
             minimized_tree_store.clone(),
-            connections.clone(),
+            connections.view(),
             subscriptions.clone(),
             storage.clone(),
             self.depth_metric.clone(),

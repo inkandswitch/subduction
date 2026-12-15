@@ -319,7 +319,7 @@ async fn main() -> Result<()> {
         .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
         .timer(TimeoutTokio)
-        .build::<Sendable, MessageTransport<TokioWebSocketClient<MemorySigner>>>();
+        .build::<Sendable, MessageTransport<TokioWebSocketClient>>();
 
     tokio::spawn(async move {
         if let Err(e) = listener_fut.await {

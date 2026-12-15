@@ -217,8 +217,8 @@ type ClientSubduction = Arc<
         'static,
         Sendable,
         Cfg,
-        TokioWebSocketClient<MemorySigner>,
-        SyncHandler<Sendable, Cfg, TokioWebSocketClient<MemorySigner>, CountLeadingZeroBytes>,
+        TokioWebSocketClient,
+        SyncHandler<Sendable, Cfg, TokioWebSocketClient, CountLeadingZeroBytes>,
     >,
 >;
 
@@ -373,10 +373,7 @@ fn assert_full_sync(
         bool,
         subduction_core::connection::stats::SyncStats,
         Vec<(
-            subduction_core::authenticated::Authenticated<
-                TokioWebSocketClient<MemorySigner>,
-                Sendable,
-            >,
+            subduction_core::authenticated::Authenticated<TokioWebSocketClient, Sendable>,
             subduction_core::connection::managed::CallError<subduction_websocket::error::SendError>,
         )>,
         Vec<(
@@ -384,7 +381,7 @@ fn assert_full_sync(
             subduction_core::subduction::error::IoError<
                 Sendable,
                 MemoryStorage,
-                TokioWebSocketClient<MemorySigner>,
+                TokioWebSocketClient,
                 SyncMessage,
             >,
         )>,
@@ -404,7 +401,7 @@ fn assert_full_sync(
 
 /// Per-connection call errors returned by `sync_with_peer`.
 type SyncCallErrs = Vec<(
-    subduction_core::authenticated::Authenticated<TokioWebSocketClient<MemorySigner>, Sendable>,
+    subduction_core::authenticated::Authenticated<TokioWebSocketClient, Sendable>,
     subduction_core::connection::managed::CallError<subduction_websocket::error::SendError>,
 )>;
 
@@ -415,12 +412,7 @@ type SyncWithPeerResult<S> = Result<
         subduction_core::connection::stats::SyncStats,
         SyncCallErrs,
     ),
-    subduction_core::subduction::error::IoError<
-        Sendable,
-        S,
-        TokioWebSocketClient<MemorySigner>,
-        SyncMessage,
-    >,
+    subduction_core::subduction::error::IoError<Sendable, S, TokioWebSocketClient, SyncMessage>,
 >;
 
 /// Assert a single-document, single-peer [`sync_with_peer`] succeeded with no
@@ -459,7 +451,7 @@ async fn connected_client(
         .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
         .spawner(spawner)
         .timer(TimeoutTokio)
-        .build::<Sendable, TokioWebSocketClient<MemorySigner>>();
+        .build::<Sendable, TokioWebSocketClient>();
 
     // `listener_fut` already runs `Subduction::listen()` internally —
     // do NOT spawn an additional `client.listen()` call.

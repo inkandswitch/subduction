@@ -85,13 +85,12 @@ type TestSubduction = Arc<
         'static,
         Sendable,
         Cfg,
-        TokioWebSocketClient<MemorySigner>,
-        SyncHandler<Sendable, Cfg, TokioWebSocketClient<MemorySigner>, CountLeadingZeroBytes>,
+        TokioWebSocketClient,
+        SyncHandler<Sendable, Cfg, TokioWebSocketClient, CountLeadingZeroBytes>,
     >,
 >;
 
-type TestHandler =
-    Arc<SyncHandler<Sendable, Cfg, TokioWebSocketClient<MemorySigner>, CountLeadingZeroBytes>>;
+type TestHandler = Arc<SyncHandler<Sendable, Cfg, TokioWebSocketClient, CountLeadingZeroBytes>>;
 
 #[allow(clippy::type_complexity)]
 fn setup_client_subduction(
@@ -107,7 +106,7 @@ fn setup_client_subduction(
         .storage(MemoryStorage::default(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
         .timer(TimeoutTokio)
-        .build::<Sendable, TokioWebSocketClient<MemorySigner>>()
+        .build::<Sendable, TokioWebSocketClient>()
 }
 
 #[allow(clippy::too_many_lines)]
