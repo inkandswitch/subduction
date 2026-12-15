@@ -740,7 +740,7 @@ where
         {
             return Err(AddConnectionError::SendToClosedChannel);
         }
-        if let Some(ready) = self.handler.on_connection_ready(peer_id) {
+        if let Some(ready) = self.handler.on_connection_ready(link.connection()) {
             ready.await;
         }
         Ok(())

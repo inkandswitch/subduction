@@ -5,9 +5,11 @@
 //! through a [`PeerConnections`], which sends on whichever of the peer's
 //! connections accepts the frame.
 //!
-//! Subduction tells handlers when a peer's last connection drops, but not when
-//! a peer connects. Whoever adds a connection to Subduction calls
-//! [`KeyhiveHandler::add_peer`] for a peer it had no connection to before.
+//! The handler keeps its peers in step with Subduction's connections itself:
+//! it registers a peer from [`Handler::on_connection_ready`], which fires for
+//! every admitted connection including each redial of a supervised dial, and
+//! unregisters it from [`Handler::on_peer_disconnect`] when its last
+//! connection drops. A handler that wraps this one must forward both hooks.
 
 use alloc::{sync::Arc, vec::Vec};
 
@@ -288,6 +290,13 @@ impl<Async: FutureForm, K, Store, Conn, Obs> Handler<Async, Conn>
         Async::from_future(async {})
     }
 
+    fn on_connection_ready<'a>(
+        &'a self,
+        conn: &'a Authenticated<Conn, Async>,
+    ) -> Option<Async::Future<'a, ()>> {
+        Some(Async::from_future(self.add_peer(conn.peer_id())))
+    }
+
     fn on_peer_disconnect(&self, peer: PeerId) -> Async::Future<'_, ()> {
         Async::from_future(self.remove_peer(peer))
     }
@@ -337,6 +346,22 @@ mod tests {
         let conn = conn.authenticated();
         links.add_for_test(conn).await;
         handle
+    }
+
+    /// Subduction calls `on_connection_ready` for every admitted connection,
+    /// so the handler needs no manual `add_peer` to know its peers.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_ready_connection_registers_its_peer() {
+        let (handler, _links) = make_handler().await;
+        let (conn, _handle) = MockConn::new_with_handle(PEER);
+        let conn = conn.authenticated();
+        assert!(!handler.protocol.has_peer(&keyhive_peer(PEER)).await);
+
+        Handler::<Local, MockConn>::on_connection_ready(&handler, &conn)
+            .expect("the keyhive handler onboards every connection")
+            .await;
+
+        assert!(handler.protocol.has_peer(&keyhive_peer(PEER)).await);
     }
 
     #[tokio::test(flavor = "current_thread")]
