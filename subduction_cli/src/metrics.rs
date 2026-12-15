@@ -244,6 +244,7 @@ mod tests {
         subduction_core::metrics::sync_verify_failure("commit");
         subduction_core::metrics::requested_data_send_failure();
         subduction_core::metrics::late_response();
+        subduction_core::metrics::frame_undecodable();
         subduction_core::metrics::keepalive_pong_missed();
         subduction_core::metrics::keepalive_close();
         subduction_core::metrics::set_top_requestors(&[5, 3], 12);
@@ -393,6 +394,7 @@ mod tests {
         for counter in [
             "subduction_requested_data_send_failures_total 1",
             "subduction_late_responses_total 1",
+            "subduction_frames_undecodable_total 1",
             "subduction_keepalive_pongs_missed_total 1",
             "subduction_keepalive_closes_total 1",
         ] {
