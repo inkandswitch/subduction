@@ -256,11 +256,11 @@ in {
           Run the keyhive refresh task (passes
           `--keyhive-cache-refresh <bool>`).
 
-          When a peer's frame changes keyhive (and every 2 s), it starts a
-          sync round with each connected peer whose shared events changed,
-          so clients get grants and revocations without waiting for their
-          own timers. With it off, clients only hear of changes when their
-          own rounds ask.
+          When a peer's frame changes keyhive (and every 5 min as a safety
+          net), it starts a sync round with each connected peer that speaks
+          Keyhive and whose shared events changed, so clients get grants and
+          revocations without waiting for their own timers. With it off,
+          clients only hear of changes when their own rounds ask.
 
           Only has an effect under {option}`services.subduction.server.auth`
           = `keyhive`; the task never runs in `open` mode.
