@@ -139,10 +139,21 @@ export class Subduction {
      * Start a keyhive round with a connected peer. This sends a digest check
      * if an earlier round left a syncpoint. Otherwise, it requests a full sync.
      * Requires the `keyhive` option.
+     *
+     * Only peers that speak Keyhive are synced: ones this node dialed (it
+     * opens sync with them on connect) and ones that have sent it a Keyhive
+     * frame. Resolves to `true` if a round started, and to `false` for a
+     * connected peer that has not spoken Keyhive, which is sent nothing, so a
+     * peer with Keyhive off is never sent Keyhive frames. Rejects for a peer
+     * that is not connected.
      */
-    syncKeyhiveWithPeer(peer: PeerId): Promise<void>;
-    /** Start a keyhive round with a connected peer from a full comparison. Requires the `keyhive` option. */
-    fullSyncKeyhiveWithPeer(peer: PeerId): Promise<void>;
+    syncKeyhiveWithPeer(peer: PeerId): Promise<boolean>;
+    /**
+     * Start a Keyhive round with a connected peer from a full comparison.
+     * Requires the `keyhive` option. Resolves to whether a round started,
+     * like `syncKeyhiveWithPeer`.
+     */
+    fullSyncKeyhiveWithPeer(peer: PeerId): Promise<boolean>;
     /**
      * Does nothing. Replies to peers come from keyhive, which caches each
      * agent's events itself. Requires the `keyhive` option.

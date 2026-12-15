@@ -15,8 +15,8 @@ use future_form::{FutureForm, Local};
 use futures::FutureExt;
 use subduction_core::{authenticated::Authenticated, handler::Handler, peer::id::PeerId};
 use subduction_keyhive::{
-    KeyhiveMessage, KeyhivePeerId, KeyhiveProtocol, KeyhiveStorage, MessageOutcome, StorageHash,
-    SyncMode,
+    KeyhiveMessage, KeyhivePeerId, KeyhiveProtocol, KeyhiveStorage, MessageOutcome, RoundStart,
+    StorageHash, SyncMode,
     handler::{Connections, KeyhiveHandler, OutcomeObserver},
 };
 use wasm_bindgen::JsValue;
@@ -201,12 +201,12 @@ impl KeyhiveSync {
             .map_err(KeyhiveError::from_display)
     }
 
-    /// Start a round with `peer`, as `mode` says.
+    /// Start a round with `peer`, as `mode` says, if it speaks Keyhive.
     pub(crate) async fn sync_with_peer(
         &self,
         peer: PeerId,
         mode: SyncMode,
-    ) -> Result<(), KeyhiveError> {
+    ) -> Result<RoundStart, KeyhiveError> {
         self.handler()
             .await?
             .protocol()
