@@ -152,8 +152,8 @@ fn serving_membench() {
         let peer_ids: Vec<KeyhivePeerId> = peers.iter().map(keyhive_peer_id).collect();
         let (proto, shared, _storage) = make_protocol_with_shared_keyhive(server).await;
 
-        // ---- Phase 1: REFRESH (real cache.refresh) over a mutating graph.
-        let mut cache = PeriodicEventCache::new();
+        // ---- Phase 1: REFRESH (real PeriodicEventCache::refresh) over a mutating graph.
+        let cache = async_lock::Mutex::new(PeriodicEventCache::new());
         let base = dhat::HeapStats::get();
         eprintln!(
             "\n[build] retained={:.1} MB  peak={:.1} MB  (docs={})",
@@ -170,7 +170,10 @@ fn serving_membench() {
                 let idx = (it * edits + e) % docs.len();
                 let _op = shared.lock().await.force_pcs_update(docs[idx]).await;
             }
-            let rebuilt = cache.refresh(&proto).await.expect("refresh");
+            let refreshing = async_lock::Mutex::new(());
+            let rebuilt = PeriodicEventCache::refresh(&cache, &refreshing.lock().await, &proto)
+                .await
+                .expect("refresh");
             let s = dhat::HeapStats::get();
             eprintln!(
                 "{it:9} | {:7} | {:11.1} | {:7.1}",
@@ -179,6 +182,7 @@ fn serving_membench() {
                 s.max_bytes as f64 / MB,
             );
         }
+        let cache = cache.into_inner();
         let after_refresh = dhat::HeapStats::get();
         eprintln!(
             "[refresh] retained={:.1} MB  peak={:.1} MB  | cache: {} agents, \

@@ -29,6 +29,28 @@ pub type EventBytes = Vec<u8>;
 /// copy of every event.
 pub type AgentHashMap = BTreeMap<EventHash, Arc<[u8]>>;
 
+/// A digest of the event set two peers share, as a
+/// [`Message::SyncCheck`] carries it.
+///
+/// Its own type so that it is never mistaken for an [`EventHash`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct PairDigest([u8; 32]);
+
+impl PairDigest {
+    /// The digest with these bytes.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// The digest's bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
 /// The keyhive sync protocol messages.
 ///
 /// # Wire Format
@@ -174,8 +196,8 @@ pub enum Message {
         /// The sender's syncpoint for the target (last confirmed target total).
         sender_syncpoint: u64,
 
-        /// Order-independent XOR digest of the sender's per-pair op-hash set.
-        sender_digest: [u8; 32],
+        /// BLAKE3 digest of the sender's per-pair op-hash set.
+        sender_digest: PairDigest,
     },
 
     /// Sync confirmation.
@@ -297,7 +319,7 @@ impl Message {
                 target_id,
                 sender_total: reader.u64()?,
                 sender_syncpoint: reader.u64()?,
-                sender_digest: reader.array::<32>()?,
+                sender_digest: PairDigest::from_bytes(reader.array::<32>()?),
             },
             tags::SYNC_CONFIRMATION => Self::SyncConfirmation {
                 sender_id,
@@ -385,7 +407,7 @@ impl Encode for Message {
             } => {
                 buf.extend_from_slice(&sender_total.to_be_bytes());
                 buf.extend_from_slice(&sender_syncpoint.to_be_bytes());
-                buf.extend_from_slice(sender_digest);
+                buf.extend_from_slice(sender_digest.as_bytes());
             }
             Self::SyncConfirmation {
                 confirmer_total, ..
@@ -491,7 +513,7 @@ mod tests {
                 target_id: peer(2),
                 sender_total: 7,
                 sender_syncpoint: 6,
-                sender_digest: [9; 32],
+                sender_digest: PairDigest::from_bytes([9; 32]),
             },
             Message::SyncConfirmation {
                 sender_id: peer(1),
