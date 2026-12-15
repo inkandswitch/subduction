@@ -315,6 +315,7 @@ impl<Async: FutureForm, Conn, WireMsg: Encode + Decode> RunManager<Conn, WireMsg
     }
 }
 
+#[tracing::instrument(name = "connection", skip_all, fields(peer = %peer_id))]
 async fn connection_loop<
     Async: FutureForm,
     Conn: Connection<Async, WireMsg>,

@@ -131,6 +131,9 @@ impl<Async: FutureForm, T, WireMsg> Connection<Async, WireMsg> for MessageTransp
 }
 
 fn skip_undecodable(bytes: &[u8], error: &DecodeError) {
+    #[cfg(feature = "metrics")]
+    crate::metrics::frame_undecodable();
+
     // The schema prefix names the protocol and version that was sent, which
     // is what an operator needs to spot version skew.
     tracing::warn!(
