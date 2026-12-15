@@ -230,7 +230,7 @@ async fn the_server_enforces_membership_it_learns_over_suk() -> TestResult {
 ///   alice ──▶ server A ◀── ws ── server B ◀── bob
 /// ```
 #[tokio::test]
-#[ignore = "servers never start a keyhive sync with each other, so B never learns the membership"]
+#[ignore = "the Keyhive membership now reaches server B, but B never fetches alice's commit from A: a tree created after B subscribed is not relayed"]
 async fn a_peered_server_follows_membership_from_its_peer() -> TestResult {
     let server_a = Server::spawn_peered([0x5a; 32], None).await?;
     let server_b = Server::spawn_peered([0x5b; 32], Some(&server_a)).await?;

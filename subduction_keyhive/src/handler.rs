@@ -8,6 +8,11 @@
 //! Subduction tells handlers when a peer's last connection drops, but not when
 //! a peer connects. Whoever adds a connection to Subduction calls
 //! [`KeyhiveHandler::add_peer`] for a peer it had no connection to before.
+//!
+//! If this side dialed the peer, `add_peer` also opens Keyhive sync with it.
+//! A peer that dialed this side is only answered until it speaks Keyhive, so
+//! a client with Keyhive off is never sent a Keyhive frame (see
+//! [`KeyhiveProtocol`'s module docs](crate::protocol#who-starts-rounds)).
 
 use alloc::{sync::Arc, vec::Vec};
 
@@ -16,7 +21,10 @@ use async_lock::Mutex;
 use dupe::Dupe;
 use future_form::{FutureForm, Local, Sendable, future_form};
 use subduction_core::{
-    authenticated::Authenticated, connection::Connection, handler::Handler, peer::id::PeerId,
+    authenticated::{Authenticated, Direction},
+    connection::Connection,
+    handler::Handler,
+    peer::id::PeerId,
     subduction::links::LinkView,
 };
 
@@ -205,12 +213,25 @@ where
         &self.protocol
     }
 
-    /// Register `peer` with the protocol. Call it when Subduction adds the
-    /// first connection to `peer`.
+    /// Register `peer` with the protocol, and open Keyhive sync with it if
+    /// this side dialed it. Call it when Subduction adds the first connection
+    /// to `peer`.
     pub async fn add_peer(&self, peer: PeerId) {
+        let dialed = self
+            .connections
+            .routes(&[peer])
+            .await
+            .iter()
+            .any(|conn| conn.direction() == Direction::Dialed);
+
+        let keyhive_id = keyhive_peer(peer);
         self.protocol
-            .add_peer(keyhive_peer(peer), self.peer_connections(peer))
+            .add_peer(keyhive_id.clone(), self.peer_connections(peer))
             .await;
+
+        if dialed && let Err(error) = self.protocol.open_with_peer(&keyhive_id).await {
+            tracing::warn!(%peer, %error, "could not open Keyhive sync with a dialed peer");
+        }
     }
 
     /// Unregister `peer` unless it has a connection again.
@@ -306,7 +327,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        MemoryKeyhiveStorage,
+        MemoryKeyhiveStorage, RoundStart, SyncMode,
         test_utils::{SimpleKeyhive, keyhive_peer_id, make_keyhive},
     };
 
@@ -335,10 +356,22 @@ mod tests {
     }
 
     async fn connect(links: &TestRegistry) -> ChannelMockConnectionHandle<KeyhiveMessage> {
-        let (conn, handle) = MockConn::new_with_handle(PEER);
-        let conn = conn.authenticated();
-        links.add_for_test(conn).await;
+        connect_as(links, PEER, Direction::Dialed).await
+    }
+
+    async fn connect_as(
+        links: &TestRegistry,
+        peer: PeerId,
+        direction: Direction,
+    ) -> ChannelMockConnectionHandle<KeyhiveMessage> {
+        let (conn, handle) = MockConn::new_with_handle(peer);
+        links.add_for_test(conn.authenticated_as(direction)).await;
         handle
+    }
+
+    /// A peer with a real Keyhive identity, so rounds with it can be built.
+    async fn keyhive_peer_on_the_wire() -> PeerId {
+        PeerId::new(*keyhive_peer_id(&make_keyhive().await).verifying_key())
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -368,5 +401,43 @@ mod tests {
 
         let sent = open.outbound_rx.recv().await.unwrap();
         assert_eq!(sent.into_signed().unwrap(), message);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dialed_peer_is_opened_with() {
+        let (handler, links) = make_handler().await;
+        let peer = keyhive_peer_on_the_wire().await;
+        let handle = connect_as(&links, peer, Direction::Dialed).await;
+
+        handler.add_peer(peer).await;
+
+        assert!(handler.protocol.is_speaking(&keyhive_peer(peer)).await);
+        assert!(
+            handle.outbound_rx.try_recv().is_ok(),
+            "the dialer sends an opening frame"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_peer_that_dialed_us_is_not_sent_frames() {
+        let (handler, links) = make_handler().await;
+        let peer = keyhive_peer_on_the_wire().await;
+        let handle = connect_as(&links, peer, Direction::Accepted).await;
+
+        handler.add_peer(peer).await;
+
+        assert!(!handler.protocol.is_speaking(&keyhive_peer(peer)).await);
+        assert_eq!(
+            handler
+                .protocol
+                .sync_with_peer(&keyhive_peer(peer), SyncMode::Check)
+                .await
+                .unwrap(),
+            RoundStart::PeerSilent
+        );
+        assert!(
+            handle.outbound_rx.try_recv().is_err(),
+            "an acceptor waits for the peer to speak Keyhive"
+        );
     }
 }

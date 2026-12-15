@@ -75,7 +75,7 @@ use subduction_ephemeral::{
     message::{EphemeralMessage, EphemeralPayload},
     topic::Topic,
 };
-use subduction_keyhive::{KeyhiveMessage, SyncMode};
+use subduction_keyhive::{KeyhiveMessage, RoundStart, SyncMode};
 use wasm_bindgen::prelude::*;
 
 #[path = "api.rs"]
@@ -693,16 +693,19 @@ impl Node {
             .await
     }
     /// Start a keyhive sync round with a connected peer, as `mode` says.
+    /// Resolves to whether a round started: `false` when the peer has not
+    /// spoken Keyhive.
     pub async fn sync_keyhive_with_peer(
         &self,
         peer: &PeerId,
         mode: SyncMode,
-    ) -> Result<(), JsValue> {
+    ) -> Result<bool, JsValue> {
         self.runtime
             .run::<_, JsValue>(async {
                 self.builtin_keyhive()?
                     .sync_with_peer(*peer, mode)
                     .await
+                    .map(|start| start == RoundStart::Started)
                     .map_err(|e| JsValue::from_str(&e.to_string()))
             })
             .await
