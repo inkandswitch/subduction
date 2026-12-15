@@ -256,9 +256,9 @@ where
 
     fn is_current_archive(&self, archive: &[u8]) -> Result<bool, NativeKeyhiveError<K::Error>> {
         Ok(archive
-            .split_first_chunk::<4>()
+            .split_first_chunk::<3>()
             .is_some_and(|(magic, rest)| {
-                *magic == Archive::<T>::MAGIC && rest.first() == Some(&Archive::<T>::FORMAT)
+                *magic == Archive::<T>::MAGIC && rest.first() == Some(&Archive::<T>::VERSION)
             }))
     }
 
