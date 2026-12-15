@@ -1,7 +1,9 @@
 // Typechecked against the actual package declarations by scripts/test-pojo-api.sh.
+import { WebSocketServer } from 'ws';
 import {
     Subduction, createMemorySigner, createWebCryptoSigner, createMemoryStorage,
     createIndexedDbStorage, makeMessagePortTransport, type Dialer, type WatchEvent, type WatchStream, type CommitMetadata, type Signer, type PeerState, type PeerSyncState,
+    listenWebSocket,
 } from '../';
 
 const id = 'ab'.repeat(32);
@@ -34,13 +36,21 @@ const unsubscribe = dial.subscribe(status => { status.peerId?.toLowerCase(); });
 dial.retryNow();
 unsubscribe();
 void dial.close();
-const watch: WatchStream = node.loadAndWatch(id, { signal: new AbortController().signal });
+const listener = listenWebSocket(node, new WebSocketServer({ noServer: true }), { audience: { serviceName: 'localhost' } });
+void listener.close();
+const watch: WatchStream = node.loadAndWatch(id, { signal: new AbortController().signal, lookup: true, events: true });
+watch.stopLookup();
 const stream: AsyncIterable<WatchEvent> = watch;
 async function read() {
     for await (const event of stream) {
         switch (event.type) {
             case 'commit': case 'fragment': case 'storageChecked':
             case 'peerStates': case 'rescanRequired': break;
+            case 'lookupLocal': case 'lookupReady': event.heads.map(h => h.toLowerCase()); break;
+            case 'lookupSearching': break;
+            case 'lookupSettled': event.peers.map(p => p.outcome); break;
+            case 'remoteHeads': event.peerId.toLowerCase(); break;
+            case 'ephemeral': event.payload.slice(); break;
             default: { const exhaustive: never = event; void exhaustive; }
         }
         if (event.type === 'commit') event.metadata.head.toLowerCase();

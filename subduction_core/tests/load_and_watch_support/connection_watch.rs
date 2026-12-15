@@ -54,6 +54,7 @@ async fn push(node: &Node, stream: &mut WatchStream, id: SedimentreeId, value: u
         ),
         subduction_core::subduction::AddOptions {
             sync: subduction_core::subduction::WriteSync::Forward,
+            ..Default::default()
         },
     )
     .await

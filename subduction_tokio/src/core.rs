@@ -16,8 +16,10 @@ use subduction_core::{
     handler::sync::SyncHandler,
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
-    storage::traits::Storage,
-    subduction::{AddOptions, Batch, Subduction, builder::SubductionBuilder},
+    storage::{mutation::MutationBarrier, traits::Storage},
+    subduction::{
+        AddError, AddOptions, Batch, FirstConnectionAttempt, Subduction, builder::SubductionBuilder,
+    },
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
     watch::WatchStream,
@@ -43,7 +45,10 @@ pub struct PeerSyncReport {
 
 pub(crate) trait Core: Send + Sync {
     fn shutdown(&self);
-    fn load_and_watch(&self, id: SedimentreeId) -> WatchStream;
+    fn notify_policy_changed(&self, id: SedimentreeId);
+    fn mutation_barrier(&self, ids: Option<&[SedimentreeId]>) -> MutationBarrier;
+    fn load_and_watch(&self, id: SedimentreeId, lookup: bool) -> WatchStream;
+    fn begin_first_connection_attempt(&self) -> Option<FirstConnectionAttempt>;
     fn add(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>>;
     fn remove(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>>;
     fn add_records(
@@ -51,7 +56,7 @@ pub(crate) trait Core: Send + Sync {
         id: SedimentreeId,
         batch: Batch,
         options: AddOptions,
-    ) -> BoxFuture<'_, Result<(), Error>>;
+    ) -> BoxFuture<'static, Result<(), Error>>;
     fn blobs(&self, id: SedimentreeId) -> BoxFuture<'_, Result<Vec<Blob>, Error>>;
     fn ids(&self) -> BoxFuture<'_, Result<Vec<SedimentreeId>, Error>>;
     fn sync(
@@ -81,8 +86,21 @@ where
     fn shutdown(&self) {
         self.0.shutdown();
     }
-    fn load_and_watch(&self, id: SedimentreeId) -> WatchStream {
-        self.0.load_and_watch(id)
+    fn mutation_barrier(&self, ids: Option<&[SedimentreeId]>) -> MutationBarrier {
+        self.0.mutation_barrier(ids)
+    }
+    fn notify_policy_changed(&self, id: SedimentreeId) {
+        self.0.notify_policy_changed(id);
+    }
+    fn load_and_watch(&self, id: SedimentreeId, lookup: bool) -> WatchStream {
+        if lookup {
+            self.0.load_and_watch_lookup(id)
+        } else {
+            self.0.load_and_watch(id)
+        }
+    }
+    fn begin_first_connection_attempt(&self) -> Option<FirstConnectionAttempt> {
+        self.0.begin_first_connection_attempt()
     }
     fn add(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move {
@@ -101,12 +119,19 @@ where
         id: SedimentreeId,
         batch: Batch,
         options: AddOptions,
-    ) -> BoxFuture<'_, Result<(), Error>> {
+    ) -> BoxFuture<'static, Result<(), Error>> {
+        let stored = self.0.add(id, batch, options);
         Box::pin(async move {
-            self.0
-                .add(id, batch, options)
-                .await
-                .map_err(|e| Error::with_source(ErrorKind::Operation, "add records", e))
+            stored.await.map_err(|error| {
+                let kind = match error {
+                    AddError::AlreadyExists => ErrorKind::AlreadyExists,
+                    AddError::EmptyBatch
+                    | AddError::WrongTree
+                    | AddError::BlobMismatch(_)
+                    | AddError::Mutation(_) => ErrorKind::Operation,
+                };
+                Error::with_source(kind, "add records", error)
+            })
         })
     }
     fn blobs(&self, id: SedimentreeId) -> BoxFuture<'_, Result<Vec<Blob>, Error>> {

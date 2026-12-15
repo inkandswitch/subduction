@@ -42,6 +42,7 @@ use tokio_util::task::TaskTracker;
 
 const FORWARD: AddOptions = AddOptions {
     sync: WriteSync::Forward,
+    if_absent: false,
 };
 
 static TRACING: OnceLock<()> = OnceLock::new();

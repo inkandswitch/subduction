@@ -387,6 +387,7 @@ impl NodeHandle {
             expected,
             retry: None,
             rediscover: false,
+            first: None,
         }
     }
     /// Subscribe to bounded events. Handle status remains available after event lag.
@@ -399,21 +400,20 @@ impl NodeHandle {
     pub fn watch(&self) -> watch::Receiver<NodeStatus> {
         self.inner.status.subscribe()
     }
-    /// Persist a mixed batch locally. Cancellation is not rollback.
+    /// Admit a validated mixed batch before returning the acknowledgment
+    /// future. Persistence is owned by the node; dropping the future is not
+    /// rollback. Background forwarding is optional.
     ///
     /// # Errors
-    /// Returns lifecycle, blob-validation, or storage errors; partial writes may remain.
-    pub async fn add(
+    /// Returns lifecycle or persistence errors, never a network result.
+    pub fn add(
         &self,
         id: SedimentreeId,
         batch: impl Into<Batch>,
         options: AddOptions,
-    ) -> Result<(), Error> {
-        let batch = batch.into();
-        self.operation(move |core| {
-            Box::pin(async move { core.add_records(id, batch, options).await })
-        })
-        .await
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'static {
+        let stored = self.with_open_core(|core| core.add_records(id, batch.into(), options));
+        async move { stored?.await }
     }
     /// Snapshot stored blobs. An empty tree returns an empty vector.
     ///
@@ -422,6 +422,35 @@ impl NodeHandle {
     pub async fn get_blobs(&self, id: SedimentreeId) -> Result<Vec<Blob>, Error> {
         self.operation(move |core| Box::pin(async move { core.blobs(id).await }))
             .await
+    }
+    /// Capture and drain admitted persistence on the selected trees (all if
+    /// omitted). The captured barrier is independent of forwarding and sync.
+    ///
+    /// # Errors
+    /// Returns a lifecycle error if admission is closed. Persistence failures
+    /// in the captured operations are reported in the returned vector.
+    pub fn flush(
+        &self,
+        ids: Option<&[SedimentreeId]>,
+    ) -> impl Future<
+        Output = Result<Vec<subduction_core::storage::mutation::PersistenceFailure>, Error>,
+    > + Send
+    + 'static {
+        let barrier = self.with_open_core(|core| core.mutation_barrier(ids));
+        async move { Ok(barrier?.wait().await) }
+    }
+
+    /// Reconsider automatic synchronization for an open document.
+    /// # Errors
+    /// Returns a lifecycle error if admission is closed.
+    pub async fn notify_policy_changed(&self, id: SedimentreeId) -> Result<(), Error> {
+        self.operation(move |core| {
+            Box::pin(async move {
+                core.notify_policy_changed(id);
+                Ok(())
+            })
+        })
+        .await
     }
     /// Load local contents, then sync and subscribe on current and future
     /// connections, including reconnects. Local replay and writes work offline.
@@ -434,7 +463,20 @@ impl NodeHandle {
         &self,
         id: SedimentreeId,
     ) -> Result<subduction_core::watch::WatchStream, Error> {
-        self.operation(move |core| Box::pin(async move { Ok(core.load_and_watch(id)) }))
+        self.operation(move |core| Box::pin(async move { Ok(core.load_and_watch(id, false)) }))
+            .await
+    }
+
+    /// Watch a document with local, ready and settled lookup markers. Build all
+    /// expected [`Connect::initial`] attempts before opening a lookup.
+    ///
+    /// # Errors
+    /// Returns a lifecycle error if admission is closed.
+    pub async fn load_and_watch_lookup(
+        &self,
+        id: SedimentreeId,
+    ) -> Result<subduction_core::watch::WatchStream, Error> {
+        self.operation(move |core| Box::pin(async move { Ok(core.load_and_watch(id, true)) }))
             .await
     }
 
@@ -499,6 +541,22 @@ impl NodeHandle {
             .collect::<Result<Vec<_>, _>>()
             .map(|_| ())
     }
+    fn with_open_core<T>(&self, work: impl FnOnce(&dyn Core) -> T) -> Result<T, Error> {
+        let admission = self
+            .inner
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.inner.stop.is_cancelled() {
+            return Err(Error::new(ErrorKind::Closed, "node closing"));
+        }
+        admission
+            .core
+            .as_deref()
+            .map(work)
+            .ok_or_else(|| Error::new(ErrorKind::Closed, "node closed"))
+    }
+
     async fn operation<T: Send + 'static>(
         &self,
         operation: impl FnOnce(Arc<dyn Core>) -> BoxFuture<'static, Result<T, Error>> + Send + 'static,
@@ -549,6 +607,7 @@ pub struct Connect {
     expected: Audience,
     retry: Option<ReconnectPolicy>,
     rediscover: bool,
+    first: Option<subduction_core::subduction::FirstConnectionAttempt>,
 }
 impl fmt::Debug for Connect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -559,6 +618,23 @@ impl fmt::Debug for Connect {
     }
 }
 impl Connect {
+    /// Count this connector's first attempt in startup readiness. Register it
+    /// now, before polling the connector or opening a lookup. Dropping an
+    /// unstarted connector settles the attempt, as do failure and cancellation.
+    pub fn initial(mut self) -> Self {
+        if self.first.is_none() && !self.handle.inner.stop.is_cancelled() {
+            self.first = self
+                .handle
+                .inner
+                .admission
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .core
+                .as_ref()
+                .and_then(|core| core.begin_first_connection_attempt());
+        }
+        self
+    }
     /// Enable automatic replacement after the first successful connection.
     pub const fn reconnect(mut self, policy: ReconnectPolicy) -> Self {
         self.retry = Some(policy);
@@ -668,6 +744,7 @@ async fn run_connection(
         logical: logical.clone(),
     };
     let mut initial = Some(tx);
+    let mut first = options.first;
     let mut audience = options.expected;
     let mut generation = 0_u64;
     let mut failures = 0_u32;
@@ -727,6 +804,7 @@ async fn run_connection(
                 Err(_) => Err(Error::new(ErrorKind::Timeout, "connection attempt timed out")),
             },
         };
+        drop(first.take());
         let mut connected_at = None;
         let failure = match result {
             Ok(peer) => {
