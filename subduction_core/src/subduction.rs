@@ -689,7 +689,7 @@ where
         }
 
         unread.disarm();
-        self.onboard(entry.connection().peer_id()).await;
+        self.onboard(entry.connection()).await;
         Ok(true)
     }
 
@@ -753,8 +753,8 @@ where
 
     // Separate from `handoff` so a dial can confirm its link before onboarding,
     // which may wait on the peer, and keep it outside the attempt timeout.
-    async fn onboard(&self, peer: PeerId) {
-        if let Some(ready) = self.handler.on_connection_ready(peer) {
+    async fn onboard(&self, conn: &Authenticated<Conn, Async>) {
+        if let Some(ready) = self.handler.on_connection_ready(conn) {
             ready.await;
         }
     }
