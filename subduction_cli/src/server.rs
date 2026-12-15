@@ -247,8 +247,9 @@ pub(crate) struct ServerArgs {
     /// Run the keyhive cache refresh task.
     ///
     /// It rebuilds the keyhive event cache when a peer's frame changes
-    /// keyhive (and every 2 s), and then starts a sync round with each
-    /// connected peer whose shared events changed, so clients get grants and
+    /// keyhive (and every 5 min as a safety net), and then starts a sync round
+    /// with each connected peer that speaks Keyhive and whose shared events
+    /// changed, so clients get grants and
     /// revocations without waiting for their own timers. With it off, each
     /// round is answered from keyhive directly, which costs more per round,
     /// and clients only hear of changes when their own rounds ask.
@@ -294,11 +295,12 @@ impl ServerArgs {
 /// Default interval for refreshing storage metrics (1 minute).
 const DEFAULT_METRICS_REFRESH_SECS: u64 = 60;
 
-/// Keyhive event cache refreshes: at least every 2 s and sooner on ingest,
-/// pausing after each at least 50 ms or as long as it took, so a stream of
-/// ingests can't keep a core rebuilding.
+/// Keyhive event cache refreshes: on ingest, pausing after each at least
+/// 50 ms or as long as it took, so a stream of ingests can't keep a core
+/// rebuilding. The 5 min period is only a safety net that retries peers whose
+/// round did not land; ingests drive propagation.
 const KEYHIVE_REFRESH: RefreshSchedule =
-    RefreshSchedule::new(Duration::from_secs(2), Duration::from_millis(50))
+    RefreshSchedule::new(Duration::from_secs(5 * 60), Duration::from_millis(50))
         .expect("the period is non-zero");
 
 /// Run the server with both WebSocket and HTTP long-poll transports.
@@ -346,7 +348,7 @@ async fn run_with_keyhive(args: ServerArgs, token: CancellationToken) -> Result<
     // Keyhive-backed authorization.
     let storage_policy = Arc::new(CliKeyhivePolicyHandle::new(Arc::clone(&shared_keyhive)));
 
-    // Keyhive cache refresh: whenever a frame changes keyhive, and every 2 s.
+    // Keyhive cache refresh: whenever a frame changes keyhive, and every 5 min.
     // After each rebuild it starts a round with each peer the rebuild changed
     // something for, so clients hear of grants without waiting for their own
     // timers.

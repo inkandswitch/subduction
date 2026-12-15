@@ -222,8 +222,9 @@ in {
           `--keyhive-cache-refresh <bool>`).
 
           It rebuilds the keyhive event cache when a peer's frame changes
-          keyhive (and every 2 s), then starts a sync round with each
-          connected peer whose shared events changed, so clients get grants
+          keyhive (and every 5 min as a safety net), then starts a sync
+          round with each connected peer that speaks Keyhive and whose
+          shared events changed, so clients get grants
           and revocations without waiting for their own timers. With it
           off, each round is answered from keyhive directly, which costs
           more per round, and clients only hear of changes when their own
