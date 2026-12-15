@@ -5,7 +5,14 @@
     nixpkgs.url = "nixpkgs/nixos-26.11";
     nixos-unstable.url = "nixpkgs/nixos-unstable-small";
 
-    command-utils.url = "git+https://tangled.org/expede.wtf/nix-command-utils";
+    command-utils = {
+      url = "git+https://tangled.org/expede.wtf/nix-command-utils";
+      inputs = {
+        flake-utils.follows = "flake-utils";
+        nixpkgs.follows = "nixpkgs";
+      };
+    };
+
     flake-utils.url = "github:numtide/flake-utils";
 
     rust-overlay = {
