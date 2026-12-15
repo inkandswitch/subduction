@@ -14,7 +14,7 @@ use sedimentree_core::{
     codec::{
         decode::Decode,
         encode::Encode,
-        error::{DecodeError, InvalidSchema},
+        error::{DecodeError, UnknownSchema},
     },
     crypto::fingerprint::FingerprintSeed,
     id::SedimentreeId,
@@ -102,9 +102,12 @@ impl Decode for TestWireMessage {
             subduction_ephemeral::message::EPHEMERAL_SCHEMA => {
                 EphemeralMessage::try_decode(buf).map(TestWireMessage::Ephemeral)
             }
-            _ => Err(InvalidSchema {
-                expected: subduction_core::connection::message::MESSAGE_SCHEMA,
+            _ => Err(UnknownSchema {
                 got: schema,
+                accepted: &[
+                    subduction_core::connection::message::MESSAGE_SCHEMA,
+                    subduction_ephemeral::message::EPHEMERAL_SCHEMA,
+                ],
             }
             .into()),
         }
