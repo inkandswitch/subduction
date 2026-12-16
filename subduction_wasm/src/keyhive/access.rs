@@ -313,6 +313,19 @@ impl KeyhiveAccess<Local> for WasmKeyhive {
         .boxed_local()
     }
 
+    fn shared_event_hashes(
+        &self,
+        a: Identifier,
+        b: Identifier,
+    ) -> <Local as FutureForm>::Future<'_, AccessResult<BTreeSet<EventHash>>> {
+        async move {
+            let a = self.event_hashes_for_agent(a).await?;
+            let b = self.event_hashes_for_agent(b).await?;
+            Ok(a.intersection(&b).copied().collect())
+        }
+        .boxed_local()
+    }
+
     fn event_hashes_for_agent(
         &self,
         id: Identifier,

@@ -28,7 +28,12 @@
 //! When peers don't yet know each other's identity, the protocol handles
 //! requesting and sending contact cards before initiating sync.
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
 
 use async_lock::Mutex;
 use dupe::Dupe;
@@ -63,9 +68,9 @@ const PAIR_SET_DIGEST_CONTEXT: &str = "subduction_keyhive 2026-12 pair set diges
 /// Digest a peer pair's event set.
 ///
 /// BLAKE3 over the count and the hashes in ascending order, as
-/// `keyline::contract::set_digest` digests a certificate set. Taking the
-/// [`AgentHashMap`] itself keeps the hashes sorted and distinct, so the
-/// digest depends only on the set.
+/// `keyline::contract::set_digest` digests a certificate set. Taking a
+/// [`BTreeSet`] keeps the hashes sorted and distinct, so the digest depends
+/// only on the set.
 ///
 /// Not an XOR of the hashes: XOR is linear, so anyone who can mint a
 /// few hundred events two peers both see can solve for subsets that make
@@ -74,13 +79,13 @@ const PAIR_SET_DIGEST_CONTEXT: &str = "subduction_keyhive 2026-12 pair set diges
 ///
 /// Hashes are fed to BLAKE3 in batches of up to 16 KiB: one 32-byte `update`
 /// per hash leaves out its SIMD path and costs about three times as much.
-fn pair_set_digest(pair: &AgentHashMap) -> PairDigest {
+fn pair_set_digest(pair: &BTreeSet<EventHash>) -> PairDigest {
     const BATCH_BYTES: usize = 16 * 1024;
 
     let mut hasher = blake3::Hasher::new_derive_key(PAIR_SET_DIGEST_CONTEXT);
     hasher.update(&(pair.len() as u64).to_be_bytes());
     let mut batch = Vec::with_capacity(BATCH_BYTES.min(pair.len() * 32));
-    for hash in pair.keys() {
+    for hash in pair {
         batch.extend_from_slice(hash);
         if batch.len() >= BATCH_BYTES {
             hasher.update(&batch);
@@ -350,7 +355,7 @@ where
                 continue;
             }
 
-            let pair = match self.get_events_for_peer_pair(target_id).await {
+            let pair = match self.get_event_hashes_for_peer_pair(target_id).await {
                 Ok(pair) => pair,
                 Err(e) => {
                     tracing::warn!(
@@ -362,7 +367,7 @@ where
                 }
             };
             if let Some(hashes) = pair {
-                let found: Vec<EventHash> = hashes.keys().copied().collect();
+                let found: Vec<EventHash> = hashes.into_iter().collect();
                 let pending = self.get_pending_hashes().await?;
 
                 let message = Message::SyncRequest {
@@ -585,7 +590,7 @@ where
             "handling sync request"
         );
 
-        let Some(local_events) = self.get_events_for_peer_pair(&sender_id).await? else {
+        let Some(local) = self.get_event_hashes_for_peer_pair(&sender_id).await? else {
             // We don't know this peer. Request their contact card.
             tracing::debug!(from = %sender_id, "no agent found, requesting contact card");
             let msg = Message::RequestContactCard {
@@ -599,7 +604,7 @@ where
         let our_pending_hashes = self.get_pending_hashes().await?;
 
         // Compute totals from the original collections before building sets.
-        let sync_responder_total = (local_events.len() + our_pending_hashes.len()) as u64;
+        let sync_responder_total = (local.len() + our_pending_hashes.len()) as u64;
         let sync_requester_total = (peer_found.len() + peer_pending.len()) as u64;
 
         // Build sets for comparison.
@@ -608,17 +613,21 @@ where
         let our_pending_set: Set<EventHash> = our_pending_hashes.iter().copied().collect();
 
         // Ops to send = local - (peer_found U peer_pending)
-        let mut found_ops: Vec<Arc<[u8]>> = Vec::new();
-        for (h, event_bytes) in &local_events {
-            if !peer_found_set.contains(h) && !peer_pending_set.contains(h) {
-                found_ops.push(event_bytes.dupe());
-            }
-        }
+        let to_send: BTreeSet<EventHash> = local
+            .iter()
+            .filter(|h| !peer_found_set.contains(*h) && !peer_pending_set.contains(*h))
+            .copied()
+            .collect();
+        let found_ops: Vec<Arc<[u8]>> = self
+            .our_event_bytes(&to_send)
+            .await?
+            .into_values()
+            .collect();
 
         // Ops to request = peer_found - (local U our_pending)
         let requested: Vec<EventHash> = peer_found
             .into_iter()
-            .filter(|h| !local_events.contains_key(h) && !our_pending_set.contains(h))
+            .filter(|h| !local.contains(h) && !our_pending_set.contains(h))
             .collect();
 
         tracing::debug!(
@@ -903,11 +912,11 @@ where
 
     /// Get the intersection of event hashes accessible to both us and a peer.
     ///
-    /// Returns `None` if the peer is unknown (no agent found in keyhive).
-    async fn get_events_for_peer_pair(
+    /// Returns `None` if either agent is unknown to keyhive.
+    async fn get_event_hashes_for_peer_pair(
         &self,
         peer_id: &KeyhivePeerId,
-    ) -> Result<Option<AgentHashMap>, KeyhiveProtocolError<K, Conn, Async>> {
+    ) -> Result<Option<BTreeSet<EventHash>>, KeyhiveProtocolError<K, Conn, Async>> {
         let our_id = self
             .peer_id
             .to_identifier()
@@ -916,39 +925,46 @@ where
             .to_identifier()
             .map_err(ProtocolError::InvalidIdentifier)?;
 
-        let shared = {
-            let keyhive = { self.keyhive.lock().await.dupe() };
-
-            if !keyhive
-                .is_known_agent(our_id)
+        let keyhive = { self.keyhive.lock().await.dupe() };
+        if !keyhive
+            .is_known_agent(our_id)
+            .await
+            .map_err(ProtocolError::Keyhive)?
+            || !keyhive
+                .is_known_agent(their_id)
                 .await
                 .map_err(ProtocolError::Keyhive)?
-                || !keyhive
-                    .is_known_agent(their_id)
-                    .await
-                    .map_err(ProtocolError::Keyhive)?
-            {
-                return Ok(None);
-            }
+        {
+            return Ok(None);
+        }
 
-            // Only the events both are sent are returned, so an implementation
-            // need not encode or copy the rest.
-            let their_hashes = keyhive
-                .event_hashes_for_agent(their_id)
-                .await
-                .map_err(ProtocolError::Keyhive)?;
-            keyhive
-                .events_for_agent(our_id, Some(&their_hashes))
-                .await
-                .map_err(ProtocolError::Keyhive)?
-        };
+        keyhive
+            .shared_event_hashes(our_id, their_id)
+            .await
+            .map(Some)
+            .map_err(ProtocolError::Keyhive)
+    }
 
-        Ok(Some(
-            shared
-                .into_iter()
-                .map(|(h, bytes)| (h, Arc::from(bytes)))
-                .collect(),
-        ))
+    /// The bytes of the events in `hashes` that this side is sent.
+    async fn our_event_bytes(
+        &self,
+        hashes: &BTreeSet<EventHash>,
+    ) -> Result<BTreeMap<EventHash, Arc<[u8]>>, KeyhiveProtocolError<K, Conn, Async>> {
+        if hashes.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let our_id = self
+            .peer_id
+            .to_identifier()
+            .map_err(ProtocolError::InvalidIdentifier)?;
+        let keyhive = { self.keyhive.lock().await.dupe() };
+        Ok(keyhive
+            .events_for_agent(our_id, Some(hashes))
+            .await
+            .map_err(ProtocolError::Keyhive)?
+            .into_iter()
+            .map(|(h, bytes)| (h, Arc::from(bytes)))
+            .collect())
     }
 
     /// Get pending event hashes as `Vec<EventHash>`.
@@ -972,17 +988,19 @@ where
         sender_id: &KeyhivePeerId,
         requested: &[EventHash],
     ) -> Result<Vec<Arc<[u8]>>, KeyhiveProtocolError<K, Conn, Async>> {
-        let Some(pair) = self.get_events_for_peer_pair(sender_id).await? else {
+        let Some(pair) = self.get_event_hashes_for_peer_pair(sender_id).await? else {
             return Ok(Vec::new());
         };
-
-        let mut result = Vec::with_capacity(requested.len().min(pair.len()));
-        for h in requested {
-            if let Some(bytes) = pair.get(h) {
-                result.push(bytes.dupe());
-            }
-        }
-        Ok(result)
+        let requested_for_pair: BTreeSet<EventHash> = requested
+            .iter()
+            .filter(|h| pair.contains(*h))
+            .copied()
+            .collect();
+        let bytes = self.our_event_bytes(&requested_for_pair).await?;
+        Ok(requested
+            .iter()
+            .filter_map(|h| bytes.get(h).map(Dupe::dupe))
+            .collect())
     }
 
     /// Ingest `events`, returning whether keyhive's op count changed.
@@ -1210,7 +1228,7 @@ where
         &self,
         peer: &KeyhivePeerId,
     ) -> Result<Option<(u64, PairDigest)>, KeyhiveProtocolError<K, Conn, Async>> {
-        let Some(pair) = self.get_events_for_peer_pair(peer).await? else {
+        let Some(pair) = self.get_event_hashes_for_peer_pair(peer).await? else {
             return Ok(None);
         };
         let (hash_count, digest) = (pair.len(), pair_set_digest(&pair));
@@ -1282,7 +1300,7 @@ where
             // Keyhive does not know a peer before its contact card, so the
             // pair is empty until then. A pair that cannot be read leaves the
             // peer owed, to be compared again on the next pass.
-            let pair = match self.get_events_for_peer_pair(&peer).await {
+            let pair = match self.get_event_hashes_for_peer_pair(&peer).await {
                 Ok(pair) => pair.unwrap_or_default(),
                 Err(error) => {
                     tracing::debug!(%peer, %error, "keyhive pair for a changed-peer check failed");
@@ -1362,8 +1380,6 @@ where
 )]
 mod tests {
     use super::*;
-    #[cfg(feature = "bolero")]
-    use alloc::collections::BTreeSet;
     use keyhive_codec::traits::{Decode, Encode};
     use keyhive_core::event::static_event::StaticEvent;
     use sedimentree_core::codec::encode::Encode as _;
@@ -3122,6 +3138,50 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn requested_events_outside_the_pair_are_not_sent() {
+        let TwoPeerHarness {
+            alice_proto,
+            alice_kh,
+            alice_id,
+            bob_id,
+            ..
+        } = exchange_contact_cards_and_setup().await;
+        {
+            let kh = alice_kh.lock().await;
+            create_group_with_read_members(&kh, &[&bob_id]).await;
+            kh.generate_doc(vec![], nonempty![[9u8; 32]])
+                .await
+                .expect("generate_doc");
+        }
+
+        let pair = alice_proto
+            .get_event_hashes_for_peer_pair(&bob_id)
+            .await
+            .expect("pair")
+            .expect("bob is known");
+        let alice_only = alice_kh
+            .lock()
+            .await
+            .event_hashes_for_agent(alice_id.to_identifier().expect("alice"))
+            .await
+            .expect("alice's hashes")
+            .into_iter()
+            .find(|h| !pair.contains(h))
+            .expect("alice reaches an event bob does not");
+        let shared = *pair.first().expect("they share an event");
+
+        let sent = alice_proto
+            .get_event_bytes_for_requested(&bob_id, &[alice_only, shared])
+            .await
+            .expect("bytes");
+        let expected = alice_proto
+            .our_event_bytes(&BTreeSet::from([shared]))
+            .await
+            .expect("shared bytes");
+        assert_eq!(sent, expected.into_values().collect::<Vec<_>>());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn total_ops_increases_after_local_mutation() {
         let (protocol, _) = make_protocol().await;
         let before = protocol.total_ops().await.unwrap();
@@ -3302,8 +3362,8 @@ mod tests {
             .expect("alice failed to handle fallback message");
     }
 
-    fn pair_of(hashes: &[EventHash]) -> AgentHashMap {
-        hashes.iter().map(|h| (*h, Arc::from(&[][..]))).collect()
+    fn pair_of(hashes: &[EventHash]) -> BTreeSet<EventHash> {
+        hashes.iter().copied().collect()
     }
 
     /// Sets of the same size whose XORs agree must still digest differently:
@@ -3337,10 +3397,7 @@ mod tests {
         bolero::check!()
             .with_type::<(BTreeSet<EventHash>, BTreeSet<EventHash>)>()
             .for_each(|(a, b)| {
-                let digest = |set: &BTreeSet<EventHash>| {
-                    pair_set_digest(&set.iter().map(|h| (*h, Arc::from(&[][..]))).collect())
-                };
-                assert_eq!(digest(a) == digest(b), a == b);
+                assert_eq!(pair_set_digest(a) == pair_set_digest(b), a == b);
             });
     }
 
@@ -3354,10 +3411,7 @@ mod tests {
             .for_each(|(set, extra)| {
                 let mut bigger = set.clone();
                 if bigger.insert(*extra) {
-                    let digest = |s: &BTreeSet<EventHash>| {
-                        pair_set_digest(&s.iter().map(|h| (*h, Arc::from(&[][..]))).collect())
-                    };
-                    assert_ne!(digest(set), digest(&bigger));
+                    assert_ne!(pair_set_digest(set), pair_set_digest(&bigger));
                 }
             });
     }
