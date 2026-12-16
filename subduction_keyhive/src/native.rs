@@ -125,21 +125,24 @@ where
         within: Option<&'a BTreeSet<EventHash>>,
     ) -> F::Future<'a, Result<BTreeMap<EventHash, EventBytes>, NativeKeyhiveError<K::Error>>> {
         F::from_future(async move {
-            // Keyhive keeps every agent's events until what they are computed
-            // from changes, so this costs one agent's lookup, not a walk.
             let all = Keyhive::all_agent_events(self).await?;
-            Ok(all
-                .digests_for(id)
-                .into_iter()
-                .filter_map(|digest| {
-                    let hash = digest_to_bytes(&digest);
-                    if !within.is_none_or(|within| within.contains(&hash)) {
-                        return None;
-                    }
-                    let event = all.events.get(&digest)?;
-                    Some((hash, encode_value(&StaticEvent::from(event.clone()))))
-                })
-                .collect())
+            let reachable = all.reachable(id);
+            let encode = |digest: &Digest<Event<T>>| {
+                let event = all.events.get(digest)?;
+                Some((
+                    digest_to_bytes(digest),
+                    encode_value(&StaticEvent::from(event.clone())),
+                ))
+            };
+            Ok(match within {
+                Some(within) => within
+                    .iter()
+                    .map(|hash| Digest::from(*hash))
+                    .filter(|digest| reachable.contains(digest))
+                    .filter_map(|digest| encode(&digest))
+                    .collect(),
+                None => reachable.iter().filter_map(encode).collect(),
+            })
         })
     }
 
@@ -148,9 +151,20 @@ where
         id: Identifier,
     ) -> F::Future<'_, Result<BTreeSet<EventHash>, NativeKeyhiveError<K::Error>>> {
         F::from_future(async move {
-            Ok(Keyhive::all_agent_events(self)
-                .await?
-                .digests_for(id)
+            let all = Keyhive::all_agent_events(self).await?;
+            Ok(all.reachable(id).iter().map(digest_to_bytes).collect())
+        })
+    }
+
+    fn shared_event_hashes(
+        &self,
+        a: Identifier,
+        b: Identifier,
+    ) -> F::Future<'_, Result<BTreeSet<EventHash>, NativeKeyhiveError<K::Error>>> {
+        F::from_future(async move {
+            let all = Keyhive::all_agent_events(self).await?;
+            Ok(all
+                .shared_digests(a, b)
                 .iter()
                 .map(digest_to_bytes)
                 .collect())
