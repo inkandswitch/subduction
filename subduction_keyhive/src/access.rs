@@ -65,6 +65,14 @@ pub trait KeyhiveAccess<F: FutureForm> {
         id: Identifier,
     ) -> F::Future<'_, Result<BTreeSet<EventHash>, Self::Error>>;
 
+    /// The hashes of the events both `a` and `b` are sent (the intersection of
+    /// [`Self::event_hashes_for_agent`] for each).
+    fn shared_event_hashes(
+        &self,
+        a: Identifier,
+        b: Identifier,
+    ) -> F::Future<'_, Result<BTreeSet<EventHash>, Self::Error>>;
+
     /// Sign `payload` as this keyhive, returning the `KH` frame of the
     /// `Signed<Bytes>` which `SignedMessage::verify` decodes.
     fn sign_bytes(&self, payload: Vec<u8>) -> F::Future<'_, Result<Vec<u8>, Self::Error>>;
