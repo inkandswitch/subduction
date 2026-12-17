@@ -1,0 +1,156 @@
+//! Inputs and completion errors for local record writes.
+
+use alloc::vec::Vec;
+use sedimentree_core::{
+    blob::{Blob, BlobMeta},
+    fragment::Fragment,
+    id::SedimentreeId,
+    loose_commit::LooseCommit,
+    sedimentree::Sedimentree,
+};
+
+use super::forwarding::{Record, Records};
+use crate::storage::mutation::MutationError;
+
+/// A set of records and their blobs to write to one tree.
+#[derive(Debug, Default)]
+pub struct Batch {
+    pub(super) commits: Vec<(LooseCommit, Blob)>,
+    pub(super) fragments: Vec<(Fragment, Blob)>,
+}
+
+impl Batch {
+    /// Assemble a batch. The node checks tree IDs before signing and verifies
+    /// that all blobs match their metadata before persisting any records.
+    #[must_use]
+    pub const fn new(commits: Vec<(LooseCommit, Blob)>, fragments: Vec<(Fragment, Blob)>) -> Self {
+        Self { commits, fragments }
+    }
+
+    pub(super) const fn is_empty(&self) -> bool {
+        self.commits.is_empty() && self.fragments.is_empty()
+    }
+
+    pub(super) fn belongs_to(&self, id: SedimentreeId) -> bool {
+        self.commits
+            .iter()
+            .all(|(commit, _)| commit.sedimentree_id() == id)
+            && self
+                .fragments
+                .iter()
+                .all(|(fragment, _)| fragment.sedimentree_id() == id)
+    }
+
+    pub(super) fn forwarding_records(&self) -> Option<Records> {
+        Records::new(
+            self.commits
+                .iter()
+                .map(|(commit, _)| Record::Commit(commit.head()))
+                .chain(
+                    self.fragments
+                        .iter()
+                        .map(|(fragment, _)| Record::Fragment(fragment.head())),
+                ),
+        )
+    }
+
+    /// Match the records of a whole tree to their blobs by metadata.
+    ///
+    /// # Errors
+    /// Returns [`MissingBlob`] if a record has no matching blob.
+    pub fn from_tree(tree: &Sedimentree, blobs: Vec<Blob>) -> Result<Self, MissingBlob> {
+        let blobs: alloc::collections::BTreeMap<_, _> =
+            blobs.into_iter().map(|blob| (blob.meta(), blob)).collect();
+        let commits = tree
+            .loose_commits()
+            .map(|commit| {
+                let meta = commit.blob_meta();
+                blobs
+                    .get(meta)
+                    .cloned()
+                    .map(|blob| (commit.clone(), blob))
+                    .ok_or(MissingBlob(*meta))
+            })
+            .collect::<Result<_, _>>()?;
+        let fragments = tree
+            .fragments()
+            .map(|fragment| {
+                let meta = fragment.summary().blob_meta();
+                blobs
+                    .get(&meta)
+                    .cloned()
+                    .map(|blob| (fragment.clone(), blob))
+                    .ok_or(MissingBlob(meta))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self::new(commits, fragments))
+    }
+}
+
+impl From<(LooseCommit, Blob)> for Batch {
+    fn from(commit: (LooseCommit, Blob)) -> Self {
+        Self::new(alloc::vec![commit], Vec::new())
+    }
+}
+
+impl From<(Fragment, Blob)> for Batch {
+    fn from(fragment: (Fragment, Blob)) -> Self {
+        Self::new(Vec::new(), alloc::vec![fragment])
+    }
+}
+
+impl From<Vec<(LooseCommit, Blob)>> for Batch {
+    fn from(commits: Vec<(LooseCommit, Blob)>) -> Self {
+        Self::new(commits, Vec::new())
+    }
+}
+
+impl From<Vec<(Fragment, Blob)>> for Batch {
+    fn from(fragments: Vec<(Fragment, Blob)>) -> Self {
+        Self::new(Vec::new(), fragments)
+    }
+}
+
+/// A tree record references a blob not supplied to [`Batch::from_tree`].
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("no matching blob for {0:?}")]
+pub struct MissingBlob(pub BlobMeta);
+
+/// Options for a local write.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AddOptions {
+    /// Whether to schedule background forwarding after persistence.
+    pub sync: WriteSync,
+    /// Reject a locally registered ID.
+    pub if_absent: bool,
+}
+
+/// Why a local write could not be acknowledged.
+#[derive(Debug, thiserror::Error)]
+pub enum AddError<E> {
+    /// The local ID is already registered.
+    #[error("tree already exists")]
+    AlreadyExists,
+    /// A conditional add requires at least one record.
+    #[error("conditional creation requires a nonempty batch")]
+    EmptyBatch,
+    /// At least one record belongs to a tree other than the target.
+    #[error("record belongs to a different sedimentree")]
+    WrongTree,
+    /// A blob does not agree with its metadata.
+    #[error(transparent)]
+    BlobMismatch(#[from] subduction_crypto::verified_meta::BlobMismatch),
+    /// Persistence failed or was interrupted.
+    #[error(transparent)]
+    Mutation(#[from] MutationError<E>),
+}
+
+/// Network work to start after a local write.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum WriteSync {
+    /// Persist without initiating network work.
+    #[default]
+    LocalOnly,
+    /// Schedule best-effort background forwarding without waiting for peers.
+    Forward,
+}

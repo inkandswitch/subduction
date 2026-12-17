@@ -56,7 +56,7 @@ function fixture(t, name, brokenEntry) {
         function createMemorySigner() { return { peerId: () => "33".repeat(32) }; }
         function createMemoryStorage() { return {}; }
         class Subduction {
-          async storeCommit(tree, commit) { record(); this.head = commit.head; }
+          async add(tree, { commits: [commit] }) { record(); this.head = commit.head; }
           async getHeads() { return ${entry === brokenEntry ? "[]" : "[this.head]"}; }
           async close() {}
           free() {}

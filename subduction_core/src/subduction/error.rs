@@ -3,7 +3,7 @@
 use core::fmt;
 
 use future_form::FutureForm;
-use sedimentree_core::{blob::Blob, crypto::digest::Digest, id::SedimentreeId};
+use sedimentree_core::id::SedimentreeId;
 use thiserror::Error;
 
 use crate::{
@@ -94,7 +94,15 @@ where
     fn from(error: crate::storage::mutation::MutationError<Store::Error>) -> Self {
         match error {
             crate::storage::mutation::MutationError::Storage(error) => Self::Storage(error),
-            crate::storage::mutation::MutationError::Closed => Self::StorageInterrupted,
+            crate::storage::mutation::MutationError::BlobMismatch(error) => {
+                Self::BlobMismatch(error)
+            }
+            crate::storage::mutation::MutationError::Earlier(message) => {
+                Self::Load(crate::watch::LoadError::Operation(message))
+            }
+            crate::storage::mutation::MutationError::Closed
+            | crate::storage::mutation::MutationError::Superseded
+            | crate::storage::mutation::MutationError::Deleting => Self::StorageInterrupted,
         }
     }
 }
@@ -159,6 +167,10 @@ where
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[cfg_attr(feature = "bolero", derive(bolero::generator::TypeGenerator))]
 pub enum AddConnectionError<D> {
+    /// Shutdown has sealed the node against new links.
+    #[error("cannot add connection: node is shutting down")]
+    ShuttingDown,
+
     /// The connection was disallowed by the [`ConnectionPolicy`].
     #[error("connection disallowed: {0}")]
     ConnectionDisallowed(D),
@@ -166,36 +178,6 @@ pub enum AddConnectionError<D> {
     /// Tried to send a message to a closed channel.
     #[error("tried to send to closed channel")]
     SendToClosedChannel,
-}
-
-/// An error that can occur during local write operations.
-#[derive(Debug, Error)]
-pub enum WriteError<
-    Async: FutureForm + ?Sized,
-    Store: Storage<Async>,
-    Conn: Connection<Async, WireMsg>,
-    WireMsg: Encode + Decode,
-    PutErr = core::convert::Infallible,
-> {
-    /// An I/O error occurred.
-    #[error(transparent)]
-    Io(#[from] IoError<Async, Store, Conn, WireMsg>),
-
-    /// Commit metadata exceeds a wire-format limit.
-    #[error(transparent)]
-    InvalidLooseCommit(#[from] sedimentree_core::loose_commit::InvalidLooseCommit),
-
-    /// Fragment metadata exceeds a wire-format limit.
-    #[error(transparent)]
-    InvalidFragment(#[from] sedimentree_core::fragment::InvalidFragment),
-
-    /// The storage policy rejected the write.
-    #[error("put disallowed: {0}")]
-    PutDisallowed(PutErr),
-
-    /// A required blob was not provided.
-    #[error("missing blob: {0}")]
-    MissingBlob(Digest<Blob>),
 }
 
 /// An error that can occur when sending requested data to a peer.

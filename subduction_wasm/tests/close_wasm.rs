@@ -6,7 +6,10 @@
 use futures::{FutureExt, future::poll_fn};
 use js_sys::{Object, Reflect};
 use sedimentree_core::{blob::Blob, id::SedimentreeId, loose_commit::id::CommitId};
-use subduction_core::timeout::Timeout;
+use subduction_core::{
+    subduction::{AddOptions, Batch},
+    timeout::Timeout,
+};
 use subduction_wasm::{
     memory_signer::JsMemorySigner,
     signer::JsSigner,
@@ -303,9 +306,9 @@ async fn disconnect_callback_can_reenter_close() {
 }
 
 #[wasm_bindgen_test]
-async fn decode_failure_uses_async_disconnect_and_close_tracks_its_result() {
+async fn undecodable_run_uses_async_disconnect_and_close_tracks_its_result() {
     use future_form::Local;
-    use subduction_core::transport::Transport;
+    use subduction_core::transport::{Transport, message::MAX_CONSECUTIVE_UNDECODABLE};
     for fail in [false, true] {
         let a = node(1, &storage(), None);
         let b = node(2, &storage(), None);
@@ -319,9 +322,12 @@ async fn decode_failure_uses_async_disconnect_and_close_tracks_its_result() {
         );
         connected.unwrap();
         accepted.unwrap();
-        Transport::<Local>::send_bytes(&tb, &[0xff, 0xff, 0xff])
-            .await
-            .unwrap();
+        // One undecodable frame is skipped; a full run ends the connection.
+        for _ in 0..MAX_CONSECUTIVE_UNDECODABLE {
+            Transport::<Local>::send_bytes(&tb, &[0xff, 0xff, 0xff])
+                .await
+                .unwrap();
+        }
         JsTimeout
             .timeout(
                 core::time::Duration::from_secs(3),
@@ -364,7 +370,11 @@ async fn close_before_background_start_is_idempotent_and_rejects_new_work() {
     assert_eq!(
         name(
             &node
-                .store_built_batch(&SedimentreeId::new([1; 32]), vec![], vec![])
+                .add(
+                    SedimentreeId::new([1; 32]),
+                    Batch::default(),
+                    AddOptions::default()
+                )
                 .await
                 .unwrap_err()
         ),
@@ -426,7 +436,22 @@ async fn close_does_not_rollback_an_already_started_storage_write() {
     let id = SedimentreeId::new([1; 32]);
     let head = CommitId::new([2; 32]);
     let blob = Blob::new(vec![1]);
-    let writing = node.store_commit(&id, &head, vec![], blob);
+    let writing = node.add(
+        id,
+        {
+            (
+                sedimentree_core::loose_commit::LooseCommit::new(
+                    id,
+                    head,
+                    (vec![]).into_iter().collect(),
+                    blob.meta(),
+                )
+                .expect("valid commit"),
+                blob,
+            )
+        },
+        AddOptions::default(),
+    );
     let closing = async {
         while Reflect::get(&store, &"release".into())
             .unwrap()

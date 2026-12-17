@@ -84,6 +84,9 @@ pub const REQUESTED_DATA_SEND_FAILURES_TOTAL: &str =
 /// (timed out or cancelled) — responses dead on arrival. Pairs with
 /// outbound queue dwell: dwell above the sync timeout manufactures these.
 pub const LATE_RESPONSES_TOTAL: &str = "subduction_late_responses_total";
+/// Inbound frames skipped because they did not decode: an unknown schema
+/// (protocol version skew) or a malformed frame (a peer bug).
+pub const FRAMES_UNDECODABLE_TOTAL: &str = "subduction_frames_undecodable_total";
 /// Keepalive pongs missed (one per miss, before the close threshold).
 /// Also counts cycles whose ping was dropped because the outbound queue
 /// was full — a wedged connection misses without any ping reaching the

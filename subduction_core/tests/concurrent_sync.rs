@@ -16,6 +16,10 @@ use std::{
     },
     time::Duration,
 };
+use subduction_core::{
+    subduction::{AddOptions, WriteSync},
+    test_utils::commit_record,
+};
 
 use futures::StreamExt;
 
@@ -44,6 +48,11 @@ use subduction_core::{
 };
 use subduction_crypto::{signer::memory::MemorySigner, verified_meta::VerifiedMeta};
 use testresult::TestResult;
+
+const FORWARD: AddOptions = AddOptions {
+    sync: WriteSync::Forward,
+    if_absent: false,
+};
 
 extern crate alloc;
 
@@ -371,7 +380,11 @@ async fn full_sync_with_peer_is_concurrent() -> TestResult {
             b
         });
         alice
-            .add_commit(sed_id, commit_id, BTreeSet::new(), make_blob(i))
+            .add(
+                sed_id,
+                commit_record(sed_id, commit_id, BTreeSet::new(), make_blob(i)),
+                FORWARD,
+            )
             .await?;
 
         // Bob also needs to know about this sedimentree ID so the handler
@@ -382,8 +395,12 @@ async fn full_sync_with_peer_is_concurrent() -> TestResult {
             b[1] = 0xBB;
             b
         });
-        bob.add_commit(sed_id, bob_commit_id, BTreeSet::new(), make_blob(i + 100))
-            .await?;
+        bob.add(
+            sed_id,
+            commit_record(sed_id, bob_commit_id, BTreeSet::new(), make_blob(i + 100)),
+            FORWARD,
+        )
+        .await?;
     }
 
     // Connect the two nodes
@@ -471,7 +488,11 @@ async fn many_independent_sync_with_peer_calls_are_concurrent() -> TestResult {
             b
         });
         alice
-            .add_commit(sed_id, alice_commit, BTreeSet::new(), make_blob(i))
+            .add(
+                sed_id,
+                commit_record(sed_id, alice_commit, BTreeSet::new(), make_blob(i)),
+                FORWARD,
+            )
             .await?;
 
         let bob_commit = CommitId::new({
@@ -480,8 +501,12 @@ async fn many_independent_sync_with_peer_calls_are_concurrent() -> TestResult {
             b[1] = 0xBB;
             b
         });
-        bob.add_commit(sed_id, bob_commit, BTreeSet::new(), make_blob(i + 100))
-            .await?;
+        bob.add(
+            sed_id,
+            commit_record(sed_id, bob_commit, BTreeSet::new(), make_blob(i + 100)),
+            FORWARD,
+        )
+        .await?;
     }
 
     // Connect the two nodes

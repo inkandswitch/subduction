@@ -34,7 +34,7 @@ authors = [
 
 [workspace.dependencies]
 # Internal crates
-automerge_subduction_wasm = { version = "0.23.0", path = "automerge_subduction_wasm", default-features = false }
+automerge_subduction_wasm = { version = "0.24.0-staging.0", path = "automerge_subduction_wasm", default-features = false }
 sedimentree_core = { version = "0.18.0", path = "sedimentree_core", default-features = false }
 sedimentree_fs_storage = { version = "0.16.0", path = "sedimentree_fs_storage" }
 sedimentree_wasm = { version = "0.21.0", path = "sedimentree_wasm" }
@@ -98,11 +98,11 @@ hyper = { version = "1.6", default-features = false }
 hyper-util = { version = "0.1", default-features = false }
 js-sys = { version = "=0.3.98", default-features = false }
 keyhive_codec = { version = "0.1.0", default-features = false }
-keyhive_content = { version = "0.5.0", default-features = false }
-keyhive_core = "0.13.0"
-keyhive_crypto = { version = "0.7.0", default-features = false }
-keyline = { version = "0.5.0", default-features = false }
-keyline_memory = { version = "0.5.0", default-features = false }
+keyhive_content = { version = "0.6.0", default-features = false }
+keyhive_core = "0.15.0"
+keyhive_crypto = { version = "0.7.1", default-features = false }
+keyline = { version = "0.6.0", default-features = false }
+keyline_memory = { version = "0.6.0", default-features = false }
 metrics = "0.24.6"
 metrics-exporter-prometheus = "0.18.3"
 metrics-process = "2.0"
@@ -302,3 +302,4 @@ opt-level = 2
 
 [profile.wasm-debug.package.sedimentree_core]
 opt-level = 2
+

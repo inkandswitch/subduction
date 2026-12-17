@@ -158,7 +158,9 @@ async fn watching_waits_for_cancelled_mutations_to_settle_then_publishes_or_reco
                 match observed_event(&mut stream).await {
                     WatchEvent::Item(_) => count += 1,
                     WatchEvent::StorageChecked => break,
-                    WatchEvent::PeerStates { .. } | WatchEvent::RescanRequired => {
+                    WatchEvent::Lookup(_)
+                    | WatchEvent::PeerStates { .. }
+                    | WatchEvent::RescanRequired => {
                         panic!("ordered recovery")
                     }
                 }
@@ -181,6 +183,54 @@ async fn watching_waits_for_cancelled_mutations_to_settle_then_publishes_or_reco
             }
         }
     }
+}
+
+#[tokio::test]
+async fn direct_blob_reads_observe_only_when_no_write_is_pending() {
+    use crate::watch::WatchEvent;
+    let backend = MemoryStorage::new();
+    let node = watched_node(backend.clone());
+    let mut stream = node.load_and_watch(ID);
+    assert!(matches!(
+        observed_event(&mut stream).await,
+        WatchEvent::StorageChecked
+    ));
+
+    // The bytes are visible but the writer hasn't announced them. A direct
+    // read should neither wait for settlement nor mistake this for an external edit.
+    let (started, release) = backend.gate_next_commit();
+    let putter = node.storage.local_putter(ID);
+    let mut write = Box::pin(putter.save_commit(item(1).await));
+    assert!(write.as_mut().now_or_never().is_none());
+    started.recv().await.expect("unsettled write");
+    let blobs = node
+        .get_blobs(ID)
+        .now_or_never()
+        .expect("direct read must not wait");
+    assert_eq!(blobs.expect("read").expect("visible").len(), 1);
+    release.send(Ok(())).await.expect("release");
+    write.await.expect("settle");
+    assert!(matches!(
+        observed_event(&mut stream).await,
+        WatchEvent::Item(_)
+    ));
+
+    // The same API must notice an unannounced write once the tree is idle.
+    persist(&putter.as_fetcher(), item(2).await)
+        .await
+        .expect("external write");
+    assert_eq!(
+        node.get_blobs(ID)
+            .await
+            .expect("read")
+            .expect("visible")
+            .len(),
+        2
+    );
+    assert!(matches!(
+        observed_event(&mut stream).await,
+        WatchEvent::RescanRequired
+    ));
 }
 
 #[tokio::test]
@@ -273,6 +323,81 @@ async fn aborted_watch_driver_wakes_pending_read_and_does_not_end_mutation_admis
         .expect("other work still admitted");
 }
 
+#[tokio::test]
+async fn barrier_captures_only_admitted_mutations_on_the_selected_tree() {
+    let backend = MemoryStorage::new();
+    let node = watched_node(backend.clone());
+    let (started, release) = backend.gate_next_commit();
+    let putter = node.storage.local_putter(ID);
+    let mut write = Box::pin(putter.save_commit(item(1).await));
+    assert!(write.as_mut().now_or_never().is_none());
+    started.recv().await.expect("write has reached storage");
+
+    let other = SedimentreeId::new([84; 32]);
+    assert!(
+        node.mutation_barrier(Some(&[other]))
+            .wait()
+            .await
+            .is_empty()
+    );
+    node.storage
+        .local_putter(other)
+        .save_sedimentree_id()
+        .await
+        .expect("unrelated storage is not blocked");
+    let mut flush = Box::pin(node.mutation_barrier(Some(&[ID])).wait());
+    assert!(flush.as_mut().now_or_never().is_none());
+
+    release
+        .send(Err(failure()))
+        .await
+        .expect("fail persistence");
+    assert!(write.await.is_err());
+    assert_eq!(flush.await.first().expect("persistence failure").tree, ID);
+    assert!(node.mutation_barrier(None).wait().await.is_empty());
+}
+
+#[tokio::test]
+async fn deletion_drains_already_admitted_writes() {
+    let backend = MemoryStorage::new();
+    let node = watched_node(backend.clone());
+    let (started, release) = backend.gate_next_commit();
+    let putter = node.storage.local_putter(ID);
+    let mut write = Box::pin(putter.save_commit(item(1).await));
+    assert!(write.as_mut().now_or_never().is_none());
+    started.recv().await.expect("write has reached storage");
+    let mut delete = Box::pin(node.remove_sedimentree(ID));
+    assert!(delete.as_mut().now_or_never().is_none());
+    drop(write);
+    let mut flush = Box::pin(node.mutation_barrier(Some(&[ID])).wait());
+    assert!(flush.as_mut().now_or_never().is_none());
+    release.send(Ok(())).await.expect("settle write");
+    assert!(flush.await.is_empty());
+    delete.await.expect("delete after persistence");
+    assert!(node.get_heads(ID).await.expect("read heads").is_none());
+}
+
+#[tokio::test]
+async fn deletion_ends_only_the_watches_for_its_original_tree_generation() {
+    use crate::watch::{LoadError, WatchEvent};
+    let node = watched_node(MemoryStorage::new());
+    let mut watch = node.load_and_watch(ID);
+    let other = SedimentreeId::new([84; 32]);
+    let mut sibling = node.load_and_watch(other);
+    node.remove_sedimentree(ID).await.expect("delete");
+    assert!(matches!(watch.next().await, Some(Err(LoadError::Deleted))));
+    assert!(watch.next().await.is_none());
+    assert!(matches!(
+        observed_event(&mut sibling).await,
+        WatchEvent::StorageChecked
+    ));
+    let mut fresh = node.load_and_watch(ID);
+    assert!(matches!(
+        observed_event(&mut fresh).await,
+        WatchEvent::StorageChecked
+    ));
+}
+
 const ID: SedimentreeId = SedimentreeId::new([83; 32]);
 
 async fn item(n: u8) -> VerifiedMeta<LooseCommit> {
@@ -322,7 +447,7 @@ async fn successful_cold_write_does_not_read_storage_or_populate_cache() {
     assert!(
         fetcher
             .coordination()
-            .prepare_read()
+            .wait_for_mutations()
             .now_or_never()
             .is_some(),
         "write has finished"
@@ -368,7 +493,7 @@ async fn successful_resident_write_updates_cache_without_reading_storage() {
     assert!(
         fetcher
             .coordination()
-            .prepare_read()
+            .wait_for_mutations()
             .now_or_never()
             .is_some(),
         "write has finished"
@@ -413,7 +538,7 @@ async fn eviction_during_write_does_not_trigger_repopulation() {
     assert!(
         fetcher
             .coordination()
-            .prepare_read()
+            .wait_for_mutations()
             .now_or_never()
             .is_some(),
         "write has finished"
@@ -504,11 +629,12 @@ async fn pre_failure_scan_cannot_repopulate_after_invalidation() {
     let (storage, cache) = managed(MemoryStorage::new(), TokioSpawn);
     save(&cache, &storage, 1).await;
     let fetcher = storage.local_fetcher(ID);
-    let read = fetcher
-        .coordination()
-        .prepare_cache_read::<Sendable, _>(&cache, Some(()))
-        .await;
-    let old = ingest::load_tree(&fetcher).await.expect("scan");
+    let (metadata, read) = fetcher
+        .scan_metadata()
+        .await
+        .expect("scan")
+        .for_cache::<Sendable, _>(&cache, Some(()));
+    let old = ingest::build_tree(metadata);
     assert!(
         complete(
             &cache,
@@ -538,11 +664,12 @@ async fn scan_overlapped_by_a_completed_write_retries_into_the_resident_entry() 
     let (storage, cache) = managed(MemoryStorage::new(), TokioSpawn);
     save(&cache, &storage, 1).await;
     let fetcher = storage.local_fetcher(ID);
-    let read = fetcher
-        .coordination()
-        .prepare_cache_read::<Sendable, _>(&cache, Some(()))
-        .await;
-    let old = ingest::load_tree(&fetcher).await.expect("scan");
+    let (metadata, read) = fetcher
+        .scan_metadata()
+        .await
+        .expect("scan")
+        .for_cache::<Sendable, _>(&cache, Some(()));
+    let old = ingest::build_tree(metadata);
     save(&cache, &storage, 2).await;
     let overlapped = read
         .populate(old, &mut |tree| tree.loose_commits().count())
@@ -628,7 +755,7 @@ where
     )
 }
 async fn settled(fetcher: &Fetcher<Sendable, MemoryStorage>) {
-    let _attempt = fetcher.coordination().prepare_read().await;
+    fetcher.coordination().wait_for_mutations().await;
 }
 
 #[tokio::test]
@@ -844,7 +971,7 @@ async fn local_execution_owns_completion_without_a_network_listener() {
             drop(waiter);
             release.send(Ok(())).await.expect("release");
             let fetcher = putter.as_fetcher();
-            let _attempt = fetcher.coordination().prepare_read().await;
+            fetcher.coordination().wait_for_mutations().await;
             assert!(
                 cache.get_cloned(ID).await.is_none(),
                 "cold write stays uncached"
@@ -858,4 +985,120 @@ async fn local_execution_owns_completion_without_a_network_listener() {
             );
         })
         .await;
+}
+
+/// A read that a local write overlapped is served without being stored, so
+/// the reader finishes on its first scan and the tree stays cold.
+#[tokio::test]
+async fn an_overlapped_read_is_served_uncached() {
+    use crate::storage::state::cache::Resident;
+
+    let backend = MemoryStorage::new();
+    let (storage, cache) = managed(backend.clone(), TokioSpawn);
+    let putter = storage.local_putter(ID);
+    putter.save_commit(item(0).await).await.expect("seed");
+    let fetcher = putter.as_fetcher();
+    let Resident::Miss(seen) = fetcher.coordination().lookup::<Sendable, _>(&cache).await else {
+        panic!("the tree starts cold");
+    };
+
+    let (started, release) = backend.gate_next_scan();
+    let scan = fetcher.scan_records();
+    futures::pin_mut!(scan);
+    assert!(scan.as_mut().now_or_never().is_none());
+    started.recv().await.expect("scan captured");
+    putter
+        .save_commit(item(1).await)
+        .await
+        .expect("a write lands during the scan");
+    release.send(Ok(())).await.expect("finish the scan");
+    let (loaded, read) = scan
+        .await
+        .expect("scan")
+        .for_cache::<Sendable, _>(&cache, seen);
+    let tree = Sedimentree::new(
+        Vec::new(),
+        loaded
+            .commits
+            .iter()
+            .map(|vm| vm.payload().clone())
+            .collect(),
+    );
+    let tree = MinimizedSedimentree::already_minimal(tree.minimize(&CountLeadingZeroBytes));
+
+    assert_eq!(
+        read.populate_or_serve(Some(tree), &mut |tree| tree.loose_commits().count())
+            .await,
+        Some(1),
+        "the scan from before the write is served"
+    );
+    assert!(cache.get_cloned(ID).await.is_none(), "but not stored");
+}
+
+/// A sync responder answers a cold tree even while every scan overlaps a
+/// write. It used to rescan after each overlap, and since a write never makes
+/// a cold tree resident, a tree written to faster than one scan took was never
+/// answered.
+#[tokio::test]
+async fn responder_answers_a_cold_tree_while_writes_land_mid_scan() {
+    use crate::{
+        connection::{
+            message::{BatchSyncResponse, SyncMessage},
+            test_utils::ChannelMockConnection,
+        },
+        handler::Handler,
+        peer::id::PeerId,
+        subduction::builder::SubductionBuilder,
+        test_utils::subscribe_request,
+    };
+
+    type Conn = ChannelMockConnection<SyncMessage>;
+    const PEER: PeerId = PeerId::new([9; 32]);
+
+    let backend = MemoryStorage::new();
+    let (node, handler, _listener, _manager) = SubductionBuilder::new()
+        .minimized_tree_store(Cache::new())
+        .signer(test_signer())
+        .storage(backend.clone(), Arc::new(OpenPolicy))
+        .spawner(TokioSpawn)
+        .timer(InstantTimeout)
+        .build::<Sendable, Conn>();
+    let putter = node.storage.local_putter(ID);
+    putter.save_commit(item(0).await).await.expect("seed");
+
+    let (conn, peer) = Conn::new_with_handle(PEER);
+    let conn = conn.authenticated();
+    let (started, release) = backend.gate_next_scan();
+    let respond = {
+        let handler = handler.clone();
+        let conn = conn.clone();
+        tokio::spawn(async move { handler.handle(&conn, subscribe_request(PEER, ID)).await })
+    };
+
+    started.recv().await.expect("the responder scans storage");
+    putter
+        .save_commit(item(1).await)
+        .await
+        .expect("a write lands during the scan");
+    // Hold any rescan, so a responder that retries never answers.
+    let (_rescanned, _hold) = backend.gate_next_scan();
+    release.send(Ok(())).await.expect("finish the scan");
+
+    let response = tokio::time::timeout(core::time::Duration::from_secs(5), async {
+        loop {
+            if let SyncMessage::BatchSyncResponse(response) =
+                peer.outbound_rx.recv().await.expect("a response")
+            {
+                break response;
+            }
+        }
+    })
+    .await
+    .expect("the responder answers without rescanning");
+    let BatchSyncResponse { id, .. } = response;
+    assert_eq!(id, ID);
+    respond
+        .await
+        .expect("handler task")
+        .expect("handler succeeds");
 }

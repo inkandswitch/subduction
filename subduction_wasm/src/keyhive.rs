@@ -15,8 +15,8 @@ use future_form::{FutureForm, Local};
 use futures::FutureExt;
 use subduction_core::{authenticated::Authenticated, handler::Handler, peer::id::PeerId};
 use subduction_keyhive::{
-    KeyhiveMessage, KeyhivePeerId, KeyhiveProtocol, KeyhiveStorage, MessageOutcome, StorageHash,
-    SyncMode,
+    KeyhiveMessage, KeyhivePeerId, KeyhiveProtocol, KeyhiveStorage, MessageOutcome, RoundStart,
+    StorageHash, SyncMode,
     handler::{Connections, KeyhiveHandler, OutcomeObserver},
 };
 use wasm_bindgen::JsValue;
@@ -172,8 +172,7 @@ impl KeyhiveSync {
                 );
                 // Peers that connected earlier, when `add_peer` could not
                 // create the handler.
-                let connected: Vec<PeerId> =
-                    self.connections.lock().await.keys().copied().collect();
+                let connected: Vec<PeerId> = self.connections.peer_ids().await;
                 for peer in connected {
                     handler.add_peer(peer).await;
                 }
@@ -202,26 +201,16 @@ impl KeyhiveSync {
             .map_err(KeyhiveError::from_display)
     }
 
-    /// Start a round with `peer`, as `mode` says.
+    /// Start a round with `peer`, as `mode` says, if it speaks Keyhive.
     pub(crate) async fn sync_with_peer(
         &self,
         peer: PeerId,
         mode: SyncMode,
-    ) -> Result<(), KeyhiveError> {
+    ) -> Result<RoundStart, KeyhiveError> {
         self.handler()
             .await?
             .protocol()
             .sync_with_peer(&KeyhivePeerId::from_bytes(*peer.as_bytes()), mode)
-            .await
-            .map_err(KeyhiveError::from_display)
-    }
-
-    /// Rebuild the event cache if keyhive's op count has changed.
-    pub(crate) async fn refresh_cache(&self) -> Result<(), KeyhiveError> {
-        self.handler()
-            .await?
-            .protocol()
-            .refresh_cache()
             .await
             .map_err(KeyhiveError::from_display)
     }

@@ -22,7 +22,7 @@ use subduction_core::{
     handler::sync::SyncHandler,
     peer::id::PeerId,
     policy::open::OpenPolicy,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{AddOptions, Subduction, WriteSync, builder::SubductionBuilder},
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -38,6 +38,10 @@ type TestSubduction = Arc<Subduction<'static, Sendable, Cfg, Conn, TestSyncHandl
 
 const SYNC_TIMEOUT: CallTimeout = CallTimeout::TimeoutMillis(1_000);
 const PROPAGATION_PAUSE: Duration = Duration::from_millis(80);
+const FORWARD: AddOptions = AddOptions {
+    sync: WriteSync::Forward,
+    if_absent: false,
+};
 
 fn make_signer(seed: u8) -> MemorySigner {
     MemorySigner::from_bytes(&[seed; 32])
@@ -111,6 +115,22 @@ struct RelayHarness {
     b: TestSubduction,
     /// Held to keep storage dirs alive for the duration of the test.
     _dirs: [TempDir; 3],
+}
+
+impl RelayHarness {
+    async fn subscribe(&self, client: &TestSubduction, id: SedimentreeId) -> TestResult {
+        // A per-tree sync can subscribe even when neither side knows the tree.
+        // Start at the relay so its setup doesn't trigger upstream syncs.
+        let (subscribed, _, errors) = self
+            .r
+            .sync_with_peer(&client.peer_id(), id, true, SYNC_TIMEOUT)
+            .await?;
+        assert!(
+            subscribed,
+            "failed to subscribe client and relay: {errors:?}"
+        );
+        Ok(())
+    }
 }
 
 async fn setup_relay() -> TestResult<RelayHarness> {
@@ -194,14 +214,12 @@ async fn fs_relay_single_client_repeated_add_built_batch_converges() -> TestResu
     let h = setup_relay().await?;
     let sed_id = SedimentreeId::new([0xA1; 32]);
 
-    h.a.full_sync_with_all_peers(SYNC_TIMEOUT).await;
-    tokio::time::sleep(PROPAGATION_PAUSE).await;
+    h.subscribe(&h.a, sed_id).await?;
 
     let total = 10_u8;
     for seed in 1..=total {
         let pair = make_commit_pair(sed_id, seed);
-        h.a.add_built_batch(sed_id, vec![pair], Vec::new(), CallTimeout::Default)
-            .await?;
+        h.a.add(sed_id, pair, FORWARD).await?;
         tokio::time::sleep(PROPAGATION_PAUSE).await;
     }
 
@@ -217,31 +235,24 @@ async fn fs_relay_single_client_repeated_add_built_batch_converges() -> TestResu
     Ok(())
 }
 
-/// Two clients writing through a single relay: A and B each
-/// `add_built_batch` repeatedly; final state must agree and a follow-up
-/// sync must be empty.
+/// Two clients add and forward through a single relay. All three nodes must
+/// agree before the follow-up sync.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fs_relay_two_clients_add_built_batch_converge_via_relay() -> TestResult {
     let h = setup_relay().await?;
     let sed_id = SedimentreeId::new([0xA2; 32]);
 
-    let r_peer = PeerId::from(make_signer(20).verifying_key());
-    h.a.sync_with_peer(&r_peer, sed_id, true, SYNC_TIMEOUT)
-        .await?;
-    h.b.sync_with_peer(&r_peer, sed_id, true, SYNC_TIMEOUT)
-        .await?;
-    tokio::time::sleep(PROPAGATION_PAUSE).await;
+    h.subscribe(&h.a, sed_id).await?;
+    h.subscribe(&h.b, sed_id).await?;
 
     let total_pairs: u8 = 12;
     for i in 0..total_pairs {
         if i % 2 == 0 {
             let pair = make_commit_pair(sed_id, i + 1);
-            h.a.add_built_batch(sed_id, vec![pair], Vec::new(), CallTimeout::Default)
-                .await?;
+            h.a.add(sed_id, pair, FORWARD).await?;
         } else {
             let pair = make_commit_pair(sed_id, 100 + i);
-            h.b.add_built_batch(sed_id, vec![pair], Vec::new(), CallTimeout::Default)
-                .await?;
+            h.b.add(sed_id, pair, FORWARD).await?;
         }
         tokio::time::sleep(PROPAGATION_PAUSE).await;
     }
@@ -259,44 +270,30 @@ async fn fs_relay_two_clients_add_built_batch_converge_via_relay() -> TestResult
     Ok(())
 }
 
-/// Rapid-fire from both clients, no inter-call pause. Concurrent
-/// `BatchSyncRequest`s arrive while writes are still in flight — the
-/// load-vs-save race window is widest here.
+/// Rapid-fire writes from both clients, with no pause between adds.
+/// The relay must converge while processing pushes from both sides.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fs_relay_two_clients_rapid_fire_converges() -> TestResult {
     let h = setup_relay().await?;
     let sed_id = SedimentreeId::new([0xA3; 32]);
 
-    let r_peer = PeerId::from(make_signer(20).verifying_key());
-    h.a.sync_with_peer(&r_peer, sed_id, true, SYNC_TIMEOUT)
-        .await?;
-    h.b.sync_with_peer(&r_peer, sed_id, true, SYNC_TIMEOUT)
-        .await?;
-    tokio::time::sleep(PROPAGATION_PAUSE).await;
+    h.subscribe(&h.a, sed_id).await?;
+    h.subscribe(&h.b, sed_id).await?;
 
     let total_u8: u8 = 16;
     let total = total_u8 as usize;
     for i in 0..total_u8 {
         if i % 2 == 0 {
             let pair = make_commit_pair(sed_id, i + 1);
-            h.a.add_built_batch(sed_id, vec![pair], Vec::new(), CallTimeout::Default)
-                .await?;
+            h.a.add(sed_id, pair, FORWARD).await?;
         } else {
             let pair = make_commit_pair(sed_id, 100 + i);
-            h.b.add_built_batch(sed_id, vec![pair], Vec::new(), CallTimeout::Default)
-                .await?;
+            h.b.add(sed_id, pair, FORWARD).await?;
         }
     }
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    h.a.full_sync_with_all_peers(SYNC_TIMEOUT).await;
-    h.b.full_sync_with_all_peers(SYNC_TIMEOUT).await;
-    tokio::time::sleep(PROPAGATION_PAUSE).await;
-
-    let a_count = h.a.get_commits(sed_id).await.map_or(0, |c| c.len());
-    let r_count = h.r.get_commits(sed_id).await.map_or(0, |c| c.len());
-    let b_count = h.b.get_commits(sed_id).await.map_or(0, |c| c.len());
+    let (a_count, r_count, b_count) =
+        wait_for_relay_convergence(&h, sed_id, total, Duration::from_secs(2)).await;
     assert_eq!((a_count, r_count, b_count), (total, total, total));
 
     let (_, a_stats, _, _) = h.a.full_sync_with_all_peers(SYNC_TIMEOUT).await;
@@ -312,43 +309,30 @@ async fn fs_relay_concurrent_add_built_batch_calls_converge() -> TestResult {
     let h = setup_relay().await?;
     let sed_id = SedimentreeId::new([0xA4; 32]);
 
-    h.a.full_sync_with_all_peers(SYNC_TIMEOUT).await;
-    tokio::time::sleep(PROPAGATION_PAUSE).await;
+    h.subscribe(&h.a, sed_id).await?;
 
     let n = 12_u8;
     let pairs: Vec<_> = (1..=n).map(|seed| make_commit_pair(sed_id, seed)).collect();
 
     let mut handles = Vec::new();
     for pair in pairs {
-        let a_clone = h.a.clone();
-        handles.push(tokio::spawn(async move {
-            a_clone
-                .add_built_batch(sed_id, vec![pair], Vec::new(), CallTimeout::Default)
-                .await
-        }));
+        let a = h.a.clone();
+        handles.push(tokio::spawn(
+            async move { a.add(sed_id, pair, FORWARD).await },
+        ));
     }
     for handle in handles {
         handle.await??;
     }
 
-    // Give in-flight broadcasts and embedded syncs a moment to drain,
-    // then drive an explicit sync to deterministically flush any state
-    // still pending on the relay (FsStorage I/O can outlast the burst).
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let (_, stats, _, _) = h.a.full_sync_with_all_peers(SYNC_TIMEOUT).await;
-
     let total = n as usize;
     let (a_count, r_count) =
         wait_for_ar_convergence(&h, sed_id, total, Duration::from_secs(2)).await;
     assert_eq!(a_count, total, "A count after burst");
-    assert_eq!(
-        r_count, total,
-        "R count after burst; drive sync stats: {stats:?}"
-    );
+    assert_eq!(r_count, total, "R count after burst");
 
-    // Re-converged: a follow-up sync must be empty.
-    let (_, stats2, _, _) = h.a.full_sync_with_all_peers(SYNC_TIMEOUT).await;
-    assert!(stats2.is_empty(), "follow-up sync: {stats2:?}");
+    let (_, stats, _, _) = h.a.full_sync_with_all_peers(SYNC_TIMEOUT).await;
+    assert!(stats.is_empty(), "follow-up sync: {stats:?}");
 
     Ok(())
 }

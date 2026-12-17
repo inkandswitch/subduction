@@ -22,10 +22,7 @@
     clippy::print_stderr
 )]
 
-use std::{
-    collections::BTreeSet,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use futures::executor::block_on;
 use keyhive_core::principal::group::id::GroupId;
@@ -130,19 +127,24 @@ fn probe(accounts: usize) {
     let build_time = build_start.elapsed();
     let proto = &server.proto;
 
-    let snapshot = block_on(proto.all_agent_events(&BTreeSet::new())).expect("snapshot");
-    let entries: usize = snapshot.agent_hashes.values().map(BTreeSet::len).sum();
+    let all = block_on(server.kh.all_agent_events()).expect("all agent events");
+    let (agents, events) = (all.agents().len(), all.event_count());
 
     let t_total_ops = avg(20, || {
         block_on(proto.total_ops()).expect("total_ops");
     });
-    let t_rebuild = avg(3, || {
-        block_on(proto.all_agent_events(&BTreeSet::new())).expect("rebuild");
+
+    // One peer's round start while keyhive is unchanged, so its events come
+    // from keyhive's cache.
+    let peer = &server.peers[accounts / 2];
+    let (to_peer, from_server) = create_channel_pair(proto.peer_id(), peer);
+    block_on(proto.add_peer(peer.clone(), to_peer));
+    let t_round = avg(20, || {
+        block_on(proto.sync_keyhive(Some(peer))).expect("sync");
+        from_server.inbound_rx.try_recv().expect("request sent");
     });
 
-    // Steady state: the cache already holds every event's bytes, one grant
-    // arrives, and the refresh tick rebuilds.
-    block_on(proto.refresh_cache()).expect("first refresh");
+    // The first round start after a grant, which recomputes keyhive's cache.
     let new_doc = block_on(server.kh.generate_doc(vec![], nonempty![[0xEE; 32]])).expect("doc");
     block_on(server.kh.add_member(
         Identifier::from(server.person_groups[0]),
@@ -151,58 +153,16 @@ fn probe(accounts: usize) {
     ))
     .expect("grant");
     let start = Instant::now();
-    block_on(proto.refresh_cache()).expect("refresh after grant");
-    let t_refresh_after_grant = start.elapsed();
-
-    // One peer's round start, served from the warm cache vs. computed live
-    // (a cache miss: a peer the last refresh did not know, or an empty pair).
-    let peer = &server.peers[accounts / 2];
-    let (to_peer, from_server) = create_channel_pair(proto.peer_id(), peer);
-    block_on(proto.add_peer(peer.clone(), to_peer.clone()));
-    let t_round_cached = avg(20, || {
-        block_on(proto.sync_keyhive(Some(peer))).expect("sync cached");
-        from_server.inbound_rx.try_recv().expect("request sent");
-    });
-    let (cold, _shared, _storage) = block_on(make_protocol_with_shared_keyhive(server.kh.clone()));
-    block_on(cold.add_peer(peer.clone(), to_peer.clone()));
-    let t_round_live = avg(5, || {
-        block_on(cold.sync_keyhive(Some(peer))).expect("sync live");
-        from_server.inbound_rx.try_recv().expect("request sent");
-    });
-
-    // A frame handled on the same thread as a refresh waits for all of it,
-    // since the rebuild never yields: what a single-threaded (Wasm) peer sees.
-    // Rounds on other threads no longer wait; see `refresh_contention`.
-    let new_doc2 = block_on(server.kh.generate_doc(vec![], nonempty![[0xEF; 32]])).expect("doc");
-    block_on(server.kh.add_member(
-        Identifier::from(server.person_groups[1]),
-        new_doc2,
-        Power::Read,
-    ))
-    .expect("grant");
-    let start = Instant::now();
-    let frame_done = block_on(async {
-        let (refreshed, frame) = futures::join!(proto.refresh_cache(), async {
-            proto.sync_keyhive(Some(peer)).await.expect("sync");
-            start.elapsed()
-        });
-        refreshed.expect("refresh");
-        frame
-    });
+    block_on(proto.sync_keyhive(Some(peer))).expect("sync after grant");
+    let t_round_after_grant = start.elapsed();
     from_server.inbound_rx.try_recv().expect("request sent");
 
     eprintln!(
-        "{accounts:5} | {:5} | {:7} | {:7} | {:6.0} | {:8.3} | {:8.1} | {:8.1} | {:7.3} | {:7.1} | {:7.1}",
-        snapshot.agent_count(),
-        snapshot.event_count(),
-        entries,
+        "{accounts:5} | {agents:6} | {events:7} | {:6.0} | {:8.3} | {:8.3} | {:8.1}",
         build_time.as_secs_f64(),
         ms(t_total_ops),
-        ms(t_rebuild),
-        ms(t_refresh_after_grant),
-        ms(t_round_cached),
-        ms(t_round_live),
-        ms(frame_done),
+        ms(t_round),
+        ms(t_round_after_grant),
     );
 }
 
@@ -216,12 +176,8 @@ fn main() {
     } else {
         sizes
     };
-    eprintln!(
-        "accts | agents|  events | entries | build s| total_ops| rebuild  | refresh  | round   | round   | frame"
-    );
-    eprintln!(
-        "      |       |         |         |        |  ms      | ms       | +1 grant | cached  | live    | waits ms"
-    );
+    eprintln!("accts | agents |  events | build s| total_ops| round    | round");
+    eprintln!("      |        |         |        |  ms      | ms       | +1 grant ms");
     for n in sizes {
         probe(n);
     }

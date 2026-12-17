@@ -263,6 +263,12 @@ pub fn late_response() {
     metrics::counter!(names::LATE_RESPONSES_TOTAL).increment(1);
 }
 
+/// Record an inbound frame skipped because it did not decode.
+#[inline]
+pub fn frame_undecodable() {
+    metrics::counter!(names::FRAMES_UNDECODABLE_TOTAL).increment(1);
+}
+
 /// Record a missed keepalive pong.
 #[inline]
 pub fn keepalive_pong_missed() {
@@ -637,6 +643,10 @@ pub fn describe_all() {
     metrics::describe_counter!(
         names::REQUESTED_DATA_SEND_FAILURES_TOTAL,
         "Failed sends of requested data to a peer (connection closed or broke mid-push); wasted work the requestor will re-request."
+    );
+    metrics::describe_counter!(
+        names::FRAMES_UNDECODABLE_TOTAL,
+        "Inbound frames skipped because they did not decode: an unknown schema (version skew) or a malformed frame."
     );
     metrics::describe_counter!(
         names::LATE_RESPONSES_TOTAL,

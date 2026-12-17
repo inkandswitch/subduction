@@ -12,7 +12,6 @@
 use alloc::vec::Vec;
 use async_lock::Mutex;
 use future_form::{FutureForm, Local, Sendable, future_form};
-use nonempty::NonEmpty;
 use sedimentree_core::{
     collections::{Map, Set},
     id::SedimentreeId,
@@ -70,7 +69,7 @@ pub(crate) async fn get_authorized_subscriber_conns<
 >(
     subscriptions: &Mutex<Map<SedimentreeId, Set<PeerId>>>,
     storage: &StoragePowerbox<Store, Auth, Async>,
-    connections: &Mutex<Map<PeerId, NonEmpty<Authenticated<Conn, Async>>>>,
+    connections: &super::links::LinkView<Conn, Async>,
     sedimentree_id: SedimentreeId,
     exclude_peer: &PeerId,
 ) -> Vec<Authenticated<Conn, Async>> {
@@ -100,16 +99,7 @@ pub(crate) async fn get_authorized_subscriber_conns<
         }
     }
 
-    let guard = connections.lock().await;
-    authorized_peers
-        .into_iter()
-        .flat_map(|pid| {
-            guard
-                .get(&pid)
-                .map(|conns| conns.iter().cloned().collect::<Vec<_>>())
-                .unwrap_or_default()
-        })
-        .collect()
+    connections.routes(&authorized_peers).await
 }
 
 /// Build one push frame per ingested item per connection, stamping each
@@ -174,6 +164,11 @@ pub trait SendPushes<Conn, WireMsg: Encode + Decode>: FutureForm + Sized {
     fn send_pushes(pushes: Pushes<Conn, Self, WireMsg>) -> Self::Future<'static, ()>
     where
         Conn: Connection<Self, WireMsg> + Clone + 'static;
+    /// Like `send_pushes`, but reports whether every send was accepted by its
+    /// transport. This is not a remote storage or delivery acknowledgment.
+    fn send_pushes_reported(pushes: Pushes<Conn, Self, WireMsg>) -> Self::Future<'static, bool>
+    where
+        Conn: Connection<Self, WireMsg> + Clone + 'static;
 }
 
 #[future_form(
@@ -186,6 +181,13 @@ pub trait SendPushes<Conn, WireMsg: Encode + Decode>: FutureForm + Sized {
 )]
 impl<Async: FutureForm, Conn, WireMsg: Encode + Decode> SendPushes<Conn, WireMsg> for Async {
     fn send_pushes(pushes: Pushes<Conn, Self, WireMsg>) -> Self::Future<'static, ()> {
+        let sending = Self::send_pushes_reported(pushes);
+        Async::from_future(async move {
+            let _ = sending.await;
+        })
+    }
+
+    fn send_pushes_reported(pushes: Pushes<Conn, Self, WireMsg>) -> Self::Future<'static, bool> {
         Async::from_future(async move {
             let mut by_peer: Map<PeerId, Pushes<Conn, Self, WireMsg>> = Map::new();
             for (conn, msg) in pushes {
@@ -195,11 +197,14 @@ impl<Async: FutureForm, Conn, WireMsg: Encode + Decode> SendPushes<Conn, WireMsg
                 for (conn, msg) in frames {
                     if let Err(e) = conn.send(&msg).await {
                         tracing::warn!(peer = %conn.peer_id(), error = %e, "peer disconnected");
-                        break;
+                        return false;
                     }
                 }
+                true
             }))
-            .await;
+            .await
+            .into_iter()
+            .all(core::convert::identity)
         })
     }
 }

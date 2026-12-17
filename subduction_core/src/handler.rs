@@ -138,6 +138,22 @@ pub trait Handler<Async: FutureForm, Conn: Clone> {
     /// [`on_peer_disconnect`]: Handler::on_peer_disconnect
     fn on_peer_connect(&self, peer: PeerId) -> Async::Future<'_, ()>;
 
+    /// Optional onboarding after the reader has been handed to the manager.
+    /// Unlike `on_peer_connect`, work here may require a responsive peer.
+    ///
+    /// Fires for every admitted connection, including each redial of a
+    /// supervised dial, with that connection: what to do can depend on it,
+    /// such as on its [`Direction`]. Wrapping handlers must forward it to
+    /// the inner handlers that implement it.
+    ///
+    /// [`Direction`]: crate::authenticated::Direction
+    fn on_connection_ready<'a>(
+        &'a self,
+        _conn: &'a Authenticated<Conn, Async>,
+    ) -> Option<Async::Future<'a, ()>> {
+        None
+    }
+
     /// Called once when a peer's last connection is removed, on every
     /// disconnect path.
     ///
@@ -147,13 +163,13 @@ pub trait Handler<Async: FutureForm, Conn: Clone> {
     ///
     /// Fires exactly once per departure, whether the listen loop removed a
     /// failed connection or the application called [`disconnect`],
-    /// [`disconnect_from_peer`], or [`disconnect_all`]; not while another
+    /// [`disconnect_from_peer`], or [`shutdown`]; not while another
     /// connection to the peer is live. May fire for a peer whose handshake
     /// was rolled back before any message was seen, so implementations
     /// should tolerate unknown peers.
     ///
     /// [`disconnect`]: crate::subduction::Subduction::disconnect
     /// [`disconnect_from_peer`]: crate::subduction::Subduction::disconnect_from_peer
-    /// [`disconnect_all`]: crate::subduction::Subduction::disconnect_all
+    /// [`shutdown`]: crate::subduction::Subduction::shutdown
     fn on_peer_disconnect(&self, peer: PeerId) -> Async::Future<'_, ()>;
 }

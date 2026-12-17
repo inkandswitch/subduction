@@ -12,17 +12,21 @@
 //! rejected promise) denies the operation; resolving allows it.
 
 pub mod ephemeral;
+pub(crate) mod signals;
 
 use alloc::{collections::BTreeSet, format, string::String, vec::Vec};
 
-use future_form::Local;
+use future_form::{FutureForm, Local};
 use futures::FutureExt;
 use js_sys::Promise;
 use sedimentree_core::id::SedimentreeId;
 use sedimentree_wasm::pojo::{hex, unhex};
 use subduction_core::{
     peer::id::PeerId,
-    policy::{connection::ConnectionPolicy, storage::StoragePolicy},
+    policy::{
+        connection::ConnectionPolicy,
+        storage::{StoragePolicy, Upstream},
+    },
 };
 use subduction_crypto::verified_author::VerifiedAuthor;
 use wasm_bindgen::prelude::*;
@@ -43,6 +47,8 @@ export interface Policy {
     authorizeFetch(peerId: PeerId, sedimentreeId: SedimentreeId): Promise<void>;
     authorizePut(requestor: PeerId, author: PeerId, sedimentreeId: SedimentreeId): Promise<void>;
     filterAuthorizedFetch(peerId: PeerId, ids: SedimentreeId[]): Promise<SedimentreeId[]>;
+    /** Override upstream selection for this tree. Omission uses dial direction. */
+    announce?(peerId: PeerId, sedimentreeId: SedimentreeId): boolean | undefined | Promise<boolean | undefined>;
 }
 "#;
 
@@ -85,6 +91,9 @@ extern "C" {
 // ── Open policy (JS glue) ───────────────────────────────────────────────
 
 #[wasm_bindgen(inline_js = r#"
+export async function lookupAnnounce(policy, peer, id) {
+    return policy.announce?.(peer, id);
+}
 export function makeOpenPolicy() {
     return {
         authorizeConnect() { return Promise.resolve(); },
@@ -98,6 +107,9 @@ extern "C" {
     /// Create an open (allow-all) policy JS object.
     #[wasm_bindgen(js_name = makeOpenPolicy)]
     pub fn make_open_policy() -> JsPolicy;
+
+    #[wasm_bindgen(js_name = lookupAnnounce)]
+    fn lookup_announce(policy: &JsPolicy, peer: String, id: String) -> Promise;
 }
 
 // ── Error type ──────────────────────────────────────────────────────────
@@ -153,6 +165,24 @@ impl ConnectionPolicy<Local> for JsPolicy {
 impl StoragePolicy<Local> for JsPolicy {
     type FetchDisallowed = JsPolicyDenied;
     type PutDisallowed = JsPolicyDenied;
+
+    fn upstream(
+        &self,
+        peer: PeerId,
+        id: SedimentreeId,
+    ) -> Option<<Local as FutureForm>::Future<'_, Upstream>> {
+        Some(async move {
+            match JsFuture::from(lookup_announce(self, hex(peer.as_bytes()), hex(id.as_bytes()))).await {
+                Ok(value) if value.is_undefined() => Upstream::ByDirection,
+                Ok(value) if value.as_bool() == Some(true) => Upstream::Include,
+                Ok(value) if value.as_bool() == Some(false) => Upstream::Exclude,
+                _ => {
+                    tracing::warn!(%peer, tree = ?id, "announcement policy failed; excluding peer");
+                    Upstream::Exclude
+                }
+            }
+        }.boxed_local())
+    }
 
     fn authorize_fetch(
         &self,

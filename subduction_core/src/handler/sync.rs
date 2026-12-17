@@ -19,7 +19,6 @@ use alloc::{sync::Arc, vec::Vec};
 use async_lock::Mutex;
 use core::fmt::Debug;
 use future_form::{FutureForm, Local, Sendable, future_form};
-use nonempty::NonEmpty;
 use sedimentree_core::{
     blob::Blob,
     collections::{Map, Set},
@@ -90,7 +89,7 @@ pub struct SyncHandler<
     R: RemoteHeadsObserver = NoRemoteHeadsObserver,
 > {
     minimized_tree_store: E::MinimizedTreeStore,
-    connections: Arc<Mutex<Map<PeerId, NonEmpty<Authenticated<Conn, Async>>>>>,
+    connections: crate::subduction::links::LinkView<Conn, Async>,
     subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>>,
     storage: StoragePowerbox<E::Storage, E::Policy, Async>,
     depth_metric: Metric,
@@ -158,7 +157,7 @@ impl<
     #[allow(clippy::type_complexity)]
     pub fn new(
         minimized_tree_store: E::MinimizedTreeStore,
-        connections: Arc<Mutex<Map<PeerId, NonEmpty<Authenticated<Conn, Async>>>>>,
+        connections: crate::subduction::links::LinkView<Conn, Async>,
         subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>>,
         storage: StoragePowerbox<E::Storage, E::Policy, Async>,
         depth_metric: Metric,
@@ -193,7 +192,7 @@ impl<
     #[allow(clippy::type_complexity)]
     pub fn with_remote_heads_observer(
         minimized_tree_store: E::MinimizedTreeStore,
-        connections: Arc<Mutex<Map<PeerId, NonEmpty<Authenticated<Conn, Async>>>>>,
+        connections: crate::subduction::links::LinkView<Conn, Async>,
         subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>>,
         storage: StoragePowerbox<E::Storage, E::Policy, Async>,
         depth_metric: Metric,
@@ -236,14 +235,14 @@ impl<
         Arc::clone(&self.requestor_tally)
     }
 
-    /// Returns the shared connections map.
+    /// Returns a read-only view of this node's live routes.
     ///
-    /// Use this to share the connection map with other handlers (e.g.,
+    /// Use this to share live routes with other handlers (e.g.,
     /// [`EphemeralHandler`]) that need to send messages to connected peers.
     ///
     /// [`EphemeralHandler`]: subduction_ephemeral::handler::EphemeralHandler
     #[allow(clippy::type_complexity)]
-    pub fn connections(&self) -> Arc<Mutex<Map<PeerId, NonEmpty<Authenticated<Conn, Async>>>>> {
+    pub fn connections(&self) -> crate::subduction::links::LinkView<Conn, Async> {
         self.connections.clone()
     }
 
@@ -647,10 +646,11 @@ impl<
             }
         };
 
-        let was_new = self
-            .insert_commit_locally(&putter, verified_meta)
-            .await
-            .map_err(IoError::from)?;
+        let was_new = match self.insert_commit_locally(&putter, verified_meta).await {
+            Ok(was_new) => was_new,
+            Err(MutationError::Superseded) => return Ok(None),
+            Err(error) => return Err(IoError::from(error)),
+        };
 
         // Report heads only after the commit is verified, authorized, and
         // stored. Other paths are weaker: `HeadsUpdate` reports without an
@@ -802,10 +802,11 @@ impl<
             }
         };
 
-        let was_new = self
-            .insert_fragment_locally(&putter, verified_meta)
-            .await
-            .map_err(IoError::from)?;
+        let was_new = match self.insert_fragment_locally(&putter, verified_meta).await {
+            Ok(was_new) => was_new,
+            Err(MutationError::Superseded) => return Ok(None),
+            Err(error) => return Err(IoError::from(error)),
+        };
 
         // Heads reported after verification and storage; see `recv_commit`.
         self.heads_notifier.notify(id, *from, sender_heads).await;
@@ -896,10 +897,12 @@ impl<
         // resident tree, so a commit that is durable but not yet cached is
         // omitted from this response. That brief lag is benign — the next
         // sync round picks it up, and the protocol tolerates stale views.
-        // Every attempt looks the tree up first, so a tree another reader
-        // populated while this one was scanning storage is used, not rescanned.
-        let mut counted_miss = false;
-        let source = loop {
+        //
+        // A write that lands during the slow path's scan is not retried for:
+        // the scan is served without warming the cache (see
+        // `CacheRead::populate_or_serve`). Retrying starved cold trees that
+        // were being written to faster than one scan takes.
+        let source = 'source: {
             let seen = match fetcher
                 .coordination()
                 .lookup(&self.minimized_tree_store)
@@ -910,40 +913,29 @@ impl<
                         ResponderDiff::new(tree.minimized(&self.depth_metric), their_fingerprints);
                     // Release the store entry before any storage await.
                     drop(tree);
-                    break Source::Resident(diff);
+                    break 'source Source::Resident(diff);
                 }
                 Resident::Miss(seen) => seen,
             };
 
-            if !counted_miss {
-                counted_miss = true;
-                #[cfg(feature = "metrics")]
-                crate::metrics::sedimentree_cache_miss();
-            }
-            let read = fetcher
-                .coordination()
-                .prepare_cache_read(&self.minimized_tree_store, seen)
-                .await;
-            // Slow path (cache miss): full storage scan, which also warms
-            // the cache so subsequent requests for this tree take the
-            // fast path.
-            // Cache miss warms the whole tree, so load both tables at once.
-            // redb allows concurrent readers (MVCC), so the two scans overlap
-            // on the blocking pool instead of running back-to-back.
-            let (verified_commits, verified_fragments) =
-                futures::future::try_join(fetcher.load_loose_commits(), fetcher.load_fragments())
-                    .await
-                    .map_err(IoError::Storage)?;
+            #[cfg(feature = "metrics")]
+            crate::metrics::sedimentree_cache_miss();
+            // A cold response also warms the cache from the same complete scan.
+            let (records, read) = fetcher
+                .scan_records()
+                .await
+                .map_err(IoError::Storage)?
+                .for_cache::<Async, _>(&self.minimized_tree_store, seen);
 
             // Byzantine duplicates (multiple payloads per id) resolve
             // first-loaded-wins — the same policy for commits and
             // fragments, in both the crossover and slow paths.
             let mut commit_by_id: Map<CommitId, VerifiedMeta<LooseCommit>> = Map::new();
-            for vm in verified_commits {
+            for vm in records.commits {
                 commit_by_id.entry(vm.payload().head()).or_insert(vm);
             }
             let mut fragment_by_id: Map<CommitId, VerifiedMeta<Fragment>> = Map::new();
-            for vm in verified_fragments {
+            for vm in records.fragments {
                 fragment_by_id.entry(vm.payload().head()).or_insert(vm);
             }
 
@@ -979,17 +971,10 @@ impl<
                 let built = Sedimentree::new(fragments, loose_commits).minimize(&self.depth_metric);
                 Some(MinimizedSedimentree::already_minimal(built))
             };
-            let Some(adopted) = read
-                .populate(loaded, &mut |tree: &mut MinimizedSedimentree| tree.clone())
+            let mut sedimentree = read
+                .populate_or_serve(loaded, &mut |tree: &mut MinimizedSedimentree| tree.clone())
                 .await
-            else {
-                // A write overlapped the scan. Look the tree up again: if
-                // another reader populated it meanwhile, use that instead
-                // of scanning storage once more.
-                crate::spawn::yield_once().await;
-                continue;
-            };
-            let mut sedimentree = adopted.unwrap_or_default();
+                .unwrap_or_default();
 
             // The wire diff requires the minimal form. The built tree is
             // already minimal, so this is a dirty-flag check.
@@ -1011,7 +996,7 @@ impl<
                 .map(|vm| (vm.signed().clone(), vm.blob().clone()))
                 .collect();
 
-            break Source::Scanned(diff, commits, fragments);
+            Source::Scanned(diff, commits, fragments)
         };
 
         let (diff, their_missing_commits, their_missing_fragments) = match source {
@@ -1192,11 +1177,14 @@ impl<
         id: SedimentreeId,
         diff: SyncDiff,
     ) -> Result<Option<FanOut<Conn, Async>>, IoError<Async, E::Storage, Conn, SyncMessage>> {
+        let fetcher = self.storage.local_fetcher(id);
+        let epoch = fetcher.coordination().epoch();
         let ingested = ingest::recv_batch_sync_response(
             &self.minimized_tree_store,
             &self.storage,
             from,
-            id,
+            fetcher,
+            epoch,
             diff,
         )
         .await?;

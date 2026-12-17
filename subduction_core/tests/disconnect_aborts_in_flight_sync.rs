@@ -36,7 +36,8 @@ use subduction_core::{
     policy::open::OpenPolicy,
     spawn::Spawn,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{AddOptions, Subduction, builder::SubductionBuilder},
+    test_utils::commit_record,
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -119,13 +120,15 @@ async fn disconnect_one_of_two_connections_cancels_only_its_pending_calls() -> T
     let first = single_conn(&a, peer_b).await;
     let (_second_a, _second_b) = connect_pair(&a, &a_signer, &b, &b_signer).await?;
     let id = SedimentreeId::new([43; 32]);
-    b.store_commits_batch(
+    b.add(
         id,
-        vec![(
+        commit_record(
+            id,
             CommitId::new([44; 32]),
             BTreeSet::new(),
             Blob::new(b"two connections".to_vec()),
-        )],
+        ),
+        AddOptions::default(),
     )
     .await?;
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -524,14 +527,14 @@ async fn send_counter_survives_disconnects() -> TestResult {
 }
 
 // ---------------------------------------------------------------------------
-// disconnect_all
+// shutdown
 // ---------------------------------------------------------------------------
 
-/// `disconnect_all` must cancel in-flight calls for every peer (not just
+/// `shutdown` must cancel in-flight calls for every peer (not just
 /// one), resolving them promptly rather than at the per-call timeout, and
 /// must empty both the connection and multiplexer maps.
 #[tokio::test(flavor = "current_thread")]
-async fn disconnect_all_cancels_in_flight_sync_for_every_peer() -> TestResult {
+async fn shutdown_cancels_in_flight_sync_for_every_peer() -> TestResult {
     let a_signer = make_signer(70);
     let b_signer = make_signer(80);
     let c_signer = make_signer(90);
@@ -559,12 +562,12 @@ async fn disconnect_all_cancels_in_flight_sync_for_every_peer() -> TestResult {
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    a.disconnect_all().await?;
+    a.shutdown();
 
     let result = tokio::time::timeout(BOUND, sync_handle).await;
     assert!(
         result.is_ok(),
-        "disconnect_all did not cancel in-flight syncs within {BOUND:?}; \
+        "shutdown did not cancel in-flight syncs within {BOUND:?}; \
          a wedged peer was probably waiting out the {LONG_PER_CALL_TIMEOUT:?} timeout"
     );
     let map = result.expect("join error").expect("task panicked")?;
@@ -763,11 +766,25 @@ async fn dropping_full_sync_aborts_spawned_per_document_tasks() -> TestResult {
         let mut commit_bytes = [0u8; 32];
         commit_bytes[0] = n;
         commit_bytes[1] = 0x01;
-        a.add_commit(
+        a.add(
             SedimentreeId::new(id_bytes),
-            CommitId::new(commit_bytes),
-            BTreeSet::new(),
-            Blob::new(vec![n; 8]),
+            {
+                let blob = Blob::new(vec![n; 8]);
+                (
+                    sedimentree_core::loose_commit::LooseCommit::new(
+                        SedimentreeId::new(id_bytes),
+                        CommitId::new(commit_bytes),
+                        BTreeSet::new(),
+                        blob.meta(),
+                    )
+                    .expect("valid commit"),
+                    blob,
+                )
+            },
+            subduction_core::subduction::AddOptions {
+                sync: subduction_core::subduction::WriteSync::Forward,
+                ..Default::default()
+            },
         )
         .await?;
     }

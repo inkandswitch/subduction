@@ -49,6 +49,44 @@ impl Timeout<Local> for JsTimeout {
         .boxed_local()
     }
 }
+#[wasm_bindgen(inline_js = r#"
+// Capture the clock at module load; connection removal reads it under the
+// core registry lock and must not look up an application callback there.
+const performance = globalThis.performance;
+const readClock = typeof performance?.now === 'function'
+    ? performance.now.bind(performance) : Date.now.bind(Date);
+let last = 0;
+export function monotonicMilliseconds() {
+    const elapsed = readClock();
+    if (Number.isFinite(elapsed) && elapsed > last) last = elapsed;
+    return last;
+}
+"#)]
+extern "C" {
+    #[wasm_bindgen(js_name = monotonicMilliseconds)]
+    fn monotonic_milliseconds() -> f64;
+}
+
+impl subduction_core::clock::Clock<Local> for JsTimeout {
+    fn monotonic() -> Duration {
+        Duration::from_secs_f64(monotonic_milliseconds().max(0.0) / 1000.0)
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn wall_time() -> subduction_core::timestamp::TimestampSeconds {
+        subduction_core::timestamp::TimestampSeconds::new((js_sys::Date::now() / 1000.0) as u64)
+    }
+
+    fn sleep(&self, duration: Duration) -> futures::future::LocalBoxFuture<'_, ()> {
+        async move {
+            let _ = self
+                .timeout(duration, core::future::pending::<()>().boxed_local())
+                .await;
+        }
+        .boxed_local()
+    }
+}
+
 struct ClearTimer(JsValue);
 impl Drop for ClearTimer {
     fn drop(&mut self) {

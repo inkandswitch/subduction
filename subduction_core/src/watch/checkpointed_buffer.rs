@@ -25,7 +25,8 @@ enum State<I, C> {
 /// This buffer owns neither a task nor a wakeup mechanism.
 ///
 /// Changes are incremental; checkpoints are complete replacement values. Keep
-/// the oldest pending checkpoint (so initial progress is visible) and the latest.
+/// the oldest pending checkpoint matching a group (so initial progress is
+/// visible) and the latest, or queue an ordered checkpoint without coalescing.
 /// Positions count preceding pending changes, not wall-clock or revision numbers.
 #[derive(Debug)]
 pub(crate) struct CheckpointedBuffer<I, C> {
@@ -63,12 +64,32 @@ impl<I, C> CheckpointedBuffer<I, C> {
         }
     }
 
-    pub(crate) fn checkpoint(&mut self, value: C) {
+    pub(crate) fn checkpoint(&mut self, value: C, same_group: impl Fn(&C) -> bool) {
         match &mut self.state {
             State::Live {
                 items, checkpoints, ..
-            } => keep_first_and_latest(checkpoints, (items.len(), value)),
-            State::NeedSnapshot { checkpoints } => keep_first_and_latest(checkpoints, value),
+            } => keep_first_and_latest(checkpoints, (items.len(), value), |(_, entry)| {
+                same_group(entry)
+            }),
+            State::NeedSnapshot { checkpoints } => {
+                keep_first_and_latest(checkpoints, value, same_group);
+            }
+        }
+    }
+
+    pub(crate) fn push_checkpoint(&mut self, value: C) {
+        match &mut self.state {
+            State::Live {
+                items, checkpoints, ..
+            } => checkpoints.push_back((items.len(), value)),
+            State::NeedSnapshot { checkpoints } => checkpoints.push_back(value),
+        }
+    }
+
+    pub(crate) fn retain_checkpoints(&mut self, keep: impl Fn(&C) -> bool) {
+        match &mut self.state {
+            State::Live { checkpoints, .. } => checkpoints.retain(|(_, entry)| keep(entry)),
+            State::NeedSnapshot { checkpoints } => checkpoints.retain(keep),
         }
     }
 
@@ -135,9 +156,18 @@ impl<I, C> CheckpointedBuffer<I, C> {
     }
 }
 
-fn keep_first_and_latest<T>(checkpoints: &mut VecDeque<T>, latest: T) {
-    if checkpoints.len() == 2 {
-        checkpoints.pop_back();
+fn keep_first_and_latest<T>(
+    checkpoints: &mut VecDeque<T>,
+    latest: T,
+    same_group: impl Fn(&T) -> bool,
+) {
+    let second = checkpoints
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| same_group(entry))
+        .nth(1);
+    if let Some((index, _)) = second {
+        checkpoints.remove(index);
     }
     checkpoints.push_back(latest);
 }
@@ -150,9 +180,9 @@ mod tests {
     fn overflow_requires_a_snapshot_before_releasing_any_checkpoint() {
         let mut q = CheckpointedBuffer::new(8, 4);
         q.push(&'a', 3);
-        q.checkpoint(1);
+        q.checkpoint(1, |_| true);
         q.push(&'b', 2);
-        q.checkpoint(2);
+        q.checkpoint(2, |_| true);
         assert_eq!(q.take(), Some(NeedSnapshot));
         q.push(&'c', 1);
         assert_eq!(q.take(), Some(NeedSnapshot));
@@ -168,12 +198,12 @@ mod tests {
     fn checkpoints_coalesce_while_waiting_for_a_snapshot() {
         let mut q = CheckpointedBuffer::new(2, 2);
         q.push(&'a', 1);
-        q.checkpoint(1);
-        q.checkpoint(2);
+        q.checkpoint(1, |_| true);
+        q.checkpoint(2, |_| true);
         q.invalidate();
-        q.checkpoint(3);
+        q.checkpoint(3, |_| true);
         q.invalidate();
-        q.checkpoint(4);
+        q.checkpoint(4, |_| true);
         assert_eq!(q.take(), Some(NeedSnapshot));
         q.snapshot_accepted();
         assert_eq!(q.take(), Some(Checkpoint(1)));
@@ -185,9 +215,9 @@ mod tests {
     fn accepting_a_snapshot_while_live_clears_changes_but_keeps_checkpoints() {
         let mut q = CheckpointedBuffer::new(2, 2);
         q.push(&'a', 1);
-        q.checkpoint(1);
+        q.checkpoint(1, |_| true);
         q.push(&'b', 1);
-        q.checkpoint(2);
+        q.checkpoint(2, |_| true);
         q.snapshot_accepted();
         q.push(&'c', 2);
         assert_eq!(q.take(), Some(Checkpoint(1)));
@@ -199,11 +229,11 @@ mod tests {
     #[test]
     fn progress_during_stall_keeps_first_and_latest_behind_their_changes() {
         let mut q = CheckpointedBuffer::new(2, 2);
-        q.checkpoint(1);
+        q.checkpoint(1, |_| true);
         q.push(&'a', 1);
-        q.checkpoint(2);
+        q.checkpoint(2, |_| true);
         q.push(&'b', 1);
-        q.checkpoint(3);
+        q.checkpoint(3, |_| true);
         assert_eq!(q.take(), Some(Checkpoint(1)));
         assert_eq!(q.take(), Some(Change('a')));
         assert_eq!(q.take(), Some(Change('b')));

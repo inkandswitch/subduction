@@ -26,10 +26,16 @@ use subduction_core::{
     handler::sync::SyncHandler,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{AddOptions, Subduction, WriteSync, builder::SubductionBuilder},
+    test_utils::{commit_record, fragment_record},
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use testresult::TestResult;
+
+const FORWARD: AddOptions = AddOptions {
+    sync: WriteSync::Forward,
+    if_absent: false,
+};
 
 /// Create a `CommitId` with `n` leading zero bytes.
 ///
@@ -102,12 +108,16 @@ async fn add_fragment_prunes_dominated_shallow_fragment() -> TestResult {
     let shallow_boundary = digest_with_leading_zeros(1, 100);
 
     subduction
-        .add_fragment(
+        .add(
             sed_id,
-            shallow_head,
-            BTreeSet::from([shallow_boundary]),
-            &[],
-            make_unique_blob(10),
+            fragment_record(
+                sed_id,
+                shallow_head,
+                BTreeSet::from([shallow_boundary]),
+                &[],
+                make_unique_blob(10),
+            ),
+            FORWARD,
         )
         .await?;
 
@@ -126,12 +136,16 @@ async fn add_fragment_prunes_dominated_shallow_fragment() -> TestResult {
     let deep_boundary = digest_with_leading_zeros(1, 101);
 
     subduction
-        .add_fragment(
+        .add(
             sed_id,
-            deep_head,
-            BTreeSet::from([deep_boundary]),
-            &[shallow_head, shallow_boundary],
-            make_unique_blob(20),
+            fragment_record(
+                sed_id,
+                deep_head,
+                BTreeSet::from([deep_boundary]),
+                &[shallow_head, shallow_boundary],
+                make_unique_blob(20),
+            ),
+            FORWARD,
         )
         .await?;
 
@@ -170,11 +184,15 @@ async fn add_commit_preserves_all_commits_without_fragments() -> TestResult {
 
     for i in 0..5u8 {
         subduction
-            .add_commit(
+            .add(
                 sed_id,
-                CommitId::new([i + 100; 32]),
-                BTreeSet::new(),
-                make_unique_blob(i),
+                commit_record(
+                    sed_id,
+                    CommitId::new([i + 100; 32]),
+                    BTreeSet::new(),
+                    make_unique_blob(i),
+                ),
+                FORWARD,
             )
             .await?;
     }
@@ -204,24 +222,32 @@ async fn fingerprint_summary_excludes_dominated_fragments() -> TestResult {
     let shallow_head = digest_with_leading_zeros(2, 1);
     let shallow_boundary = digest_with_leading_zeros(1, 100);
     subduction
-        .add_fragment(
+        .add(
             sed_id,
-            shallow_head,
-            BTreeSet::from([shallow_boundary]),
-            &[],
-            make_unique_blob(10),
+            fragment_record(
+                sed_id,
+                shallow_head,
+                BTreeSet::from([shallow_boundary]),
+                &[],
+                make_unique_blob(10),
+            ),
+            FORWARD,
         )
         .await?;
 
     let deep_head = digest_with_leading_zeros(3, 2);
     let deep_boundary = digest_with_leading_zeros(1, 101);
     subduction
-        .add_fragment(
+        .add(
             sed_id,
-            deep_head,
-            BTreeSet::from([deep_boundary]),
-            &[shallow_head, shallow_boundary],
-            make_unique_blob(20),
+            fragment_record(
+                sed_id,
+                deep_head,
+                BTreeSet::from([deep_boundary]),
+                &[shallow_head, shallow_boundary],
+                make_unique_blob(20),
+            ),
+            FORWARD,
         )
         .await?;
 
@@ -264,24 +290,32 @@ async fn independent_fragments_both_survive_minimize() -> TestResult {
     // Fragment 1: depth 2
     let frag1_head = digest_with_leading_zeros(2, 1);
     subduction
-        .add_fragment(
+        .add(
             sed_id,
-            frag1_head,
-            BTreeSet::from([digest_with_leading_zeros(1, 100)]),
-            &[],
-            make_unique_blob(10),
+            fragment_record(
+                sed_id,
+                frag1_head,
+                BTreeSet::from([digest_with_leading_zeros(1, 100)]),
+                &[],
+                make_unique_blob(10),
+            ),
+            FORWARD,
         )
         .await?;
 
     // Fragment 2: depth 2, different range (no overlap)
     let frag2_head = digest_with_leading_zeros(2, 2);
     subduction
-        .add_fragment(
+        .add(
             sed_id,
-            frag2_head,
-            BTreeSet::from([digest_with_leading_zeros(1, 101)]),
-            &[],
-            make_unique_blob(20),
+            fragment_record(
+                sed_id,
+                frag2_head,
+                BTreeSet::from([digest_with_leading_zeros(1, 101)]),
+                &[],
+                make_unique_blob(20),
+            ),
+            FORWARD,
         )
         .await?;
 

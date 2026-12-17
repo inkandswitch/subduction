@@ -25,7 +25,10 @@ use subduction_core::{
     remote_heads::{RemoteHeads, RemoteHeadsNotifier},
     storage::memory::MemoryStorage,
     subduction::{Subduction, builder::SubductionBuilder, error::ListenError},
-    transport::{Transport, message::MessageTransport},
+    transport::{
+        Transport,
+        message::{MAX_CONSECUTIVE_UNDECODABLE, MessageTransport},
+    },
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use testresult::TestResult;
@@ -238,7 +241,7 @@ async fn failure_removal_schedules_once_without_waiting_or_touching_sibling() ->
     owner_a.finish();
     finished(&a).await?;
     owner_b.finish();
-    node.core.disconnect_all().await?;
+    assert!(node.core.disconnect(&b).await?);
     assert_eq!(calls(&b), 1);
     Ok(())
 }
@@ -260,27 +263,45 @@ async fn explicit_disconnect_still_waits_and_returns_error_without_duplicate_tas
 }
 
 #[tokio::test]
-async fn explicit_bulk_apis_do_not_schedule_duplicate_cleanup() -> TestResult {
-    for per_peer in [false, true] {
-        let node = TestNode::new();
-        let (a, owner_a) = connection(2, false);
-        let (b, owner_b) = connection(2, false);
-        node.core.add_connection(a.clone()).await?;
-        node.core.add_connection(b.clone()).await?;
-        owner_a.finish();
-        owner_b.finish();
-        if per_peer {
-            assert!(node.core.disconnect_from_peer(&a.peer_id()).await?);
-        } else {
-            node.core.disconnect_all().await?;
-        }
-        assert_eq!(calls(&a), 1);
-        assert_eq!(calls(&b), 1);
-    }
+async fn peer_disconnect_does_not_schedule_duplicate_cleanup() -> TestResult {
+    let node = TestNode::new();
+    let (a, owner_a) = connection(2, false);
+    let (b, owner_b) = connection(2, false);
+    node.core.add_connection(a.clone()).await?;
+    node.core.add_connection(b.clone()).await?;
+    owner_a.finish();
+    owner_b.finish();
+    assert!(node.core.disconnect_from_peer(&a.peer_id()).await?);
+    assert_eq!(calls(&a), 1);
+    assert_eq!(calls(&b), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_joins_every_registered_disconnect_even_if_one_fails() -> TestResult {
+    let mut node = TestNode::new();
+    let (a, owner_a) = connection(2, true);
+    let (b, owner_b) = connection(3, false);
+    node.core.add_connection(a.clone()).await?;
+    node.core.add_connection(b.clone()).await?;
+    owner_a.finish(); // One disconnect fails immediately; the other is gated.
+    node.core.shutdown();
+    owner_b.started().await?;
+    assert!(!node.listener.is_finished());
+    owner_b.finish();
+    tokio::time::timeout(Duration::from_secs(3), &mut node.listener).await??;
+    assert!(b.inner().inner().finished.load(Ordering::SeqCst));
+    assert_eq!(calls(&a), 1);
+    assert_eq!(calls(&b), 1);
     Ok(())
 }
 
 async fn protocol_failure(bytes: &[u8]) -> TestResult {
+    protocol_failure_after(bytes, 1).await
+}
+
+/// [`protocol_failure`] with each failing frame sent `times` times.
+async fn protocol_failure_after(bytes: &[u8], times: usize) -> TestResult {
     let node = TestNode::new();
     let (failed, owner) = connection(2, false);
     let (sibling, sibling_owner) = connection(2, false);
@@ -289,14 +310,18 @@ async fn protocol_failure(bytes: &[u8]) -> TestResult {
         node.core.add_connection(conn.clone()).await?;
     }
     // Byte I/O succeeds; decoding or handling above the transport fails.
-    owner.remote.send_bytes(bytes).await?;
+    for _ in 0..times {
+        owner.remote.send_bytes(bytes).await?;
+    }
     owner.started().await?;
     assert_eq!(calls(&failed), 1);
     assert_eq!(calls(&sibling), 0);
     assert_eq!(node.core.connection_count(&failed.peer_id()).await, 1);
     // A blocked cleanup must not prevent the listener from removing another
     // peer's failed connection. Waiting inline in remove_connection deadlocks.
-    other_owner.remote.send_bytes(bytes).await?;
+    for _ in 0..times {
+        other_owner.remote.send_bytes(bytes).await?;
+    }
     other_owner.started().await?;
     assert_eq!(calls(&other), 1);
     assert!(!failed.inner().inner().finished.load(Ordering::SeqCst));
@@ -305,20 +330,45 @@ async fn protocol_failure(bytes: &[u8]) -> TestResult {
     sibling_owner.finish();
     finished(&failed).await?;
     finished(&other).await?;
-    node.core.disconnect_all().await?;
+    assert!(node.core.disconnect(&sibling).await?);
+    Ok(())
+}
+fn rejected_message() -> Vec<u8> {
+    SyncMessage::RemoveSubscriptions(RemoveSubscriptions {
+        ids: vec![SedimentreeId::new([7; 32])],
+    })
+    .encode()
+}
+#[tokio::test]
+async fn undecodable_frame_keeps_the_connection() -> TestResult {
+    let node = TestNode::new();
+    let (conn, owner) = connection(2, false);
+    node.core.add_connection(conn.clone()).await?;
+
+    owner.remote.send_bytes(b"SUK\x00garbage").await?;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), owner.started.recv())
+            .await
+            .is_err(),
+        "an undecodable frame must not start a disconnect"
+    );
+    assert_eq!(calls(&conn), 0);
+
+    // The same reader is still live: the next frame reaches the handler,
+    // whose failure is what finally removes the connection.
+    owner.remote.send_bytes(&rejected_message()).await?;
+    owner.started().await?;
+    assert_eq!(calls(&conn), 1);
+
+    owner.finish();
+    finished(&conn).await?;
     Ok(())
 }
 #[tokio::test]
-async fn decode_failure_disconnects_without_stalling_listener() -> TestResult {
-    protocol_failure(&[0xff, 0xff, 0xff]).await
+async fn undecodable_run_disconnects_without_stalling_listener() -> TestResult {
+    protocol_failure_after(b"SUK\x00garbage", MAX_CONSECUTIVE_UNDECODABLE).await
 }
 #[tokio::test]
 async fn handler_failure_disconnects_without_stalling_listener() -> TestResult {
-    protocol_failure(
-        &SyncMessage::RemoveSubscriptions(RemoveSubscriptions {
-            ids: vec![SedimentreeId::new([7; 32])],
-        })
-        .encode(),
-    )
-    .await
+    protocol_failure(&rejected_message()).await
 }

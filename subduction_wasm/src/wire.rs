@@ -11,7 +11,7 @@ use sedimentree_core::{
     codec::{
         decode::Decode,
         encode::Encode,
-        error::{DecodeError, InvalidSchema},
+        error::{DecodeError, UnknownSchema},
     },
     id::SedimentreeId,
 };
@@ -26,7 +26,7 @@ use subduction_keyhive::{KEYHIVE_SCHEMA, KeyhiveMessage};
 /// Encode delegates to the inner variant (schema headers are already
 /// distinct: `SUM\x00` vs `SUE\x00` vs `SUK\x00`). Decode reads the
 /// 4-byte schema header and dispatches to the appropriate decoder.
-/// Unrecognized schemas produce a [`DecodeError::InvalidSchema`].
+/// Unrecognized schemas produce a [`DecodeError::UnknownSchema`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireMessage {
     /// A sync-protocol message.
@@ -126,9 +126,9 @@ impl Decode for WireMessage {
             MESSAGE_SCHEMA => SyncMessage::try_decode(buf).map(|m| WireMessage::Sync(Box::new(m))),
             EPHEMERAL_SCHEMA => EphemeralMessage::try_decode(buf).map(WireMessage::Ephemeral),
             KEYHIVE_SCHEMA => KeyhiveMessage::try_decode(buf).map(WireMessage::Keyhive),
-            _ => Err(InvalidSchema {
-                expected: MESSAGE_SCHEMA,
+            _ => Err(UnknownSchema {
                 got: schema,
+                accepted: &[MESSAGE_SCHEMA, EPHEMERAL_SCHEMA, KEYHIVE_SCHEMA],
             }
             .into()),
         }
