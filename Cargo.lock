@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "automerge_subduction_wasm"
-version = "0.24.0"
+version = "0.24.1-staging.0"
 dependencies = [
  "automerge",
  "base58",

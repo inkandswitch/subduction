@@ -34,7 +34,7 @@ authors = [
 
 [workspace.dependencies]
 # Internal crates
-automerge_subduction_wasm = { version = "0.24.0", path = "automerge_subduction_wasm", default-features = false }
+automerge_subduction_wasm = { version = "0.24.1-staging.0", path = "automerge_subduction_wasm", default-features = false }
 sedimentree_core = { version = "0.19.0", path = "sedimentree_core", default-features = false }
 sedimentree_fs_storage = { version = "0.16.0", path = "sedimentree_fs_storage" }
 sedimentree_wasm = { version = "0.21.0", path = "sedimentree_wasm" }
