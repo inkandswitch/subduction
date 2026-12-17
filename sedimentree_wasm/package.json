@@ -65,13 +65,19 @@
       "import": "./dist/esm/web.js",
       "require": "./dist/cjs/web.cjs"
     },
-    "./slim": {
+    "./base64": {
       "types": "./dist/index.d.ts",
+      "import": "./dist/esm/web.js",
+      "require": "./dist/cjs/web.cjs"
+    },
+    "./slim": {
+      "types": "./dist/slim.d.ts",
       "import": "./dist/esm/slim.js",
       "require": "./dist/cjs/slim.cjs"
     },
     "./wasm": "./dist/sedimentree.wasm",
     "./wasm-base64": {
+      "types": "./dist/wasm-base64.d.ts",
       "import": "./dist/esm/wasm-base64.js",
       "require": "./dist/cjs/wasm-base64.cjs"
     },
@@ -93,13 +99,19 @@
       "import": "./dist/esm/debug-web.js",
       "require": "./dist/cjs/debug-web.cjs"
     },
-    "./debug/slim": {
+    "./debug/base64": {
       "types": "./dist/index.d.ts",
+      "import": "./dist/esm/debug-web.js",
+      "require": "./dist/cjs/debug-web.cjs"
+    },
+    "./debug/slim": {
+      "types": "./dist/slim.d.ts",
       "import": "./dist/esm/debug-slim.js",
       "require": "./dist/cjs/debug-slim.cjs"
     },
     "./debug/wasm": "./dist/sedimentree-debug.wasm",
     "./debug/wasm-base64": {
+      "types": "./dist/wasm-base64.d.ts",
       "import": "./dist/esm/debug-wasm-base64.js",
       "require": "./dist/cjs/debug-wasm-base64.cjs"
     },

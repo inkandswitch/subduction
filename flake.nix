@@ -21,7 +21,7 @@
     };
 
     wasm-bodge-src = {
-      url = "github:alexjg/wasm-bodge/v0.5.0";
+      url = "github:alexjg/wasm-bodge/v0.6.0";
       flake = false;
     };
   };
@@ -121,9 +121,9 @@
 
         wasm-bodge = wasm-bodge-rustPlatform.buildRustPackage {
           pname = "wasm-bodge";
-          version = "0.5.0";
+          version = "0.6.0";
           src = wasm-bodge-src;
-          cargoHash = "sha256-lNgGxyLcO7yEATlMfjjVXBgmjtXI4l+lFk/yagP7lh0=";
+          cargoHash = "sha256-9dXl1rFMBYVXRlz+slXmp1nMbvYggQY0kKgJvU2Az6s=";
           nativeBuildInputs = [ unstable.cargo-auditable ];
           doCheck = false; # tests require npm/puppeteer infrastructure
         };

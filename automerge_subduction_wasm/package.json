@@ -74,6 +74,11 @@
       "import": "./dist/wrapper/esm/web.js",
       "require": "./dist/wrapper/cjs/web.cjs"
     },
+    "./base64": {
+      "types": "./dist/wrapper/index.d.ts",
+      "import": "./dist/wrapper/esm/web.js",
+      "require": "./dist/wrapper/cjs/web.cjs"
+    },
     "./slim": {
       "types": "./dist/wrapper/slim.d.ts",
       "import": "./dist/wrapper/esm/slim.js",
@@ -81,6 +86,7 @@
     },
     "./wasm": "./dist/automerge-subduction.wasm",
     "./wasm-base64": {
+      "types": "./dist/wasm-base64.d.ts",
       "import": "./dist/esm/wasm-base64.js",
       "require": "./dist/cjs/wasm-base64.cjs"
     },
@@ -102,6 +108,11 @@
       "import": "./dist/wrapper/esm/debug-web.js",
       "require": "./dist/wrapper/cjs/debug-web.cjs"
     },
+    "./debug/base64": {
+      "types": "./dist/wrapper/index.d.ts",
+      "import": "./dist/wrapper/esm/debug-web.js",
+      "require": "./dist/wrapper/cjs/debug-web.cjs"
+    },
     "./debug/slim": {
       "types": "./dist/wrapper/slim.d.ts",
       "import": "./dist/wrapper/esm/debug-slim.js",
@@ -109,6 +120,7 @@
     },
     "./debug/wasm": "./dist/automerge-subduction-debug.wasm",
     "./debug/wasm-base64": {
+      "types": "./dist/wasm-base64.d.ts",
       "import": "./dist/esm/debug-wasm-base64.js",
       "require": "./dist/cjs/debug-wasm-base64.cjs"
     },
@@ -152,7 +164,7 @@
       "require": "./dist/cjs/web.cjs"
     },
     "#wasm-bodge/bindings/slim": {
-      "types": "./dist/wasm_bindgen/web/automerge_subduction_wasm.d.ts",
+      "types": "./dist/slim.d.ts",
       "import": "./dist/esm/slim.js",
       "require": "./dist/cjs/slim.cjs"
     },
@@ -174,7 +186,7 @@
       "require": "./dist/cjs/debug-web.cjs"
     },
     "#wasm-bodge/bindings/debug/slim": {
-      "types": "./dist/wasm_bindgen/web/automerge_subduction_wasm.d.ts",
+      "types": "./dist/slim.d.ts",
       "import": "./dist/esm/debug-slim.js",
       "require": "./dist/cjs/debug-slim.cjs"
     }
