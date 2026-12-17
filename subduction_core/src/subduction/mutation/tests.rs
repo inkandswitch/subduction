@@ -936,3 +936,116 @@ async fn local_execution_owns_completion_without_a_network_listener() {
         })
         .await;
 }
+
+/// A read that a local write overlapped is served without being stored, so
+/// the reader finishes on its first scan and the tree stays cold.
+#[tokio::test]
+async fn an_overlapped_read_is_served_uncached() {
+    use crate::storage::state::cache::Resident;
+
+    let backend = MemoryStorage::new();
+    let (storage, cache) = managed(backend.clone(), TokioSpawn);
+    let putter = storage.local_putter(ID);
+    putter.save_commit(item(0).await).await.expect("seed");
+    let fetcher = putter.as_fetcher();
+    let Resident::Miss(seen) = fetcher.coordination().lookup::<Sendable, _>(&cache).await else {
+        panic!("the tree starts cold");
+    };
+
+    let (started, release) = backend.gate_next_scan();
+    let read = fetcher
+        .coordination()
+        .prepare_cache_read::<Sendable, _>(&cache, seen)
+        .await;
+    let scan = fetcher.load_loose_commits();
+    futures::pin_mut!(scan);
+    assert!(scan.as_mut().now_or_never().is_none());
+    started.recv().await.expect("scan captured");
+    putter
+        .save_commit(item(1).await)
+        .await
+        .expect("a write lands during the scan");
+    release.send(Ok(())).await.expect("finish the scan");
+    let loaded = scan.await.expect("scan");
+    let tree = Sedimentree::new(
+        Vec::new(),
+        loaded.iter().map(|vm| vm.payload().clone()).collect(),
+    );
+    let tree = MinimizedSedimentree::already_minimal(tree.minimize(&CountLeadingZeroBytes));
+
+    assert_eq!(
+        read.populate_or_serve(Some(tree), &mut |tree| tree.loose_commits().count())
+            .await,
+        Some(1),
+        "the scan from before the write is served"
+    );
+    assert!(cache.get_cloned(ID).await.is_none(), "but not stored");
+}
+
+/// A sync responder answers a cold tree even while every scan overlaps a
+/// write. It used to rescan after each overlap, and since a write never makes
+/// a cold tree resident, a tree written to faster than one scan took was never
+/// answered.
+#[tokio::test]
+async fn responder_answers_a_cold_tree_while_writes_land_mid_scan() {
+    use crate::{
+        connection::{
+            message::{BatchSyncResponse, SyncMessage},
+            test_utils::ChannelMockConnection,
+        },
+        handler::Handler,
+        peer::id::PeerId,
+        subduction::builder::SubductionBuilder,
+        test_utils::subscribe_request,
+    };
+
+    type Conn = ChannelMockConnection<SyncMessage>;
+    const PEER: PeerId = PeerId::new([9; 32]);
+
+    let backend = MemoryStorage::new();
+    let (node, handler, _listener, _manager) = SubductionBuilder::new()
+        .minimized_tree_store(Cache::new())
+        .signer(test_signer())
+        .storage(backend.clone(), Arc::new(OpenPolicy))
+        .spawner(TokioSpawn)
+        .timer(InstantTimeout)
+        .build::<Sendable, Conn>();
+    let putter = node.storage.local_putter(ID);
+    putter.save_commit(item(0).await).await.expect("seed");
+
+    let (conn, peer) = Conn::new_with_handle(PEER);
+    let conn = conn.authenticated();
+    let (started, release) = backend.gate_next_scan();
+    let respond = {
+        let handler = handler.clone();
+        let conn = conn.clone();
+        tokio::spawn(async move { handler.handle(&conn, subscribe_request(PEER, ID)).await })
+    };
+
+    started.recv().await.expect("the responder scans storage");
+    putter
+        .save_commit(item(1).await)
+        .await
+        .expect("a write lands during the scan");
+    // Hold any rescan, so a responder that retries never answers.
+    let (_rescanned, _hold) = backend.gate_next_scan();
+    release.send(Ok(())).await.expect("finish the scan");
+
+    let response = tokio::time::timeout(core::time::Duration::from_secs(5), async {
+        loop {
+            if let SyncMessage::BatchSyncResponse(response) =
+                peer.outbound_rx.recv().await.expect("a response")
+            {
+                break response;
+            }
+        }
+    })
+    .await
+    .expect("the responder answers without rescanning");
+    let BatchSyncResponse { id, .. } = response;
+    assert_eq!(id, ID);
+    respond
+        .await
+        .expect("handler task")
+        .expect("handler succeeds");
+}

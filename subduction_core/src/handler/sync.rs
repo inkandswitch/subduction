@@ -897,10 +897,12 @@ impl<
         // resident tree, so a commit that is durable but not yet cached is
         // omitted from this response. That brief lag is benign — the next
         // sync round picks it up, and the protocol tolerates stale views.
-        // Every attempt looks the tree up first, so a tree another reader
-        // populated while this one was scanning storage is used, not rescanned.
-        let mut counted_miss = false;
-        let source = loop {
+        //
+        // A write that lands during the slow path's scan is not retried for:
+        // the scan is served without warming the cache (see
+        // `CacheRead::populate_or_serve`). Retrying starved cold trees that
+        // were being written to faster than one scan takes.
+        let source = 'source: {
             let seen = match fetcher
                 .coordination()
                 .lookup(&self.minimized_tree_store)
@@ -911,16 +913,13 @@ impl<
                         ResponderDiff::new(tree.minimized(&self.depth_metric), their_fingerprints);
                     // Release the store entry before any storage await.
                     drop(tree);
-                    break Source::Resident(diff);
+                    break 'source Source::Resident(diff);
                 }
                 Resident::Miss(seen) => seen,
             };
 
-            if !counted_miss {
-                counted_miss = true;
-                #[cfg(feature = "metrics")]
-                crate::metrics::sedimentree_cache_miss();
-            }
+            #[cfg(feature = "metrics")]
+            crate::metrics::sedimentree_cache_miss();
             let read = fetcher
                 .coordination()
                 .prepare_cache_read(&self.minimized_tree_store, seen)
@@ -980,17 +979,10 @@ impl<
                 let built = Sedimentree::new(fragments, loose_commits).minimize(&self.depth_metric);
                 Some(MinimizedSedimentree::already_minimal(built))
             };
-            let Some(adopted) = read
-                .populate(loaded, &mut |tree: &mut MinimizedSedimentree| tree.clone())
+            let mut sedimentree = read
+                .populate_or_serve(loaded, &mut |tree: &mut MinimizedSedimentree| tree.clone())
                 .await
-            else {
-                // A write overlapped the scan. Look the tree up again: if
-                // another reader populated it meanwhile, use that instead
-                // of scanning storage once more.
-                crate::spawn::yield_once().await;
-                continue;
-            };
-            let mut sedimentree = adopted.unwrap_or_default();
+                .unwrap_or_default();
 
             // The wire diff requires the minimal form. The built tree is
             // already minimal, so this is a dirty-flag check.
@@ -1012,7 +1004,7 @@ impl<
                 .map(|vm| (vm.signed().clone(), vm.blob().clone()))
                 .collect();
 
-            break Source::Scanned(diff, commits, fragments);
+            Source::Scanned(diff, commits, fragments)
         };
 
         let (diff, their_missing_commits, their_missing_fragments) = match source {

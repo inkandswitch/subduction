@@ -100,20 +100,55 @@ impl<Async: FutureForm, Trees: MinimizedTreeStore<Async>> CacheRead<'_, Async, T
     where
         Inspect: FnMut(&mut MinimizedSedimentree) -> R,
     {
+        self.settle(loaded, inspect).await.ok()
+    }
+
+    /// [`populate`](Self::populate) for readers that can answer from a read a
+    /// local mutation overlapped: the read is served but not stored, instead
+    /// of retried. `None` means a valid absent tree.
+    ///
+    /// A write never makes a cold tree resident, so under a steady stream of
+    /// writes every retry misses, scans, and overlaps the next write: a reader
+    /// that retries can wait forever. A sync responder already tolerates a
+    /// view one write behind, as it does for a resident tree that lags
+    /// storage.
+    pub(crate) async fn populate_or_serve<Inspect, R>(
+        self,
+        loaded: Option<MinimizedSedimentree>,
+        inspect: &mut Inspect,
+    ) -> Option<R>
+    where
+        Inspect: FnMut(&mut MinimizedSedimentree) -> R,
+    {
+        self.settle(loaded, inspect)
+            .await
+            .unwrap_or_else(|unstored| unstored.map(|mut tree| inspect(&mut tree)))
+    }
+
+    /// Validate and populate. A read a local mutation overlapped is handed
+    /// back unstored as `Err`, for the caller to retry or serve.
+    async fn settle<Inspect, R>(
+        self,
+        loaded: Option<MinimizedSedimentree>,
+        inspect: &mut Inspect,
+    ) -> Result<Option<R>, Option<MinimizedSedimentree>>
+    where
+        Inspect: FnMut(&mut MinimizedSedimentree) -> R,
+    {
         // Nothing will be stored, so there is nothing for an overlapping
         // write to make stale. The read still began after pending writes
         // settled; skip the store lock and revision check.
         let Some(seen) = self.seen else {
-            return Some(loaded.map(|mut tree| inspect(&mut tree)));
+            return Ok(loaded.map(|mut tree| inspect(&mut tree)));
         };
         let state = &self.attempt.coordination.state;
         let id = state.id;
         let _store = state.store.lock().await;
         if !self.attempt.is_current() {
-            return None;
+            return Err(loaded);
         }
         let Some(mut tree) = loaded else {
-            return Some(None);
+            return Ok(None);
         };
         let result = inspect(&mut tree);
         // On `Stale`, another node wrote since the miss. This read is no staler
@@ -122,7 +157,7 @@ impl<Async: FutureForm, Trees: MinimizedTreeStore<Async>> CacheRead<'_, Async, T
         if let Err(error) = self.store.populate(id, tree, seen).await {
             tracing::warn!(tree = ?id, %error, "minimized tree store populate failed");
         }
-        Some(Some(result))
+        Ok(Some(result))
     }
 }
 
