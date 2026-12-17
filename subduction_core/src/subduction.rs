@@ -939,6 +939,11 @@ where
     /// synchronization. Cached contents may be partial or stale, so they do not
     /// skip peer work. Empty successful rounds also mark their peer as `Synced`.
     ///
+    /// Writes through another node sharing storage do not notify this node.
+    /// A full scan (for example, hydrating a cold tree for sync) that disagrees
+    /// with the announced records triggers recovery before further sync progress.
+    /// There is no polling, and a cache hit need not read storage.
+    ///
     /// Opening schedules the local scan. Once it succeeds, peer rounds run even
     /// if the caller never polls the stream. Slow readers can miss intermediate
     /// peer states but not the ordering of accepted data before sync progress.
@@ -991,19 +996,13 @@ where
         // Read blobs straight from durable storage. Storage is the source of
         // truth, so we do not gate on minimized tree store residency (an evicted tree
         // must still return its blobs). `None` ⇔ storage holds nothing.
-        let local_access = self.storage.local_fetcher(id);
-        let mut results = Vec::new();
-
-        // With compound storage, blobs are stored with their commits/fragments
-        for verified in local_access.load_loose_commits().await? {
-            results.push(verified.blob().clone());
-        }
-
-        for verified in local_access.load_fragments().await? {
-            results.push(verified.blob().clone());
-        }
-
-        Ok(NonEmpty::from_vec(results))
+        let records = self.storage.local_fetcher(id).read_records_now().await?;
+        let blobs = records
+            .commits
+            .into_iter()
+            .map(|v| v.into_parts().1)
+            .chain(records.fragments.into_iter().map(|v| v.into_parts().1));
+        Ok(NonEmpty::from_vec(blobs.collect()))
     }
 
     /// Get blobs for a [`Sedimentree`].

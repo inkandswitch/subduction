@@ -50,28 +50,9 @@ impl TreeCoordination {
             }
         }
     }
-
-    /// Wait for pending mutations before reading storage for the store.
-    /// Does not hold a lock during the caller's read or prevent later mutations.
-    pub(crate) async fn prepare_cache_read<'a, Async, Trees>(
-        &self,
-        store: &'a Trees,
-        seen: Option<Trees::Generation>,
-    ) -> CacheRead<'a, Async, Trees>
-    where
-        Async: FutureForm,
-        Trees: MinimizedTreeStore<Async>,
-    {
-        CacheRead {
-            store,
-            attempt: self.prepare_read().await,
-            seen,
-            _form: PhantomData,
-        }
-    }
 }
 
-/// A prepared read bound to its tree and destination store. Consuming it
+/// An observed scan bound to its tree and destination store. Consuming it
 /// through `populate` keeps revision validation and populating in one
 /// critical section.
 #[must_use = "populate the store through this handle, or discard the read"]
@@ -82,7 +63,20 @@ pub(crate) struct CacheRead<'a, Async: FutureForm, Trees: MinimizedTreeStore<Asy
     _form: PhantomData<fn() -> Async>,
 }
 
-impl<Async: FutureForm, Trees: MinimizedTreeStore<Async>> CacheRead<'_, Async, Trees> {
+impl<'a, Async: FutureForm, Trees: MinimizedTreeStore<Async>> CacheRead<'a, Async, Trees> {
+    pub(super) const fn new(
+        attempt: ReadAttempt,
+        store: &'a Trees,
+        seen: Option<Trees::Generation>,
+    ) -> Self {
+        Self {
+            store,
+            attempt,
+            seen,
+            _form: PhantomData,
+        }
+    }
+
     /// Populate a still-current storage read, after running `inspect` on it.
     ///
     /// The outer `None` means retry: a mutation on this node overlapped the

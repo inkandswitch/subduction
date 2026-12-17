@@ -186,6 +186,54 @@ async fn watching_waits_for_cancelled_mutations_to_settle_then_publishes_or_reco
 }
 
 #[tokio::test]
+async fn direct_blob_reads_observe_only_when_no_write_is_pending() {
+    use crate::watch::WatchEvent;
+    let backend = MemoryStorage::new();
+    let node = watched_node(backend.clone());
+    let mut stream = node.load_and_watch(ID);
+    assert!(matches!(
+        observed_event(&mut stream).await,
+        WatchEvent::StorageChecked
+    ));
+
+    // The bytes are visible but the writer hasn't announced them. A direct
+    // read should neither wait for settlement nor mistake this for an external edit.
+    let (started, release) = backend.gate_next_commit();
+    let putter = node.storage.local_putter(ID);
+    let mut write = Box::pin(putter.save_commit(item(1).await));
+    assert!(write.as_mut().now_or_never().is_none());
+    started.recv().await.expect("unsettled write");
+    let blobs = node
+        .get_blobs(ID)
+        .now_or_never()
+        .expect("direct read must not wait");
+    assert_eq!(blobs.expect("read").expect("visible").len(), 1);
+    release.send(Ok(())).await.expect("release");
+    write.await.expect("settle");
+    assert!(matches!(
+        observed_event(&mut stream).await,
+        WatchEvent::Item(_)
+    ));
+
+    // The same API must notice an unannounced write once the tree is idle.
+    persist(&putter.as_fetcher(), item(2).await)
+        .await
+        .expect("external write");
+    assert_eq!(
+        node.get_blobs(ID)
+            .await
+            .expect("read")
+            .expect("visible")
+            .len(),
+        2
+    );
+    assert!(matches!(
+        observed_event(&mut stream).await,
+        WatchEvent::RescanRequired
+    ));
+}
+
+#[tokio::test]
 async fn catch_up_waits_for_active_mutation_even_when_backend_bytes_are_already_visible() {
     use crate::watch::WatchEvent;
     let backend = MemoryStorage::new();
@@ -399,7 +447,7 @@ async fn successful_cold_write_does_not_read_storage_or_populate_cache() {
     assert!(
         fetcher
             .coordination()
-            .prepare_read()
+            .wait_for_mutations()
             .now_or_never()
             .is_some(),
         "write has finished"
@@ -445,7 +493,7 @@ async fn successful_resident_write_updates_cache_without_reading_storage() {
     assert!(
         fetcher
             .coordination()
-            .prepare_read()
+            .wait_for_mutations()
             .now_or_never()
             .is_some(),
         "write has finished"
@@ -490,7 +538,7 @@ async fn eviction_during_write_does_not_trigger_repopulation() {
     assert!(
         fetcher
             .coordination()
-            .prepare_read()
+            .wait_for_mutations()
             .now_or_never()
             .is_some(),
         "write has finished"
@@ -581,11 +629,12 @@ async fn pre_failure_scan_cannot_repopulate_after_invalidation() {
     let (storage, cache) = managed(MemoryStorage::new(), TokioSpawn);
     save(&cache, &storage, 1).await;
     let fetcher = storage.local_fetcher(ID);
-    let read = fetcher
-        .coordination()
-        .prepare_cache_read::<Sendable, _>(&cache, Some(()))
-        .await;
-    let old = ingest::load_tree(&fetcher).await.expect("scan");
+    let (metadata, read) = fetcher
+        .scan_metadata()
+        .await
+        .expect("scan")
+        .for_cache::<Sendable, _>(&cache, Some(()));
+    let old = ingest::build_tree(metadata);
     assert!(
         complete(
             &cache,
@@ -615,11 +664,12 @@ async fn scan_overlapped_by_a_completed_write_retries_into_the_resident_entry() 
     let (storage, cache) = managed(MemoryStorage::new(), TokioSpawn);
     save(&cache, &storage, 1).await;
     let fetcher = storage.local_fetcher(ID);
-    let read = fetcher
-        .coordination()
-        .prepare_cache_read::<Sendable, _>(&cache, Some(()))
-        .await;
-    let old = ingest::load_tree(&fetcher).await.expect("scan");
+    let (metadata, read) = fetcher
+        .scan_metadata()
+        .await
+        .expect("scan")
+        .for_cache::<Sendable, _>(&cache, Some(()));
+    let old = ingest::build_tree(metadata);
     save(&cache, &storage, 2).await;
     let overlapped = read
         .populate(old, &mut |tree| tree.loose_commits().count())
@@ -705,7 +755,7 @@ where
     )
 }
 async fn settled(fetcher: &Fetcher<Sendable, MemoryStorage>) {
-    let _attempt = fetcher.coordination().prepare_read().await;
+    fetcher.coordination().wait_for_mutations().await;
 }
 
 #[tokio::test]
@@ -921,7 +971,7 @@ async fn local_execution_owns_completion_without_a_network_listener() {
             drop(waiter);
             release.send(Ok(())).await.expect("release");
             let fetcher = putter.as_fetcher();
-            let _attempt = fetcher.coordination().prepare_read().await;
+            fetcher.coordination().wait_for_mutations().await;
             assert!(
                 cache.get_cloned(ID).await.is_none(),
                 "cold write stays uncached"
@@ -953,11 +1003,7 @@ async fn an_overlapped_read_is_served_uncached() {
     };
 
     let (started, release) = backend.gate_next_scan();
-    let read = fetcher
-        .coordination()
-        .prepare_cache_read::<Sendable, _>(&cache, seen)
-        .await;
-    let scan = fetcher.load_loose_commits();
+    let scan = fetcher.scan_records();
     futures::pin_mut!(scan);
     assert!(scan.as_mut().now_or_never().is_none());
     started.recv().await.expect("scan captured");
@@ -966,10 +1012,17 @@ async fn an_overlapped_read_is_served_uncached() {
         .await
         .expect("a write lands during the scan");
     release.send(Ok(())).await.expect("finish the scan");
-    let loaded = scan.await.expect("scan");
+    let (loaded, read) = scan
+        .await
+        .expect("scan")
+        .for_cache::<Sendable, _>(&cache, seen);
     let tree = Sedimentree::new(
         Vec::new(),
-        loaded.iter().map(|vm| vm.payload().clone()).collect(),
+        loaded
+            .commits
+            .iter()
+            .map(|vm| vm.payload().clone())
+            .collect(),
     );
     let tree = MinimizedSedimentree::already_minimal(tree.minimize(&CountLeadingZeroBytes));
 
