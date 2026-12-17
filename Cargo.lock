@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "automerge_subduction_ingest"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "automerge",
  "bs58",
@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "automerge_subduction_wasm"
-version = "0.24.0-staging.0"
+version = "0.24.0"
 dependencies = [
  "automerge",
  "base58",
@@ -4685,7 +4685,7 @@ dependencies = [
 
 [[package]]
 name = "sedimentree_core"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "arbitrary",
  "async-lock",
@@ -5128,7 +5128,7 @@ dependencies = [
 
 [[package]]
 name = "subduction_cli"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "ahash",
  "async-channel",
@@ -5186,7 +5186,7 @@ dependencies = [
 
 [[package]]
 name = "subduction_core"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "arbitrary",
  "async-channel",
@@ -5237,7 +5237,7 @@ dependencies = [
 
 [[package]]
 name = "subduction_ephemeral"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "arbitrary",
  "async-channel",
@@ -5341,7 +5341,7 @@ dependencies = [
 
 [[package]]
 name = "subduction_keyhive"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "arbitrary",
  "async-channel",
@@ -5395,7 +5395,7 @@ dependencies = [
 
 [[package]]
 name = "subduction_tokio"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-channel",
  "ed25519-dalek",
@@ -5413,7 +5413,7 @@ dependencies = [
 
 [[package]]
 name = "subduction_wasm"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "async-channel",
  "async-lock",
@@ -5460,7 +5460,7 @@ dependencies = [
 
 [[package]]
 name = "subduction_websocket"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "arbitrary",
  "async-channel",
