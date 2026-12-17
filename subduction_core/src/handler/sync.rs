@@ -921,30 +921,22 @@ impl<
                 #[cfg(feature = "metrics")]
                 crate::metrics::sedimentree_cache_miss();
             }
-            let read = fetcher
-                .coordination()
-                .prepare_cache_read(&self.minimized_tree_store, seen)
-                .await;
-            // Slow path (cache miss): full storage scan, which also warms
-            // the cache so subsequent requests for this tree take the
-            // fast path.
-            // Cache miss warms the whole tree, so load both tables at once.
-            // redb allows concurrent readers (MVCC), so the two scans overlap
-            // on the blocking pool instead of running back-to-back.
-            let (verified_commits, verified_fragments) =
-                futures::future::try_join(fetcher.load_loose_commits(), fetcher.load_fragments())
-                    .await
-                    .map_err(IoError::Storage)?;
+            // A cold response also warms the cache from the same complete scan.
+            let (records, read) = fetcher
+                .scan_records()
+                .await
+                .map_err(IoError::Storage)?
+                .for_cache::<Async, _>(&self.minimized_tree_store, seen);
 
             // Byzantine duplicates (multiple payloads per id) resolve
             // first-loaded-wins — the same policy for commits and
             // fragments, in both the crossover and slow paths.
             let mut commit_by_id: Map<CommitId, VerifiedMeta<LooseCommit>> = Map::new();
-            for vm in verified_commits {
+            for vm in records.commits {
                 commit_by_id.entry(vm.payload().head()).or_insert(vm);
             }
             let mut fragment_by_id: Map<CommitId, VerifiedMeta<Fragment>> = Map::new();
-            for vm in verified_fragments {
+            for vm in records.fragments {
                 fragment_by_id.entry(vm.payload().head()).or_insert(vm);
             }
 

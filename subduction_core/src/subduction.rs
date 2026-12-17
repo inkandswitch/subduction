@@ -990,19 +990,13 @@ where
         // Read blobs straight from durable storage. Storage is the source of
         // truth, so we do not gate on minimized tree store residency (an evicted tree
         // must still return its blobs). `None` ⇔ storage holds nothing.
-        let local_access = self.storage.local_fetcher(id);
-        let mut results = Vec::new();
-
-        // With compound storage, blobs are stored with their commits/fragments
-        for verified in local_access.load_loose_commits().await? {
-            results.push(verified.blob().clone());
-        }
-
-        for verified in local_access.load_fragments().await? {
-            results.push(verified.blob().clone());
-        }
-
-        Ok(NonEmpty::from_vec(results))
+        let records = self.storage.local_fetcher(id).read_records_now().await?;
+        let blobs = records
+            .commits
+            .into_iter()
+            .map(|v| v.into_parts().1)
+            .chain(records.fragments.into_iter().map(|v| v.into_parts().1));
+        Ok(NonEmpty::from_vec(blobs.collect()))
     }
 
     /// Get blobs for a [`Sedimentree`].

@@ -13,7 +13,10 @@ use sedimentree_core::{
 };
 use subduction_crypto::verified_meta::VerifiedMeta;
 
-use super::traits::Storage;
+use super::{state::Scan, traits::Storage};
+
+mod inventory;
+pub(crate) use inventory::{Metadata, Records};
 
 /// A capability granting fetch access to a specific sedimentree's data.
 ///
@@ -68,6 +71,38 @@ impl<Async: FutureForm, Store: Storage<Async>> Fetcher<Async, Store> {
     #[must_use]
     pub fn contains_sedimentree_id(&self) -> Async::Future<'_, Result<bool, Store::Error>> {
         self.storage.contains_sedimentree_id(self.sedimentree_id)
+    }
+
+    /// Capture the revision before reading both tables so the caller can
+    /// validate the complete inventory when it populates the cache.
+    pub(crate) async fn scan_metadata(&self) -> Result<Scan<Metadata>, Store::Error> {
+        Scan::load(&self.coordination, self.metadata()).await
+    }
+
+    pub(crate) async fn scan_records(&self) -> Result<Scan<Records>, Store::Error> {
+        Scan::load(&self.coordination, self.read_records_now()).await
+    }
+
+    async fn metadata(&self) -> Result<Metadata, Store::Error> {
+        #[cfg(feature = "metrics")]
+        let hydration = crate::metrics::HydrationGuard::new();
+        let data = Metadata {
+            commits: self.load_loose_commit_metas().await?,
+            fragments: self.load_fragment_metas().await?,
+        };
+        #[cfg(feature = "metrics")]
+        if !data.commits.is_empty() || !data.fragments.is_empty() {
+            hydration.complete();
+        }
+        Ok(data)
+    }
+
+    /// Read the same inventory without waiting for pending writes.
+    pub(crate) async fn read_records_now(&self) -> Result<Records, Store::Error> {
+        // Let backends with concurrent readers (e.g. redb) overlap both scans.
+        let (commits, fragments) =
+            futures::future::try_join(self.load_loose_commits(), self.load_fragments()).await?;
+        Ok(Records { commits, fragments })
     }
 
     // ==================== Commits ====================

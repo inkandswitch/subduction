@@ -322,7 +322,7 @@ async fn successful_cold_write_does_not_read_storage_or_populate_cache() {
     assert!(
         fetcher
             .coordination()
-            .prepare_read()
+            .wait_for_mutations()
             .now_or_never()
             .is_some(),
         "write has finished"
@@ -368,7 +368,7 @@ async fn successful_resident_write_updates_cache_without_reading_storage() {
     assert!(
         fetcher
             .coordination()
-            .prepare_read()
+            .wait_for_mutations()
             .now_or_never()
             .is_some(),
         "write has finished"
@@ -413,7 +413,7 @@ async fn eviction_during_write_does_not_trigger_repopulation() {
     assert!(
         fetcher
             .coordination()
-            .prepare_read()
+            .wait_for_mutations()
             .now_or_never()
             .is_some(),
         "write has finished"
@@ -504,11 +504,12 @@ async fn pre_failure_scan_cannot_repopulate_after_invalidation() {
     let (storage, cache) = managed(MemoryStorage::new(), TokioSpawn);
     save(&cache, &storage, 1).await;
     let fetcher = storage.local_fetcher(ID);
-    let read = fetcher
-        .coordination()
-        .prepare_cache_read::<Sendable, _>(&cache, Some(()))
-        .await;
-    let old = ingest::load_tree(&fetcher).await.expect("scan");
+    let (metadata, read) = fetcher
+        .scan_metadata()
+        .await
+        .expect("scan")
+        .for_cache::<Sendable, _>(&cache, Some(()));
+    let old = ingest::build_tree(metadata);
     assert!(
         complete(
             &cache,
@@ -538,11 +539,12 @@ async fn scan_overlapped_by_a_completed_write_retries_into_the_resident_entry() 
     let (storage, cache) = managed(MemoryStorage::new(), TokioSpawn);
     save(&cache, &storage, 1).await;
     let fetcher = storage.local_fetcher(ID);
-    let read = fetcher
-        .coordination()
-        .prepare_cache_read::<Sendable, _>(&cache, Some(()))
-        .await;
-    let old = ingest::load_tree(&fetcher).await.expect("scan");
+    let (metadata, read) = fetcher
+        .scan_metadata()
+        .await
+        .expect("scan")
+        .for_cache::<Sendable, _>(&cache, Some(()));
+    let old = ingest::build_tree(metadata);
     save(&cache, &storage, 2).await;
     let overlapped = read
         .populate(old, &mut |tree| tree.loose_commits().count())
@@ -628,7 +630,7 @@ where
     )
 }
 async fn settled(fetcher: &Fetcher<Sendable, MemoryStorage>) {
-    let _attempt = fetcher.coordination().prepare_read().await;
+    fetcher.coordination().wait_for_mutations().await;
 }
 
 #[tokio::test]
@@ -844,7 +846,7 @@ async fn local_execution_owns_completion_without_a_network_listener() {
             drop(waiter);
             release.send(Ok(())).await.expect("release");
             let fetcher = putter.as_fetcher();
-            let _attempt = fetcher.coordination().prepare_read().await;
+            fetcher.coordination().wait_for_mutations().await;
             assert!(
                 cache.get_cloned(ID).await.is_none(),
                 "cold write stays uncached"

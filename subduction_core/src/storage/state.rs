@@ -33,10 +33,11 @@
 //! work, then consume the tracking handle through [`TrackedMutation::persist`].
 //! That operation owns persistence, store maintenance, settlement and notification.
 //!
-//! A reader filling an empty store calls [`TreeCoordination::prepare_cache_read`].
-//! This waits until no writes or deletes are in progress and returns a
-//! [`cache::CacheRead`] bound to the tree and destination store. After loading
-//! storage, the reader consumes that handle through [`cache::CacheRead::populate`].
+//! A reader filling an empty store uses [`Fetcher`](super::fetcher::Fetcher)
+//! to scan metadata or full records. Both wait for pending writes. The scan
+//! yields the data and a [`cache::CacheRead`] bound to this tree and store.
+//! The reader builds the tree, then consumes that handle through
+//! [`cache::CacheRead::populate`].
 //! If a mutation overlapped the read, populating requests a retry. The raw
 //! validity check and settlement operations are private: callers cannot separate
 //! them from the store critical sections implemented in [`mod@cache`].
@@ -93,6 +94,8 @@
 //! tracked here either.
 
 pub(crate) mod cache;
+mod scan;
+pub(crate) use scan::Scan;
 
 use crate::watch::{CheckpointedBuffer, Delivery, PeerState, StoredItem, WatchEvent};
 use alloc::{
@@ -231,9 +234,7 @@ impl TreeCoordination {
     /// Wait for pending mutations to finish, then prepare to read storage.
     ///
     /// The returned attempt does not lock storage or prevent new mutations.
-    /// Watchers accept it through `Watch::finish_read`; store readers use
-    /// `prepare_cache_read` instead so validation cannot escape populating.
-    pub(crate) async fn prepare_read(&self) -> ReadAttempt {
+    async fn prepare_read(&self) -> ReadAttempt {
         loop {
             // Listen first so a mutation finishing between the check and the
             // await cannot leave this reader waiting for a missed notification.
@@ -251,13 +252,18 @@ impl TreeCoordination {
             changed.await;
         }
     }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_mutations(&self) {
+        drop(self.prepare_read().await);
+    }
 }
 
 /// A storage read's starting revision, tied to the tree it belongs to.
 /// This is not a storage snapshot or a lock: overlapping mutations invalidate it.
 #[derive(Debug)]
 #[must_use = "check the attempt before using the storage read"]
-pub(crate) struct ReadAttempt {
+struct ReadAttempt {
     coordination: TreeCoordination,
     revision: u64,
 }
@@ -265,7 +271,7 @@ impl ReadAttempt {
     /// Whether no mutation has started or finished since this read was prepared.
     /// When storing the result, call this while holding the store lock and keep
     /// that lock until populating finishes; an earlier check is not enough.
-    pub(crate) fn is_current(&self) -> bool {
+    fn is_current(&self) -> bool {
         let state = self.coordination.state.inner.lock();
         state.active_mutations == 0 && state.revision == self.revision
     }
@@ -339,7 +345,7 @@ impl Watch {
     }
     #[cfg(test)]
     /// Prepare a storage read after any pending mutations finish.
-    pub(crate) async fn prepare_read(&self) -> ReadAttempt {
+    async fn prepare_read(&self) -> ReadAttempt {
         TreeCoordination {
             state: self.tree.clone(),
         }
@@ -348,7 +354,7 @@ impl Watch {
     }
     /// Accept this watch's read and clear notifications covered by it.
     /// Validation and clearing are one operation under the tree mutex.
-    pub(crate) fn finish_read(&self, attempt: &ReadAttempt) -> bool {
+    fn finish_read(&self, attempt: &ReadAttempt) -> bool {
         let mut state = self.tree.inner.lock();
         if !Arc::ptr_eq(&self.tree, &attempt.coordination.state)
             || state.active_mutations != 0
