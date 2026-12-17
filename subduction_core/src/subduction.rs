@@ -955,6 +955,11 @@ where
     /// synchronization. Cached contents may be partial or stale, so they do not
     /// skip peer work. Empty successful rounds also mark their peer as `Synced`.
     ///
+    /// Writes through another node sharing storage do not notify this node.
+    /// A full scan (for example, hydrating a cold tree for sync) that disagrees
+    /// with the announced records triggers recovery before further sync progress.
+    /// There is no polling, and a cache hit need not read storage.
+    ///
     /// Opening schedules the local scan. Once it succeeds, peer rounds run even
     /// if the caller never polls the stream. Slow readers can miss intermediate
     /// peer states but not the ordering of accepted data before sync progress.

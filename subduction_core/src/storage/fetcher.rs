@@ -73,14 +73,19 @@ impl<Async: FutureForm, Store: Storage<Async>> Fetcher<Async, Store> {
         self.storage.contains_sedimentree_id(self.sedimentree_id)
     }
 
-    /// Capture the revision before reading both tables so the caller can
-    /// validate the complete inventory when it populates the cache.
+    /// Full reads go through these scans, not the individual table accessors
+    /// below: a watched tree must observe its entire inventory before use.
     pub(crate) async fn scan_metadata(&self) -> Result<Scan<Metadata>, Store::Error> {
         Scan::load(&self.coordination, self.metadata()).await
     }
 
     pub(crate) async fn scan_records(&self) -> Result<Scan<Records>, Store::Error> {
-        Scan::load(&self.coordination, self.read_records_now()).await
+        Scan::load(&self.coordination, self.records()).await
+    }
+
+    /// Read the same inventory without waiting for pending writes.
+    pub(crate) async fn read_records_now(&self) -> Result<Records, Store::Error> {
+        Scan::read_now(&self.coordination, self.records()).await
     }
 
     async fn metadata(&self) -> Result<Metadata, Store::Error> {
@@ -97,8 +102,7 @@ impl<Async: FutureForm, Store: Storage<Async>> Fetcher<Async, Store> {
         Ok(data)
     }
 
-    /// Read the same inventory without waiting for pending writes.
-    pub(crate) async fn read_records_now(&self) -> Result<Records, Store::Error> {
+    async fn records(&self) -> Result<Records, Store::Error> {
         // Let backends with concurrent readers (e.g. redb) overlap both scans.
         let (commits, fragments) =
             futures::future::try_join(self.load_loose_commits(), self.load_fragments()).await?;
