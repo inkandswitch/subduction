@@ -50,7 +50,7 @@ where
     Rounds: futures::Stream<Item = Result<Vec<PeerState>, LoadError>>,
 {
     use futures::StreamExt;
-    let scan = || super::snapshot::items(fetcher, |attempt| watch.finish_read(attempt));
+    let scan = || super::snapshot::items(fetcher, Some(watch));
     let items = scan().await?;
     let delivery = async {
         replay(items, output).await?;

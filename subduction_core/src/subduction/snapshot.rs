@@ -2,7 +2,7 @@
 //! changes atomically; a finite fetch only validates and returns the data.
 use crate::{
     spawn::yield_once,
-    storage::{fetcher::Fetcher, state::ReadAttempt, traits::Storage},
+    storage::{fetcher::Fetcher, state::Watch, traits::Storage},
     watch::{LoadError, StoredItem},
 };
 use alloc::{string::ToString, sync::Arc, vec::Vec};
@@ -12,38 +12,33 @@ use sedimentree_core::{blob::Blob, collections::Map, crypto::digest::Digest};
 
 pub(super) async fn items<Async: FutureForm, Store: Storage<Async>>(
     fetcher: &Fetcher<Async, Store>,
-    accept: impl Fn(&ReadAttempt) -> bool,
+    watch: Option<&Watch>,
 ) -> Result<Vec<StoredItem>, LoadError> {
     loop {
         yield_once().await;
-        let attempt = fetcher.coordination().prepare_read().await;
-        let mut items: Vec<StoredItem> = fetcher
-            .load_loose_commits()
+        let scan = fetcher
+            .scan_records()
             .await
-            .map_err(|e| LoadError::Operation(e.to_string()))?
-            .into_iter()
-            .map(|item| StoredItem::Commit(Arc::new(item)))
-            .collect();
-        items.extend(
-            fetcher
-                .load_fragments()
-                .await
-                .map_err(|e| LoadError::Operation(e.to_string()))?
-                .into_iter()
-                .map(|item| StoredItem::Fragment(Arc::new(item))),
-        );
-        // An overlapping mutation makes the scan retry, never certify a gap.
-        if !accept(&attempt) {
+            .map_err(|e| LoadError::Operation(e.to_string()))?;
+        let Some(records) = scan.accept(watch) else {
             continue;
-        }
-        return Ok(items);
+        };
+        let commits = records
+            .commits
+            .into_iter()
+            .map(|v| StoredItem::Commit(Arc::new(v)));
+        let fragments = records
+            .fragments
+            .into_iter()
+            .map(|v| StoredItem::Fragment(Arc::new(v)));
+        return Ok(commits.chain(fragments).collect());
     }
 }
 
 pub(super) async fn blobs<Async: FutureForm, Store: Storage<Async>>(
     fetcher: &Fetcher<Async, Store>,
 ) -> Result<Option<NonEmpty<Blob>>, LoadError> {
-    let items = items(fetcher, ReadAttempt::is_current).await?;
+    let items = items(fetcher, None).await?;
     let mut blobs = Map::new();
     for item in items {
         yield_once().await;
