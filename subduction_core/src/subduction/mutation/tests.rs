@@ -184,6 +184,54 @@ async fn watching_waits_for_cancelled_mutations_to_settle_then_publishes_or_reco
 }
 
 #[tokio::test]
+async fn direct_blob_reads_observe_only_when_no_write_is_pending() {
+    use crate::watch::WatchEvent;
+    let backend = MemoryStorage::new();
+    let node = watched_node(backend.clone());
+    let mut stream = node.load_and_watch(ID);
+    assert!(matches!(
+        observed_event(&mut stream).await,
+        WatchEvent::StorageChecked
+    ));
+
+    // The bytes are visible but the writer hasn't announced them. A direct
+    // read should neither wait for settlement nor mistake this for an external edit.
+    let (started, release) = backend.gate_next_commit();
+    let putter = node.storage.local_putter(ID);
+    let mut write = Box::pin(putter.save_commit(item(1).await));
+    assert!(write.as_mut().now_or_never().is_none());
+    started.recv().await.expect("unsettled write");
+    let blobs = node
+        .get_blobs(ID)
+        .now_or_never()
+        .expect("direct read must not wait");
+    assert_eq!(blobs.expect("read").expect("visible").len(), 1);
+    release.send(Ok(())).await.expect("release");
+    write.await.expect("settle");
+    assert!(matches!(
+        observed_event(&mut stream).await,
+        WatchEvent::Item(_)
+    ));
+
+    // The same API must notice an unannounced write once the tree is idle.
+    persist(&putter.as_fetcher(), item(2).await)
+        .await
+        .expect("external write");
+    assert_eq!(
+        node.get_blobs(ID)
+            .await
+            .expect("read")
+            .expect("visible")
+            .len(),
+        2
+    );
+    assert!(matches!(
+        observed_event(&mut stream).await,
+        WatchEvent::RescanRequired
+    ));
+}
+
+#[tokio::test]
 async fn catch_up_waits_for_active_mutation_even_when_backend_bytes_are_already_visible() {
     use crate::watch::WatchEvent;
     let backend = MemoryStorage::new();

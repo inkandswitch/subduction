@@ -1,6 +1,7 @@
 mod connection_watch;
 mod finite_fetch;
 mod peer_states;
+mod shared_storage;
 
 use future_form::Sendable;
 use futures::StreamExt;

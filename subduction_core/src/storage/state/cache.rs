@@ -52,7 +52,7 @@ impl TreeCoordination {
     }
 }
 
-/// A complete scan bound to its tree and destination store. Consuming it
+/// An observed scan bound to its tree and destination store. Consuming it
 /// through `populate` keeps revision validation and populating in one
 /// critical section.
 #[must_use = "populate the store through this handle, or discard the read"]
