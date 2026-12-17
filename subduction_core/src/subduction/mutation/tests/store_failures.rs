@@ -229,8 +229,12 @@ async fn a_write_from_another_node_between_miss_and_populate_is_not_hidden() {
     let Resident::Miss(seen) = coordination.lookup(&store).await else {
         panic!("seeding a write does not make the tree resident");
     };
-    let read = coordination.prepare_cache_read(&store, seen).await;
-    let old = ingest::load_tree(&fetcher).await.expect("scan");
+    let (metadata, read) = fetcher
+        .scan_metadata()
+        .await
+        .expect("scan")
+        .for_cache::<Sendable, _>(&store, seen);
+    let old = ingest::build_tree(metadata);
 
     // Another node writes to the shared storage and maintains the shared
     // store, bypassing this node's local coordination entirely.
@@ -269,14 +273,18 @@ async fn a_stale_populate_serves_the_read_without_storing_it() {
         .await
         .expect("seed");
 
-    let coordination = storage.local_fetcher(ID).coordination().clone();
-    let Resident::Miss(Some(seen)) = coordination.lookup(&store).await else {
+    let fetcher = storage.local_fetcher(ID);
+    let Resident::Miss(Some(seen)) = fetcher.coordination().lookup(&store).await else {
         panic!("miss with a generation");
     };
     store.bump();
-    let read = coordination.prepare_cache_read(&store, Some(seen)).await;
+    let (metadata, read) = fetcher
+        .scan_metadata()
+        .await
+        .expect("scan")
+        .for_cache::<Sendable, _>(&store, Some(seen));
     assert_eq!(
-        read.populate(Some(MinimizedSedimentree::default()), &mut |_| ())
+        read.populate(ingest::build_tree(metadata), &mut |_| ())
             .await,
         Some(Some(())),
         "a stale populate serves the read instead of retrying"
