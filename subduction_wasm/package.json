@@ -1,6 +1,6 @@
 {
   "name": "@automerge/subduction",
-  "version": "0.29.0",
+  "version": "0.29.0-automerge-repo-niceties.2",
   "description": "Wasm/JavaScript bindings for Subduction (browser and Node.js)",
   "publishConfig": {
     "access": "public"
@@ -77,6 +77,11 @@
       "import": "./dist/wrapper/esm/web.js",
       "require": "./dist/wrapper/cjs/web.cjs"
     },
+    "./base64": {
+      "types": "./dist/wrapper/index.d.ts",
+      "import": "./dist/wrapper/esm/web.js",
+      "require": "./dist/wrapper/cjs/web.cjs"
+    },
     "./slim": {
       "types": "./dist/wrapper/slim.d.ts",
       "import": "./dist/wrapper/esm/slim.js",
@@ -84,6 +89,7 @@
     },
     "./wasm": "./dist/subduction.wasm",
     "./wasm-base64": {
+      "types": "./dist/wasm-base64.d.ts",
       "import": "./dist/esm/wasm-base64.js",
       "require": "./dist/cjs/wasm-base64.cjs"
     },
@@ -105,6 +111,11 @@
       "import": "./dist/wrapper/esm/debug-web.js",
       "require": "./dist/wrapper/cjs/debug-web.cjs"
     },
+    "./debug/base64": {
+      "types": "./dist/wrapper/index.d.ts",
+      "import": "./dist/wrapper/esm/debug-web.js",
+      "require": "./dist/wrapper/cjs/debug-web.cjs"
+    },
     "./debug/slim": {
       "types": "./dist/wrapper/slim.d.ts",
       "import": "./dist/wrapper/esm/debug-slim.js",
@@ -112,6 +123,7 @@
     },
     "./debug/wasm": "./dist/subduction-debug.wasm",
     "./debug/wasm-base64": {
+      "types": "./dist/wasm-base64.d.ts",
       "import": "./dist/esm/debug-wasm-base64.js",
       "require": "./dist/cjs/debug-wasm-base64.cjs"
     },
@@ -158,7 +170,7 @@
       "require": "./dist/cjs/web.cjs"
     },
     "#wasm-bodge/bindings/slim": {
-      "types": "./dist/wasm_bindgen/web/subduction_wasm.d.ts",
+      "types": "./dist/slim.d.ts",
       "import": "./dist/esm/slim.js",
       "require": "./dist/cjs/slim.cjs"
     },
@@ -180,7 +192,7 @@
       "require": "./dist/cjs/debug-web.cjs"
     },
     "#wasm-bodge/bindings/debug/slim": {
-      "types": "./dist/wasm_bindgen/web/subduction_wasm.d.ts",
+      "types": "./dist/slim.d.ts",
       "import": "./dist/esm/debug-slim.js",
       "require": "./dist/cjs/debug-slim.cjs"
     }

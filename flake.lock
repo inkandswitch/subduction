@@ -117,16 +117,16 @@
     "wasm-bodge-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1786492779,
-        "narHash": "sha256-+0X85f8ulUfDV7wRhN7OvsIFC3s586FXJaz/GX1azio=",
+        "lastModified": 1797515979,
+        "narHash": "sha256-x8+flVxYkjnFcMu+VtmUE9jnrZctaMWg0TK603/Ffco=",
         "owner": "alexjg",
         "repo": "wasm-bodge",
-        "rev": "ee3bca139cea45a38aab78a2f2fcc136432ce25f",
+        "rev": "67753c41c29ed7cf4924c9ac56c64c20f64dd51e",
         "type": "github"
       },
       "original": {
         "owner": "alexjg",
-        "ref": "v0.5.0",
+        "ref": "v0.6.0",
         "repo": "wasm-bodge",
         "type": "github"
       }
