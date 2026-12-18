@@ -44,6 +44,7 @@ rand = { workspace = true, features = ["std_rng"] }
 subduction_core = { path = ".", features = ["bolero", "conformance", "metrics", "std", "test_utils"] }
 testresult = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "test-util"] }
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 
 [[bench]]
 name = "handshake"
