@@ -746,6 +746,6 @@ test('an entropySource option that cannot fill an array is rejected at construct
     const make = entropySource => new Subduction({ signer: createMemorySigner(), storage: createMemoryStorage(), entropySource });
     assert.throws(() => make(() => { throw new Error('no rng'); }), { name: 'InitError', message: /`entropySource` function threw.*no rng/ });
     assert.throws(() => make(async bytes => { crypto.getRandomValues(bytes); }), { name: 'InitError', message: /promise/ });
-    assert.throws(() => make(() => {}), { name: 'InitError', message: /zeroed/ });
+    assert.throws(() => make(() => {}), { name: 'InitError', message: /without filling the array/ });
     assert.throws(() => make(42), { name: 'TypeError', message: /entropySource: expected a function/ });
 });
