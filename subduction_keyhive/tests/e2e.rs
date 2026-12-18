@@ -40,7 +40,7 @@ use subduction_core::{
     },
     test_utils::commit_record,
     timeout::call::CallTimeout,
-    transport::message::MessageTransport,
+    transport::{Transport, message::MessageTransport},
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use subduction_keyhive::{
@@ -642,22 +642,26 @@ async fn dialing_opens_keyhive_sync_without_an_explicit_round() -> TestResult {
 
 /// The Patchwork outage, the other way round: a relay that ingests Keyhive
 /// changes and starts rounds must send nothing to a client without Keyhive.
-/// Such a client cannot decode a `SUK` frame, and on a base that drops a
-/// link on an undecodable frame, one frame would disconnect it.
+///
+/// The client is reduced to its end of the wire, so the test counts what the
+/// relay sends rather than how the client copes with it: a client that skips
+/// undecodable frames would stay connected either way.
 #[tokio::test]
 async fn a_relay_sends_no_keyhive_frames_to_a_client_without_keyhive() -> TestResult {
     let server = TestNode::new(0x5e).await?;
-    let client = outsider(0x0c, &server).await?;
+    let client = PeerId::from(MemorySigner::from_bytes(&[0x0c; 32]).verifying_key());
+    let (wire, theirs) = ChannelTransport::pair();
+    server
+        .attach(Authenticated::new_for_test(
+            MessageTransport::new(theirs),
+            client,
+            Direction::Accepted,
+        ))
+        .await?;
     let alice = TestNode::new(1).await?;
     alice.connect(&server).await?;
-    let _setup_wake = server.refresh_on_ingest.woken().now_or_never();
-    let refresh = tokio::spawn(refresh_loop(
-        Arc::clone(server.keyhive_handler.protocol()),
-        AN_HOUR.ok_or("an hour is non-zero")?,
-        server.refresh_on_ingest.clone(),
-    ));
 
-    // Keyhive traffic the server ingests, refreshes over, and answers.
+    // Keyhive traffic the server ingests and answers.
     eventually(
         "alice learns the server",
         CONVERGENCE_TIMEOUT,
@@ -676,26 +680,24 @@ async fn a_relay_sends_no_keyhive_frames_to_a_client_without_keyhive() -> TestRe
         knows(&server, &alice),
     )
     .await?;
-    server.sync_keyhive().await?;
-
-    let (server_side, client_side) = (server.peer_id(), client.peer_id());
-    let held = stays("the client stays connected", SETTLE_WINDOW, || {
-        let (server, client) = (&server, &client);
-        async move {
-            client.connected_peer_ids().await.contains(&server_side)
-                && server
-                    .subduction
-                    .connected_peer_ids()
-                    .await
-                    .contains(&client_side)
-        }
-    })
-    .await;
-    refresh.abort();
-    held?;
-
+    // Every way the relay starts rounds on its own, each awaited until its
+    // frames are on the wire: a round with every speaking peer, and the
+    // changed-peer rounds `refresh_loop` starts after an ingest.
     let relay = server.keyhive_handler.protocol();
-    let silent = KeyhivePeerId::from_bytes(*client_side.as_bytes());
+    server.sync_keyhive().await?;
+    relay.rebuild_cache().await?;
+    relay.sync_changed_peers().await;
+
+    let keyhive_frames = std::iter::from_fn(|| {
+        Transport::<Sendable>::recv_bytes(&wire)
+            .now_or_never()?
+            .ok()
+    })
+    .filter(|frame| frame.starts_with(b"SUK"))
+    .count();
+    assert_eq!(keyhive_frames, 0, "Keyhive frames sent to the client");
+
+    let silent = KeyhivePeerId::from_bytes(*client.as_bytes());
     assert_eq!(relay.standing(&silent).await, Some(Standing::Silent));
     assert_eq!(
         relay.sync_with_peer(&silent, SyncMode::Full).await?,

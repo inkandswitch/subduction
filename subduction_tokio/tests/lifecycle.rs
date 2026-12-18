@@ -22,7 +22,7 @@ use subduction_core::{
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
     subduction::batch::AddOptions,
-    transport::Transport,
+    transport::{Transport, message::MAX_CONSECUTIVE_UNDECODABLE},
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use subduction_tokio::{

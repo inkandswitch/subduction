@@ -16,7 +16,10 @@ use subduction_core::{
     multiplexer::Multiplexer,
     peer::id::PeerId,
     remote_heads::RemoteHeads,
-    transport::{Transport, message::MessageTransport},
+    transport::{
+        Transport,
+        message::{MAX_CONSECUTIVE_UNDECODABLE, MessageRecvError, MessageTransport},
+    },
 };
 use testresult::TestResult;
 
@@ -173,15 +176,48 @@ mod message_transport {
         Ok(())
     }
 
+    /// A frame that doesn't decode is skipped, not an error: the next valid
+    /// frame arrives.
     #[tokio::test]
-    async fn recv_returns_decode_error_on_garbage() -> TestResult {
+    async fn recv_skips_a_garbage_frame() -> TestResult {
+        let (raw_sender, b) = ChannelTransport::pair();
+        let receiver = MessageTransport::new(b);
+        let msg = SyncMessage::HeadsUpdate {
+            id: SedimentreeId::new([3u8; 32]),
+            heads: RemoteHeads::default(),
+        };
+
+        Transport::<Sendable>::send_bytes(&raw_sender, &[0xFF, 0xFF, 0xFF]).await?;
+        Transport::<Sendable>::send_bytes(&raw_sender, &msg.encode()).await?;
+
+        let got = tokio::time::timeout(
+            Duration::from_secs(5),
+            Connection::<Sendable, SyncMessage>::recv(&receiver),
+        )
+        .await??;
+        assert_eq!(got, msg);
+        Ok(())
+    }
+
+    /// Only a full run of undecodable frames ends the stream.
+    #[tokio::test]
+    async fn recv_ends_after_a_full_run_of_garbage() -> TestResult {
         let (raw_sender, b) = ChannelTransport::pair();
         let receiver = MessageTransport::new(b);
 
-        Transport::<Sendable>::send_bytes(&raw_sender, &[0xFF, 0xFF, 0xFF]).await?;
+        for _ in 0..MAX_CONSECUTIVE_UNDECODABLE {
+            Transport::<Sendable>::send_bytes(&raw_sender, &[0xFF, 0xFF, 0xFF]).await?;
+        }
 
-        let result = Connection::<Sendable, SyncMessage>::recv(&receiver).await;
-        assert!(result.is_err());
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            Connection::<Sendable, SyncMessage>::recv(&receiver),
+        )
+        .await?;
+        assert!(
+            matches!(result, Err(MessageRecvError::Undecodable(_))),
+            "{result:?}"
+        );
         Ok(())
     }
 

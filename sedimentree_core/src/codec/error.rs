@@ -56,13 +56,61 @@ pub struct BufferTooShort {
 }
 
 /// Schema header doesn't match expected value.
+///
+/// For a decoder that reads one message type. A decoder that dispatches on
+/// the schema to several returns [`UnknownSchema`] instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-#[error("invalid schema: expected {expected:?}, got {got:?}")]
+#[error(
+    "invalid schema: expected {}, got {}",
+    expected.escape_ascii(),
+    got.escape_ascii()
+)]
 pub struct InvalidSchema {
     /// Expected schema bytes.
     pub expected: [u8; 4],
     /// Actual schema bytes found.
     pub got: [u8; 4],
+}
+
+/// Schema header names none of the message types a dispatching decoder
+/// accepts.
+///
+/// Usually a peer on another protocol version, so it names what arrived and
+/// everything that would have been read:
+///
+/// ```
+/// use sedimentree_core::codec::error::UnknownSchema;
+///
+/// const ACCEPTED: &[[u8; 4]] = &[*b"SUM\x00", *b"SUK\x01"];
+///
+/// let error = UnknownSchema {
+///     got: *b"SUK\x00",
+///     accepted: ACCEPTED,
+/// };
+/// assert_eq!(
+///     error.to_string(),
+///     r"unknown schema SUK\x00: accepts SUM\x00, SUK\x01"
+/// );
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub struct UnknownSchema {
+    /// Schema bytes found.
+    pub got: [u8; 4],
+    /// The schemas the decoder dispatches on.
+    pub accepted: &'static [[u8; 4]],
+}
+
+impl core::fmt::Display for UnknownSchema {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "unknown schema {}: accepts ", self.got.escape_ascii())?;
+        for (i, schema) in self.accepted.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{}", schema.escape_ascii())?;
+        }
+        Ok(())
+    }
 }
 
 /// Array elements are not in sorted order.
@@ -166,6 +214,11 @@ pub enum DecodeError {
     /// Schema header doesn't match expected value.
     #[error(transparent)]
     InvalidSchema(#[from] InvalidSchema),
+
+    /// Schema header names none of the message types a dispatching decoder
+    /// accepts.
+    #[error(transparent)]
+    UnknownSchema(#[from] UnknownSchema),
 
     /// Protocol version is not supported.
     #[error("unsupported protocol version: {0}")]
