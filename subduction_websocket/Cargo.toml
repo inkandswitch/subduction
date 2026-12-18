@@ -39,7 +39,7 @@ criterion = { workspace = true }
 criterion_pprof = { workspace = true }
 eyre = { workspace = true }
 nonempty = { workspace = true, features = ["std"] }
-rand = { workspace = true, features = ["std_rng"] }
+rand = { workspace = true, features = ["std_rng", "thread_rng"] }
 sedimentree_core = { workspace = true, features = ["arbitrary", "serde", "std"] }
 sedimentree_fs_storage = { workspace = true }
 subduction_core = { workspace = true, features = ["test_utils"] }
@@ -78,6 +78,10 @@ required-features = ["tokio_server", "tokio_client"]
 [[test]]
 name = "ephemeral_e2e"
 required-features = ["tokio_server", "tokio_client"]
+
+[[test]]
+name = "entropy_source"
+required-features = ["tokio_server"]
 
 [features]
 default = ["std"]
