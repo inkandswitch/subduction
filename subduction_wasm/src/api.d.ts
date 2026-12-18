@@ -53,9 +53,13 @@ export type PeerResults = Record<PeerId, PeerSyncResult>;
 export interface SedimentreeHeads { id: SedimentreeId; heads: CommitId[] }
 export type TransportAudience = { expectedPeerId: PeerId; serviceName?: never } | { serviceName: string; expectedPeerId?: never };
 
+/** `initialDelayMilliseconds` must be positive, and `maxDelayMilliseconds` at least `initialDelayMilliseconds`. */
 export interface DialBackoff {
+    /** Default: 250. */
     initialDelayMilliseconds?: number;
+    /** Default: 30000. */
     maxDelayMilliseconds?: number;
+    /** How long a link must last to reset backoff and renew the recovery window. 0 counts every link. Default: 5000. */
     healthyAfterMilliseconds?: number;
 }
 export interface Dialer {

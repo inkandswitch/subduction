@@ -752,7 +752,9 @@ impl SubductionApi {
             .map(dial::handle)
             .map_err(|error| match error {
                 DialError::Closed => closed_error(),
-                DialError::InvalidOptions => p::invalid("options", &error.to_string()),
+                DialError::ZeroAttemptTimeout => {
+                    p::invalid("options.attemptTimeoutMilliseconds", "must be positive")
+                }
             })
     }
 

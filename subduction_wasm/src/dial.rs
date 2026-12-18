@@ -13,7 +13,9 @@ use js_sys::{BigInt, Function, Promise};
 use sedimentree_wasm::pojo as p;
 use subduction_core::{
     handshake::audience::Audience,
-    subduction::dial::{BackoffPolicy, DialHandle, DialOptions, DialState, DialStatus, Dialer},
+    subduction::dial::{
+        BackoffPolicy, DialHandle, DialOptions, DialState, DialStatus, Dialer, InvalidBackoff,
+    },
 };
 use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::{JsFuture, future_to_promise};
@@ -176,26 +178,29 @@ pub(crate) fn parse(
     } else {
         p::record(&retry, "options.retry")?;
         let defaults = BackoffPolicy::default();
-        Some(BackoffPolicy {
-            initial_delay: milliseconds(
-                &retry,
-                "initialDelayMilliseconds",
-                "options.retry.initialDelayMilliseconds",
-            )?
-            .unwrap_or(defaults.initial_delay),
-            max_delay: milliseconds(
-                &retry,
-                "maxDelayMilliseconds",
-                "options.retry.maxDelayMilliseconds",
-            )?
-            .unwrap_or(defaults.max_delay),
-            healthy_after: milliseconds(
-                &retry,
-                "healthyAfterMilliseconds",
-                "options.retry.healthyAfterMilliseconds",
-            )?
-            .unwrap_or(defaults.healthy_after),
-        })
+        let initial = milliseconds(
+            &retry,
+            "initialDelayMilliseconds",
+            "options.retry.initialDelayMilliseconds",
+        )?;
+        let max = milliseconds(
+            &retry,
+            "maxDelayMilliseconds",
+            "options.retry.maxDelayMilliseconds",
+        )?;
+        let healthy = milliseconds(
+            &retry,
+            "healthyAfterMilliseconds",
+            "options.retry.healthyAfterMilliseconds",
+        )?;
+        Some(
+            BackoffPolicy::new(
+                initial.unwrap_or(defaults.initial_delay()),
+                max.unwrap_or(defaults.max_delay()),
+                healthy.unwrap_or(defaults.healthy_after()),
+            )
+            .map_err(|error| backoff_error(error, initial.is_none(), max.is_none()))?,
+        )
     };
 
     let audience = match TransportAudience::parse(&p::field(options, "audience")?)? {
@@ -227,6 +232,32 @@ pub(crate) fn parse(
         audience,
         options,
     ))
+}
+
+/// Name the JS field, and say when a default took part in the conflict.
+fn backoff_error(error: InvalidBackoff, default_initial: bool, default_max: bool) -> JsValue {
+    let ms = |d: Duration, default: bool| {
+        let suffix = if default { " (default)" } else { "" };
+        format!("{}{suffix}", d.as_millis())
+    };
+
+    match error {
+        InvalidBackoff::ZeroInitialDelay => {
+            p::invalid("options.retry.initialDelayMilliseconds", "must be positive")
+        }
+
+        InvalidBackoff::MaxBelowInitial {
+            initial_delay,
+            max_delay,
+        } => p::invalid(
+            "options.retry.maxDelayMilliseconds",
+            &format!(
+                "{} must be at least initialDelayMilliseconds, {}",
+                ms(max_delay, default_max),
+                ms(initial_delay, default_initial)
+            ),
+        ),
+    }
 }
 
 fn snapshot(status: DialStatus) -> JsValue {

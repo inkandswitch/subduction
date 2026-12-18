@@ -68,16 +68,16 @@ fn script() -> (
     )
 }
 
-fn options() -> DialOptions {
-    DialOptions {
-        retry: Some(BackoffPolicy {
-            initial_delay: Duration::from_secs(60),
-            max_delay: Duration::from_secs(60),
-            ..BackoffPolicy::default()
-        }),
+fn options() -> TestResult<DialOptions> {
+    Ok(DialOptions {
+        retry: Some(BackoffPolicy::new(
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            BackoffPolicy::default().healthy_after(),
+        )?),
         settle_after: Some(Duration::from_secs(4)),
         ..DialOptions::default()
-    }
+    })
 }
 
 async fn state(dial: &DialHandle, state: DialState) -> TestResult<DialStatus> {
@@ -97,7 +97,7 @@ async fn state(dial: &DialHandle, state: DialState) -> TestResult<DialStatus> {
 async fn startup_counts_before_poll_and_through_backoff_then_retries_in_background() -> TestResult {
     let (local, peer) = spawn_node::<ChannelConn, _>(10, TokioTimeout);
     let (script, open, attempts) = script();
-    let dial = local.dial(script, Audience::known(peer), options())?;
+    let dial = local.dial(script, Audience::known(peer), options()?)?;
     assert!(dial.status().blocks_lookup_settlement);
     assert!(
         attempts.is_empty(),
@@ -135,9 +135,9 @@ async fn startup_counts_before_poll_and_through_backoff_then_retries_in_backgrou
 async fn peer_disconnect_stops_a_known_dial_in_backoff_but_not_discovery() -> TestResult {
     let (node, peer) = spawn_node::<ChannelConn, _>(16, TokioTimeout);
     let (known, open, _attempts) = script();
-    let known = node.dial(known, Audience::known(peer), options())?;
+    let known = node.dial(known, Audience::known(peer), options()?)?;
     let (discovery, _open, _discovery_attempts) = script();
-    let discovery = node.dial(discovery, Audience::discover(b"service"), options())?;
+    let discovery = node.dial(discovery, Audience::discover(b"service"), options()?)?;
     open.try_send(Err(ChannelClosed))?;
     state(&known, DialState::Backoff).await?;
     assert_eq!(node.pending_dial_windows(), 2);
@@ -172,11 +172,11 @@ async fn shutdown_rejects_new_dials_and_joins_admitted_supervisors() -> TestResu
         .build::<Sendable, ChannelConn>();
     let audience = Audience::discover(b"offline");
     let (opener, _open, attempts) = script();
-    let handle = node.dial(opener, audience, options())?;
+    let handle = node.dial(opener, audience, options()?)?;
     node.shutdown();
     let (late, _, _) = script();
     assert!(matches!(
-        node.dial(late, audience, options()),
+        node.dial(late, audience, options()?),
         Err(DialError::Closed)
     ));
     // The supervisor hasn't been polled. It must finish before the listener exits.
@@ -236,7 +236,7 @@ async fn recovery_guard_is_atomic_with_removal_and_flapping_does_not_renew_it() 
     let (local, local_peer) = spawn_node::<ChannelConn, _>(11, TokioTimeout);
     let (remote, remote_peer) = spawn_node::<ChannelConn, _>(12, TokioTimeout);
     let (script, open, attempts) = script();
-    let dial = local.dial(script, Audience::known(remote_peer), options())?;
+    let dial = local.dial(script, Audience::known(remote_peer), options()?)?;
     let original = provide_wire(&open, &remote, remote_peer, local_peer, None).await?;
     attempts.recv().await?;
     state(&dial, DialState::Connected).await?;
@@ -274,13 +274,13 @@ async fn dialer_returning_a_registered_wire_stops_before_handshake() -> TestResu
     let (local, local_peer) = spawn_node::<ChannelConn, _>(13, TokioTimeout);
     let (remote, remote_peer) = spawn_node::<ChannelConn, _>(14, TokioTimeout);
     let (first, open, attempts) = script();
-    let first = local.dial(first, Audience::known(remote_peer), options())?;
+    let first = local.dial(first, Audience::known(remote_peer), options()?)?;
     let wire = provide_wire(&open, &remote, remote_peer, local_peer, None).await?;
     attempts.recv().await?;
     state(&first, DialState::Connected).await?;
 
     let (second, reused, _attempts) = script();
-    let second = local.dial(second, Audience::known(remote_peer), options())?;
+    let second = local.dial(second, Audience::known(remote_peer), options()?)?;
     let started = tokio::time::Instant::now();
     reused.try_send(Ok(wire.clone()))?;
     let closed = state(&second, DialState::Closed).await?;
@@ -289,7 +289,7 @@ async fn dialer_returning_a_registered_wire_stops_before_handshake() -> TestResu
         Some("dialer returned an already registered transport")
     );
     assert!(
-        started.elapsed() < options().attempt_timeout,
+        started.elapsed() < options()?.attempt_timeout,
         "no handshake waits on the live link's reader"
     );
 
@@ -311,7 +311,7 @@ async fn discovery_pins_its_first_peer_until_disconnected() -> TestResult {
     let (remote, remote_peer) = spawn_node::<ChannelConn, _>(18, TokioTimeout);
     let service = Audience::discover(b"service");
     let (script, open, attempts) = script();
-    let dial = local.dial(script, service, options())?;
+    let dial = local.dial(script, service, options()?)?;
     let first = provide_wire(&open, &remote, remote_peer, local_peer, Some(service)).await?;
     attempts.recv().await?;
     state(&dial, DialState::Connected).await?;
@@ -341,7 +341,7 @@ async fn clock_drift_rejection_is_retried() -> TestResult {
     let (local, local_peer) = spawn_node::<ChannelConn, _>(19, TokioTimeout);
     let (remote, remote_peer) = spawn_node::<ChannelConn, _>(20, TokioTimeout);
     let (script, open, attempts) = script();
-    let dial = local.dial(script, Audience::known(remote_peer), options())?;
+    let dial = local.dial(script, Audience::known(remote_peer), options()?)?;
     let (outbound, inbound) = ChannelTransport::pair();
     open.try_send(Ok(outbound))?;
     let skewed = handshake::respond::<Sendable, _, _, _, _>(
@@ -395,7 +395,7 @@ impl Dialer<Sendable> for Refusing {
 #[tokio::test(start_paused = true)]
 async fn non_retryable_open_error_closes_a_retrying_dial() -> TestResult {
     let (local, _) = spawn_node::<ChannelConn, _>(21, TokioTimeout);
-    let dial = local.dial(Refusing, Audience::known(make_peer_id(22)), options())?;
+    let dial = local.dial(Refusing, Audience::known(make_peer_id(22)), options()?)?;
     let closed = state(&dial, DialState::Closed).await?;
     assert_eq!(closed.last_failure.as_deref(), Some("refused for good"));
     assert_eq!(local.pending_dial_windows(), 0);
@@ -459,12 +459,12 @@ async fn slow_onboarding_does_not_roll_back_a_confirmed_dial() -> TestResult {
     tokio::spawn(manager);
     let (remote, remote_peer) = spawn_node::<ChannelConn, _>(16, TokioTimeout);
     let (script, open, attempts) = script();
-    let dial = local.dial(script, Audience::known(remote_peer), options())?;
+    let dial = local.dial(script, Audience::known(remote_peer), options()?)?;
     provide_wire(&open, &remote, remote_peer, make_peer_id(15), None).await?;
     attempts.recv().await?;
     state(&dial, DialState::Connected).await?;
 
-    tokio::time::advance(ONBOARDING + options().attempt_timeout).await;
+    tokio::time::advance(ONBOARDING + options()?.attempt_timeout).await;
     tokio::task::yield_now().await;
     assert_eq!(dial.status().state, DialState::Connected);
     assert_eq!(local.links.view().routes(&[remote_peer]).await.len(), 1);

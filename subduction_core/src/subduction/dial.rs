@@ -52,14 +52,28 @@ pub trait Dialer<F: FutureForm> {
 }
 
 /// Exponential retry with jitter (between half and all of each nominal delay).
+///
+/// ```
+/// # use core::time::Duration;
+/// # use subduction_core::subduction::dial::{BackoffPolicy, InvalidBackoff};
+/// let policy = BackoffPolicy::new(
+///     Duration::from_millis(500),
+///     Duration::from_secs(60),
+///     Duration::from_secs(10),
+/// )?;
+/// assert_eq!(policy.max_delay(), Duration::from_secs(60));
+///
+/// assert_eq!(
+///     BackoffPolicy::new(Duration::ZERO, Duration::from_secs(1), Duration::from_secs(1)),
+///     Err(InvalidBackoff::ZeroInitialDelay),
+/// );
+/// # Ok::<(), InvalidBackoff>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackoffPolicy {
-    /// Nominal delay before the first retry.
-    pub initial_delay: Duration,
-    /// Maximum nominal delay.
-    pub max_delay: Duration,
-    /// Time a registered wire must survive to reset backoff and renew the recovery budget.
-    pub healthy_after: Duration,
+    initial_delay: Duration,
+    max_delay: Duration,
+    healthy_after: Duration,
 }
 
 impl Default for BackoffPolicy {
@@ -73,6 +87,56 @@ impl Default for BackoffPolicy {
 }
 
 impl BackoffPolicy {
+    /// A policy that waits `initial_delay` before the first retry, doubling up
+    /// to `max_delay`. A wire that survives `healthy_after` resets backoff and
+    /// renews the recovery budget.
+    ///
+    /// The recovery window is bounded only against links that drop before
+    /// `healthy_after`; a zero `healthy_after` counts every link as healthy.
+    ///
+    /// # Errors
+    /// `initial_delay` must be positive and `max_delay` at least `initial_delay`.
+    pub const fn new(
+        initial_delay: Duration,
+        max_delay: Duration,
+        healthy_after: Duration,
+    ) -> Result<Self, InvalidBackoff> {
+        if initial_delay.is_zero() {
+            return Err(InvalidBackoff::ZeroInitialDelay);
+        }
+
+        if max_delay.as_nanos() < initial_delay.as_nanos() {
+            return Err(InvalidBackoff::MaxBelowInitial {
+                initial_delay,
+                max_delay,
+            });
+        }
+
+        Ok(Self {
+            initial_delay,
+            max_delay,
+            healthy_after,
+        })
+    }
+
+    /// Nominal delay before the first retry.
+    #[must_use]
+    pub const fn initial_delay(&self) -> Duration {
+        self.initial_delay
+    }
+
+    /// Maximum nominal delay.
+    #[must_use]
+    pub const fn max_delay(&self) -> Duration {
+        self.max_delay
+    }
+
+    /// Time a registered wire must survive to reset backoff and renew the recovery budget.
+    #[must_use]
+    pub const fn healthy_after(&self) -> Duration {
+        self.healthy_after
+    }
+
     #[allow(clippy::cast_possible_truncation)] // Only a 16-bit sample is needed for jitter.
     fn delay(self, failures: u32) -> Duration {
         let sample = f64::from(Nonce::random().as_u128() as u16) / f64::from(u16::MAX);
@@ -91,7 +155,7 @@ impl BackoffPolicy {
 pub struct DialOptions {
     /// Automatic retry policy. Omit to make a single attempt.
     pub retry: Option<BackoffPolicy>,
-    /// Deadline for opening, authenticating, and registering one wire.
+    /// Deadline for opening, authenticating, and registering one wire. Must be positive.
     pub attempt_timeout: Duration,
     /// Maximum time this dial can block settlement at startup or in a recovery window.
     /// `None` never blocks. Expiry does not stop retries.
@@ -279,12 +343,8 @@ impl Session {
         now: fn() -> Duration,
         options: DialOptions,
     ) -> Result<Arc<Self>, DialError> {
-        if options.attempt_timeout.is_zero()
-            || options
-                .retry
-                .is_some_and(|b| b.initial_delay.is_zero() || b.max_delay < b.initial_delay)
-        {
-            return Err(DialError::InvalidOptions);
+        if options.attempt_timeout.is_zero() {
+            return Err(DialError::ZeroAttemptTimeout);
         }
 
         Ok(Arc::new(Self {
@@ -811,9 +871,26 @@ pub enum DialError {
     /// The node no longer admits dials.
     #[error("Subduction is closing or closed")]
     Closed,
-    /// Attempt timeout must be positive; backoff must have valid positive bounds.
-    #[error("invalid dial timeout or backoff policy")]
-    InvalidOptions,
+    /// `DialOptions::attempt_timeout` is zero, so every attempt would time out.
+    #[error("attempt timeout must be positive")]
+    ZeroAttemptTimeout,
+}
+
+/// Why [`BackoffPolicy::new`] rejected its delays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidBackoff {
+    /// The first retry would not wait.
+    #[error("initial delay must be positive")]
+    ZeroInitialDelay,
+
+    /// The cap is below the first delay.
+    #[error("max delay {max_delay:?} is below initial delay {initial_delay:?}")]
+    MaxBelowInitial {
+        /// The requested first delay.
+        initial_delay: Duration,
+        /// The requested cap.
+        max_delay: Duration,
+    },
 }
 
 /// The wire failed during the handshake.

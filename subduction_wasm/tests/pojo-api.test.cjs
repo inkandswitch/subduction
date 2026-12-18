@@ -604,6 +604,23 @@ test('disconnectFromPeer clears the filter, so a re-linked peer is reported agai
     assert.equal(b.seen.length, before + 1);
 });
 
+test('dial options name the invalid field', async t => {
+    const a = node(t);
+    const dialer = { async connect() { throw new Error('unused'); } };
+    const cases = [
+        [{ attemptTimeoutMilliseconds: 0 }, 'options.attemptTimeoutMilliseconds: must be positive'],
+        [{ retry: { initialDelayMilliseconds: 0 } }, 'options.retry.initialDelayMilliseconds: must be positive'],
+        [{ retry: { initialDelayMilliseconds: 40_000 } },
+            'options.retry.maxDelayMilliseconds: 30000 (default) must be at least initialDelayMilliseconds, 40000'],
+    ];
+    for (const [extra, message] of cases) {
+        assert.throws(() => a.dial(dialer, { audience: { serviceName: 'options' }, ...extra }), { name: 'TypeError', message });
+    }
+    // A zero healthyAfter counts every link as healthy, which callers may want.
+    const anyLink = a.dial(dialer, { audience: { serviceName: 'options' }, retry: { healthyAfterMilliseconds: 0 } });
+    await deadline(anyLink.close());
+});
+
 test('a dial handed a transport the node already holds closes, even with retry', async t => {
     const a = node(t), b = node(t);
     const { port1, port2 } = new MessageChannel();

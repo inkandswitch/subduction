@@ -13,13 +13,19 @@ A **dial** represents the node's intent to connect to an endpoint. It exists bef
 [`Subduction::dial`](../subduction_core/src/subduction.rs) takes a dialer, an audience (a known peer or a service to discover), and options for that logical connection:
 
 ```rust
+let retry = BackoffPolicy::new(
+    Duration::from_millis(250), // initial delay
+    Duration::from_secs(30),    // maximum delay
+    Duration::from_secs(5),     // healthy after
+)?;
 let handle = node.dial(dialer, audience, DialOptions {
-    retry: Some(BackoffPolicy::default()),
+    retry: Some(retry),
     attempt_timeout: Duration::from_secs(5),
     settle_after: Some(Duration::from_secs(15)),
-    ..Default::default()
 })?;
 ```
+
+`BackoffPolicy::new` rejects a zero initial delay and a maximum below the initial delay, naming the field in `InvalidBackoff`. `dial` rejects a zero `attempt_timeout` with `DialError::ZeroAttemptTimeout`.
 
 [`Dialer::connect`](../subduction_core/src/subduction/dial.rs) returns a future for one fresh byte transport or an open error. The wire type matches the node's `MessageTransport`. Two wires must be equal only if they are the same connection: the link registry deduplicates by equality, and a dial whose dialer returns an already registered wire stops before the handshake. A dialer that detects reuse itself, as the Wasm binding does, reports it through `Dialer::is_retryable`, which also lets any dialer mark an open error that another attempt cannot fix. Callers with an already-authenticated connection use `add_connection` instead. Unlike [Tokio's `Connector`](../subduction_tokio/src/connector.rs), the core dialer does not perform the handshake.
 
@@ -46,7 +52,7 @@ An identity mismatch, an invalid audience or signature, and a protocol violation
 - **Startup:** Admission acquires the guard synchronously, before the supervisor's first poll. It stays held across retryable failures and backoff while the window is open.
 - **Connection:** After reader handoff, the node confirms that the same link is still registered, marks the dial `Connected`, and releases the guard under the registry lock.
 - **Loss:** On unexpected loss of a confirmed link with retries enabled, the node arms recovery under that same lock. An observer cannot see the removal before the recovery window is accounted for. An explicit disconnect does not start recovery.
-- **Flapping:** A replacement that drops before `BackoffPolicy::healthy_after` reuses the original recovery deadline. A link that lasts at least that long resets backoff and gives the next loss a fresh budget.
+- **Flapping:** A replacement that drops before `BackoffPolicy::healthy_after` reuses the original recovery deadline. A link that lasts at least that long resets backoff and gives the next loss a fresh budget. The window is therefore bounded only against links shorter than `healthy_after`: a peer whose links each outlast it can renew the window indefinitely, and a zero `healthy_after` counts every link.
 - **Expiry:** The supervisor polls the deadline independently of attempts and cleanup. On expiry it releases the guard without changing the retry schedule. Cancellation and terminal failure also release the guard.
 
 `pending_dial_windows()` counts held guards, not connected peers or documents. `handle.status()` reports the dial's state, current or last peer, last failure, and `blocks_lookup_settlement`; `changed(revision)` waits for an update. A dial can be in `Backoff` with that flag **false**. Core exposes this information but does not decide when a document lookup is settled. Ordinary watches follow registered links; neither an inbound listener nor waiting to discover an endpoint creates a dial window.
