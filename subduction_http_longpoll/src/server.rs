@@ -16,10 +16,10 @@ use alloc::{string::ToString, sync::Arc, vec::Vec};
 use core::time::Duration;
 
 use async_lock::Mutex;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full};
 use hyper::{
     Method, Request, Response, StatusCode,
-    body::{Bytes, Incoming},
+    body::{Body, Bytes, Incoming},
 };
 use subduction_core::{
     authenticated::Authenticated,
@@ -81,7 +81,10 @@ impl<Sig: Signer<Sendable> + Clone + Send + Sync, O: Timeout<Sendable> + Clone +
         }
     }
 
-    /// Set the maximum request body size.
+    /// Set the maximum request body size for `POST /lp/send`.
+    ///
+    /// A larger body is answered with `413 Payload Too Large`. Handshake
+    /// bodies are always capped at [`handshake::MAX_MESSAGE_SIZE`].
     #[must_use]
     pub const fn with_max_body_size(mut self, size: usize) -> Self {
         self.max_body_size = size;
@@ -134,8 +137,15 @@ impl<Sig: Signer<Sendable> + Clone + Send + Sync, O: Timeout<Sendable> + Clone +
         match response {
             Ok(resp) => Ok(resp),
             Err(e) => {
-                tracing::error!(error = %e, "handler error");
-                Ok(error_response(StatusCode::INTERNAL_SERVER_ERROR, &e)?)
+                let status = e.status();
+                // A 4xx is the client's fault, not ours: tell it why, but
+                // don't log an error.
+                if status.is_client_error() {
+                    tracing::warn!(error = %e, %status, "request rejected");
+                } else {
+                    tracing::error!(error = %e, %status, "handler error");
+                }
+                Ok(error_response(status, &e)?)
             }
         }
     }
@@ -144,11 +154,13 @@ impl<Sig: Signer<Sendable> + Clone + Send + Sync, O: Timeout<Sendable> + Clone +
     ///
     /// The client sends `Signed<Challenge>` bytes in the request body.
     /// The server responds with `Signed<Response>` bytes and a session ID header.
+    /// The client is not authenticated yet, so its body is capped at
+    /// [`handshake::MAX_MESSAGE_SIZE`], not at the configured body limit.
     async fn handle_handshake(
         &self,
         req: Request<Incoming>,
     ) -> Result<Response<Full<Bytes>>, ServerError> {
-        let body = read_body(req, self.max_body_size).await?;
+        let body = read_body(req, handshake::MAX_MESSAGE_SIZE).await?;
 
         let response_slot: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
 
@@ -380,16 +392,55 @@ fn extract_session_id<T>(req: &Request<T>) -> Result<SessionId, ServerError> {
 
 /// Read the request body up to `max_size` bytes.
 ///
-/// Uses [`Limited`] to enforce the size limit at the streaming level,
-/// rejecting oversized bodies before they are fully buffered in memory.
+/// A body whose declared length (`Content-Length`) is over the limit is
+/// refused without buffering any of it, and one that goes over while
+/// streaming is refused at that point, so an oversized body is never fully
+/// buffered. Either way the rest is then discarded, up to [`DRAIN_LIMIT`],
+/// so the client reads the `413` instead of a connection reset.
 async fn read_body(req: Request<Incoming>, max_size: usize) -> Result<Vec<u8>, ServerError> {
-    let limited = Limited::new(req.into_body(), max_size);
-    let collected = limited
-        .collect()
-        .await
-        .map_err(|_| ServerError::BodyTooLarge)?;
+    let max = u64::try_from(max_size).unwrap_or(u64::MAX);
+    let declared_too_large = req.body().size_hint().lower() > max;
+    let mut body = req.into_body();
+    if declared_too_large {
+        drain(&mut body).await;
+        return Err(ServerError::BodyTooLarge);
+    }
 
-    Ok(collected.to_bytes().to_vec())
+    let mut buf = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|e| ServerError::BodyRead(alloc::boxed::Box::new(e)))?;
+        if let Some(data) = frame.data_ref() {
+            if buf.len().saturating_add(data.len()) > max_size {
+                drain(&mut body).await;
+                return Err(ServerError::BodyTooLarge);
+            }
+            buf.extend_from_slice(data);
+        }
+    }
+
+    Ok(buf)
+}
+
+/// How much of a refused body [`read_body`] discards before answering.
+///
+/// Closing a connection with request bytes still unread makes the kernel
+/// send a reset, and the client can lose the `413` that was already sent.
+/// Reading and dropping the rest avoids that for a body somewhat over the
+/// limit. Past this, the client gets the reset: the server will not spend
+/// unbounded time on a body it has refused.
+const DRAIN_LIMIT: usize = 1024 * 1024;
+
+/// Discard up to [`DRAIN_LIMIT`] bytes of `body`, without buffering them.
+async fn drain(body: &mut Incoming) {
+    let mut discarded = 0usize;
+    while discarded < DRAIN_LIMIT {
+        match body.frame().await {
+            Some(Ok(frame)) => {
+                discarded = discarded.saturating_add(frame.data_ref().map_or(0, Bytes::len));
+            }
+            Some(Err(_)) | None => break,
+        }
+    }
 }
 
 /// Build a simple error response.
