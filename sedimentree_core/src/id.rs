@@ -41,6 +41,7 @@ impl SedimentreeId {
     /// Panics if the OS random number generator is unavailable.
     #[cfg(feature = "getrandom")]
     #[must_use]
+    #[allow(clippy::expect_used)]
     pub fn random() -> Self {
         let mut id = [0u8; 32];
         getrandom::getrandom(&mut id).expect("OS RNG unavailable");
