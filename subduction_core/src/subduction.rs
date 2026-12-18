@@ -206,6 +206,9 @@ pub struct Subduction<
     msg_queue: async_channel::Receiver<QueuedDispatch<Authenticated<Conn, Async>, Hdl::Message>>,
     response_queue: async_channel::Receiver<(LinkId, PeerId, Hdl::Message)>,
     connection_closed: async_channel::Receiver<(LinkId, PeerId)>,
+    /// Reports a committed link whose reader never reached the manager, so
+    /// the listener removes it like any other lost link.
+    unread_links: async_channel::Sender<(LinkId, PeerId)>,
 
     abort_manager_handle: AbortHandle,
     abort_listener_handle: AbortHandle,
@@ -392,6 +395,7 @@ where
         let (closed_sender, closed_receiver) =
             async_channel::bounded(CONNECTION_CLOSED_CHANNEL_CAPACITY);
         let stored_spawner = spawner.clone();
+        let unread_links = closed_sender.clone();
         let manager =
             ConnectionManager::<Async, Authenticated<Conn, Async>, Hdl::Message, E::Spawner>::new(
                 spawner,
@@ -425,6 +429,7 @@ where
             msg_queue: queue_receiver,
             response_queue: response_receiver,
             connection_closed: closed_receiver,
+            unread_links,
             abort_manager_handle,
             abort_listener_handle,
             spawner: stored_spawner,
@@ -680,6 +685,7 @@ where
             return Ok(false);
         };
 
+        let unread = UnreadLink::new(&self.unread_links, entry.id(), conn.peer_id());
         if let Err(error) = self.handoff(&entry, reader).await {
             self.unregister_link(
                 &entry,
@@ -687,9 +693,11 @@ where
                 dial::Removal::Rollback,
             )
             .await;
+            unread.disarm();
             return Err(error);
         }
 
+        unread.disarm();
         self.onboard(entry.connection().peer_id()).await;
         Ok(true)
     }
@@ -3865,6 +3873,43 @@ where
                 subduction.in_flight_fetches.finish(id, token).await;
             }
         })
+    }
+}
+
+/// Held by `add_connection` from commit until the link's reader reaches the
+/// manager. If the caller drops the future first, the link would stay
+/// registered with nothing reading it, so dropping this reports the link to
+/// the listener, which removes, tears down, and disconnects it.
+struct UnreadLink<'a> {
+    report: &'a async_channel::Sender<(LinkId, PeerId)>,
+    link: Option<(LinkId, PeerId)>,
+}
+
+impl<'a> UnreadLink<'a> {
+    const fn new(
+        report: &'a async_channel::Sender<(LinkId, PeerId)>,
+        id: LinkId,
+        peer: PeerId,
+    ) -> Self {
+        Self {
+            report,
+            link: Some((id, peer)),
+        }
+    }
+
+    /// The reader reached the manager, or the link was already rolled back.
+    fn disarm(mut self) {
+        self.link = None;
+    }
+}
+
+impl Drop for UnreadLink<'_> {
+    fn drop(&mut self) {
+        if let Some((id, peer)) = self.link.take()
+            && self.report.try_send((id, peer)).is_err()
+        {
+            tracing::warn!(%peer, conn = %id, "could not report an unread link for removal");
+        }
     }
 }
 

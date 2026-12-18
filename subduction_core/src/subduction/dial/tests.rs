@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    authenticated::Authenticated,
+    authenticated::{Authenticated, Direction},
     connection::test_utils::{ChannelClosed, ChannelTransport, TokioSpawn, TokioTimeout},
     handler::sync::SyncHandler,
     handshake::rejection::RejectionReason,
@@ -410,13 +410,27 @@ async fn non_retryable_open_error_closes_a_retrying_dial() -> TestResult {
 }
 
 type Inner = SyncHandler<Sendable, TestEffects<TokioTimeout>, ChannelConn, CountLeadingZeroBytes>;
+type StallingNode =
+    Arc<Subduction<'static, Sendable, TestEffects<TokioTimeout>, ChannelConn, Stall>>;
 
 const ONBOARDING: Duration = Duration::from_secs(60);
 
-/// Delegates to the sync handler, but onboarding outlasts the attempt timeout.
-struct SlowReady(Arc<Inner>);
+/// Which handler hook never finishes in time.
+#[derive(Clone, Copy)]
+enum Hook {
+    /// `on_peer_connect` never returns.
+    PeerConnect,
+    /// `on_connection_ready` outlasts the attempt timeout.
+    ConnectionReady,
+}
 
-impl Handler<Sendable, ChannelConn> for SlowReady {
+/// Delegates to the sync handler, stalling one hook.
+struct Stall {
+    inner: Arc<Inner>,
+    hook: Hook,
+}
+
+impl Handler<Sendable, ChannelConn> for Stall {
     type Message = SyncMessage;
     type HandlerError = <Inner as Handler<Sendable, ChannelConn>>::HandlerError;
 
@@ -425,49 +439,60 @@ impl Handler<Sendable, ChannelConn> for SlowReady {
         conn: &'a Authenticated<ChannelConn, Sendable>,
         message: Self::Message,
     ) -> BoxFuture<'a, Result<(), Self::HandlerError>> {
-        self.0.handle(conn, message)
+        self.inner.handle(conn, message)
     }
 
     fn on_peer_connect(&self, peer: PeerId) -> BoxFuture<'_, ()> {
-        self.0.on_peer_connect(peer)
+        match self.hook {
+            Hook::PeerConnect => Box::pin(std::future::pending()),
+            Hook::ConnectionReady => self.inner.on_peer_connect(peer),
+        }
     }
 
-    fn on_connection_ready(&self, _peer: PeerId) -> Option<BoxFuture<'_, ()>> {
-        Some(Box::pin(tokio::time::sleep(ONBOARDING)))
+    fn on_connection_ready(&self, peer: PeerId) -> Option<BoxFuture<'_, ()>> {
+        match self.hook {
+            Hook::PeerConnect => self.inner.on_connection_ready(peer),
+            Hook::ConnectionReady => Some(Box::pin(tokio::time::sleep(ONBOARDING))),
+        }
     }
 
     fn on_peer_disconnect(&self, peer: PeerId) -> BoxFuture<'_, ()> {
-        self.0.on_peer_disconnect(peer)
+        self.inner.on_peer_disconnect(peer)
     }
 }
 
-impl RemoteHeadsNotifier<Sendable> for SlowReady {
+impl RemoteHeadsNotifier<Sendable> for Stall {
     fn notify_remote_heads(
         &self,
         id: SedimentreeId,
         peer: PeerId,
         heads: RemoteHeads,
     ) -> BoxFuture<'_, ()> {
-        self.0.notify_remote_heads(id, peer, heads)
+        self.inner.notify_remote_heads(id, peer, heads)
     }
+}
+
+fn stalling_node(seed: u8, hook: Hook) -> (StallingNode, PeerId) {
+    let (node, listener, manager, ()) = SubductionBuilder::new()
+        .signer(make_signer(seed))
+        .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
+        .spawner(TokioSpawn)
+        .timer(TokioTimeout)
+        .build_composed::<Sendable, ChannelConn, Stall, ()>(|inner| {
+            (Arc::new(Stall { inner, hook }), ())
+        });
+    tokio::spawn(listener);
+    tokio::spawn(manager);
+    (node, make_peer_id(seed))
 }
 
 #[tokio::test(start_paused = true)]
 async fn slow_onboarding_does_not_roll_back_a_confirmed_dial() -> TestResult {
-    let (local, listener, manager, ()) = SubductionBuilder::new()
-        .signer(make_signer(15))
-        .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
-        .spawner(TokioSpawn)
-        .timer(TokioTimeout)
-        .build_composed::<Sendable, ChannelConn, SlowReady, ()>(|sync| {
-            (Arc::new(SlowReady(sync)), ())
-        });
-    tokio::spawn(listener);
-    tokio::spawn(manager);
+    let (local, local_peer) = stalling_node(15, Hook::ConnectionReady);
     let (remote, remote_peer) = spawn_node::<ChannelConn, _>(16, TokioTimeout);
     let (script, open, attempts) = script();
     let dial = local.dial(script, Audience::known(remote_peer), options()?)?;
-    provide_wire(&open, &remote, remote_peer, make_peer_id(15), None).await?;
+    provide_wire(&open, &remote, remote_peer, local_peer, None).await?;
     attempts.recv().await?;
     state(&dial, DialState::Connected).await?;
 
@@ -478,5 +503,28 @@ async fn slow_onboarding_does_not_roll_back_a_confirmed_dial() -> TestResult {
     assert!(attempts.is_empty(), "no redial after onboarding");
     local.shutdown();
     dial.close().await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_add_connection_does_not_leave_an_unread_link() -> TestResult {
+    let (local, _) = stalling_node(23, Hook::PeerConnect);
+    let peer = make_peer_id(24);
+    let (wire, _remote) = ChannelTransport::pair();
+    let conn = Authenticated::new_for_test(MessageTransport::new(wire), peer, Direction::Accepted);
+    let adding = tokio::time::timeout(Duration::from_secs(1), local.add_connection(conn)).await;
+    assert!(
+        adding.is_err(),
+        "the caller gave up while on_peer_connect was pending"
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // Sleeping, not yielding, lets the paused clock reach the timeout.
+        while local.connection_count(&peer).await > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await?;
+    assert!(local.connected_peer_ids().await.is_empty());
     Ok(())
 }
