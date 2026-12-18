@@ -52,6 +52,10 @@ pub enum WasmInitError {
     /// The required `storage` field was missing (`undefined` or `null`).
     #[error("`storage` is required in the Subduction options")]
     MissingStorage,
+
+    /// The `entropy` option could not fill an array synchronously.
+    #[error("`entropy` must fill the array it is given synchronously: {0}")]
+    InvalidEntropy(#[from] crate::entropy::EntropyProbeError),
 }
 
 impl From<WasmInitError> for JsValue {

@@ -483,7 +483,12 @@ async fn duplicate_registration_does_not_disconnect_an_existing_connection() {
     let signer: JsSigner =
         JsValue::from(JsMemorySigner::from_bytes(&[1; 32]).unwrap()).unchecked_into();
     let (authenticated, accepted) = futures::join!(
-        authenticated::setup_discover(ta.clone(), &signer, Some("test".into())),
+        authenticated::setup_discover(
+            ta.clone(),
+            &signer,
+            Some("test".into()),
+            subduction_crypto::nonce::Nonce::random(),
+        ),
         b.accept_transport(tb, "test".into()),
     );
     let authenticated = authenticated.unwrap();

@@ -98,6 +98,10 @@ the new peer. The `rediscoverOnReconnect` option has been removed.
 
 A rejected `add` is not proof that nothing was written. `close()` during a pending write rejects it with `SubductionClosedError` even if the records were already persisted, and a storage backend that is not transactional can persist part of a batch before failing. Adding the same records again is safe.
 
+### Randomness
+
+A node draws every random value it needs (handshake nonces, fingerprint seeds, request ids, hash keys) from one source, `crypto.getRandomValues` by default. On a runtime without Web Crypto, such as React Native without a polyfill, pass your own as the `entropy` option: a function that fills the `Uint8Array` it is given, synchronously. Pass a seeded one to make a test reproducible. The node calls it once at construction to check it, and rejects a function that throws, returns a promise, or leaves the array zeroed.
+
 ### Watching document synchronization
 
 `loadAndWatch(id, { signal })` replays local data, emits `storageChecked`, and

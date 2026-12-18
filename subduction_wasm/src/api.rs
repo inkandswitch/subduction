@@ -28,6 +28,7 @@ use subduction_core::{
     peer::id::PeerId,
     subduction::batch::{AddError, AddOptions, Batch, WriteSync},
 };
+use subduction_crypto::nonce::Nonce;
 use subduction_ephemeral::topic::Topic;
 use subduction_keyhive::SyncMode;
 use wasm_bindgen::prelude::*;
@@ -174,6 +175,7 @@ impl SubductionApi {
             "keyhive",
             "onKeyhiveOutcome",
             "defaultTimeoutMilliseconds",
+            "entropy",
         ] {
             let value = p::field(options, key)?;
             if !value.is_undefined() {
@@ -184,7 +186,8 @@ impl SubductionApi {
                     "maxResidentTrees" | "defaultTimeoutMilliseconds" => {
                         p::u32_value(&value, key)?;
                     }
-                    "hashMetricOverride" | "onRemoteHeads" | "onEphemeral" | "onKeyhiveOutcome" => {
+                    "hashMetricOverride" | "onRemoteHeads" | "onEphemeral" | "onKeyhiveOutcome"
+                    | "entropy" => {
                         if !value.is_function() {
                             return Err(p::invalid(key, "expected a function"));
                         }
@@ -607,7 +610,8 @@ impl SubductionApi {
             move |node, (transport, audience, lease)| async move {
                 let auth = match (accept, audience) {
                     (false, TransportAudience::Known(peer)) => {
-                        authenticated::setup(transport, node.core.signer(), &peer).await
+                        let nonce = Nonce::from_entropy(node.core.entropy());
+                        authenticated::setup(transport, node.core.signer(), &peer, nonce).await
                     }
 
                     (true, TransportAudience::Known(peer)) => {
@@ -623,8 +627,14 @@ impl SubductionApi {
                     }
 
                     (false, TransportAudience::Service(service)) => {
-                        authenticated::setup_discover(transport, node.core.signer(), Some(service))
-                            .await
+                        let nonce = Nonce::from_entropy(node.core.entropy());
+                        authenticated::setup_discover(
+                            transport,
+                            node.core.signer(),
+                            Some(service),
+                            nonce,
+                        )
+                        .await
                     }
 
                     (true, TransportAudience::Service(service)) => {

@@ -36,6 +36,16 @@ export interface SubductionOptions {
      */
     onKeyhiveOutcome?: (peer: PeerId, ingested: boolean, confirmed: boolean) => void;
     defaultTimeoutMilliseconds?: number;
+    /**
+     * The node's source of random bytes (handshake nonces, fingerprint seeds,
+     * request ids, hash keys): fill `bytes` in place, synchronously. Defaults
+     * to `crypto.getRandomValues`. Pass one on a runtime without Web Crypto
+     * (React Native without a polyfill), or a seeded one to make a test
+     * reproducible. It is called once at construction to check it: a function
+     * that throws, returns a promise, or leaves the array zeroed is rejected
+     * with an `InitError`. It must not throw afterwards.
+     */
+    entropy?: (bytes: Uint8Array) => void;
 }
 export interface SyncOptions { subscribe?: boolean; timeoutMilliseconds?: number }
 export interface TimeoutOptions { timeoutMilliseconds?: number }
