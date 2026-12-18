@@ -237,6 +237,7 @@ impl SubductionApi {
             || {
                 let id = p::tree(id, "id")?;
                 p::record(batch, "batch")?;
+                batch_keys(batch)?;
                 let commits = optional_array(&p::field(batch, "commits")?, "commits")?
                     .iter()
                     .enumerate()
@@ -687,6 +688,26 @@ fn optional_string(value: &JsValue, path: &str) -> Result<Option<String>, JsValu
         string(value, path).map(Some)
     }
 }
+/// A batch may name only `commits` and `fragments`. A misspelled key, or a
+/// record passed without its wrapper, would otherwise read as an empty batch
+/// and store nothing.
+fn batch_keys(batch: &JsValue) -> Result<(), JsValue> {
+    const KEYS: [&str; 2] = ["commits", "fragments"];
+    let names: Vec<String> = js_sys::Reflect::own_keys(batch)?
+        .iter()
+        .filter_map(|key| key.as_string())
+        .collect();
+    let Some(unknown) = names.iter().find(|name| !KEYS.contains(&name.as_str())) else {
+        return Ok(());
+    };
+    let hint = if names.iter().any(|name| KEYS.contains(&name.as_str())) {
+        "unknown key; expected commits or fragments"
+    } else {
+        "unknown key; expected commits or fragments (wrap one record as { commits: [record] })"
+    };
+    Err(p::invalid(&format!("batch.{unknown}"), hint))
+}
+
 fn optional_array(value: &JsValue, path: &str) -> Result<Vec<JsValue>, JsValue> {
     if value.is_undefined() {
         Ok(Vec::new())

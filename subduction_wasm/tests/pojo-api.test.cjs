@@ -717,3 +717,18 @@ test('a frame that arrived before onDisconnect is still read', async t => {
     assert.equal(closed.lastFailure, 'handshake rejected: InvalidAudience');
     assert.equal(opens, 1);
 });
+
+test('a batch with an unknown key or a missing wrapper is rejected, not ignored', async t => {
+    const n = node(t);
+    await assert.rejects(n.add(id(1), input()), {
+        name: 'TypeError',
+        message: 'batch.head: unknown key; expected commits or fragments (wrap one record as { commits: [record] })',
+    });
+    await assert.rejects(n.add(id(1), { commit: [input()] }), { name: 'TypeError', message: /^batch\.commit: unknown key/ });
+    await assert.rejects(n.add(id(1), { commits: [], fragment: [] }), {
+        name: 'TypeError',
+        message: 'batch.fragment: unknown key; expected commits or fragments',
+    });
+    assert.equal(((await n.getCommits(id(1))) ?? []).length, 0);
+    await n.add(id(1), {});
+});

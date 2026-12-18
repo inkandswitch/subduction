@@ -104,7 +104,11 @@ export class Subduction {
     free(): void;
     close(): Promise<void>;
     readonly storage: SedimentreeStorage;
-    /** Write a batch locally, optionally pushing to existing subscribers. */
+    /**
+     * Write a batch locally, optionally pushing to existing subscribers. Keys other
+     * than `commits` and `fragments` are rejected. A rejection does not prove
+     * nothing was written; adding the same records again is safe.
+     */
     add(id: SedimentreeId, batch: AddBatch, options?: AddOptions): Promise<void>;
     removeSedimentree(id: SedimentreeId): Promise<void>;
     getBlob(id: SedimentreeId, digest: Digest): Promise<Uint8Array | undefined>;
@@ -116,6 +120,7 @@ export class Subduction {
     getAllHeads(): Promise<SedimentreeHeads[]>;
     sedimentreeIds(): Promise<SedimentreeId[]>;
     getConnectedPeerIds(): Promise<PeerId[]>;
+    /** The commit's depth under the node's hash metric; above zero marks a fragment boundary. */
     commitDepth(id: CommitId): number;
     loadAndWatch(id: SedimentreeId, options?: LoadAndWatchOptions): WatchStream;
     syncWithPeer(peer: PeerId, id: SedimentreeId, options?: SyncOptions): Promise<PeerSyncResult>;

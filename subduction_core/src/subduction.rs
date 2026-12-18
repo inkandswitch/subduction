@@ -1120,8 +1120,10 @@ where
     /// [`WriteSync::Forward`] schedules a best-effort push to existing
     /// subscribers after persistence, without waiting for authorization or
     /// delivery. Use explicit sync to reconcile with peers that are not
-    /// subscribed or when a per-peer result is needed. Use
-    /// [`Self::commit_depth`] to check for fragment boundaries.
+    /// subscribed or when a per-peer result is needed. A forwarded commit whose
+    /// parent was written with [`WriteSync::LocalOnly`] reaches subscribers
+    /// without that parent until an explicit sync. Use [`Self::commit_depth`]
+    /// to check for fragment boundaries.
     ///
     /// # Errors
     /// Returns an input or storage error. Nontransactional storage can

@@ -184,6 +184,8 @@ sequenceDiagram
 
 ### Sending a Commit
 
+A local write pushes only when the caller asks for it: `add(id, batch, AddOptions { sync: WriteSync::Forward })` persists the batch, then schedules the push below. The default, `WriteSync::LocalOnly`, stops after storing.
+
 ```rust
 // Store locally first
 storage.save_loose_commit(id, commit.clone()).await?;
@@ -213,11 +215,9 @@ for conn in subscriber_conns {
     }
 }
 
-// Check if we need to create a fragment
-let depth = depth_metric.to_depth(commit.digest());
-if depth > Depth(0) {
-    // Request fragment creation from application layer
-    return Ok(Some(FragmentRequested::new(commit.digest(), depth)));
+// The caller checks for a fragment boundary itself
+if node.commit_depth(commit.head()).is_boundary() {
+    // Build the fragment and `add` it like any other record
 }
 ```
 
