@@ -61,7 +61,8 @@ pub use message::Message;
 pub use native::NativeKeyhiveError;
 pub use peer_id::KeyhivePeerId;
 pub use protocol::{
-    CacheVersion, Candidates, KeyhiveProtocol, KeyhiveProtocolError, MessageOutcome, SyncMode,
+    CacheVersion, Candidates, KeyhiveProtocol, KeyhiveProtocolError, MessageOutcome, RoundStart,
+    Standing, SyncMode,
 };
 pub use signed_message::{SignedMessage, VerifiedMessage};
 pub use storage::{KeyhiveStorage, MemoryKeyhiveStorage, StorageHash};

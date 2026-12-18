@@ -22,6 +22,30 @@
 //! full sync request only if the check's digest of the pair set differs from
 //! its own.
 //!
+//! ## Who starts rounds
+//!
+//! Replies go to whoever asked. A round this side starts on its own goes only
+//! to a peer that speaks Keyhive: one that has sent this side a Keyhive frame,
+//! or one this side dialed and opened sync with
+//! ([`KeyhiveHandler::add_peer`](crate::handler::KeyhiveHandler::add_peer)
+//! opens when it sees a dialed connection). A peer that never speaks Keyhive,
+//! such as a client with Keyhive off, is never sent a frame.
+//!
+//! This side opens once when it dials a peer. After that, rounds it starts
+//! on its own go to the speaking peers whose pair changed
+//! ([`KeyhiveProtocol::changed_peers`]), which `refresh_loop` runs whenever a
+//! frame ingests events.
+//!
+//! ```text
+//!   dialer (Keyhive on)                   acceptor
+//!     connect ── opening round ──────▶  peer is Speaking
+//!     Speaking  ◀────────────── reply
+//!     own rounds ⇄ own rounds           own rounds ⇄ own rounds
+//!
+//!   dialer (Keyhive off)                  acceptor
+//!     connect ───────────────────────▶  peer stays Silent: no frames sent
+//! ```
+//!
 //! ## Contact card exchange
 //!
 //! When peers don't yet know each other's identity, the protocol handles
@@ -121,6 +145,31 @@ pub enum SyncMode {
 
     /// A full sync, comparing every event the two share.
     Full,
+}
+
+/// Whether a registered peer takes part in rounds this side starts.
+///
+/// See the [module docs](self#who-starts-rounds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// Connected, but has not spoken Keyhive. Answered, never started on.
+    Silent,
+
+    /// Has sent this side a Keyhive frame, or this side dialed it and opened
+    /// sync.
+    Speaking,
+}
+
+/// What [`KeyhiveProtocol::sync_with_peer`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum RoundStart {
+    /// A round went out.
+    Started,
+
+    /// The peer is connected but has not spoken Keyhive, so nothing was sent
+    /// (see [`Standing::Silent`]).
+    PeerSilent,
 }
 
 /// The outcome of handling a message, for callers that act on sync progress.
@@ -251,11 +300,39 @@ where
     ///
     /// A new connection may have missed rounds started over an old one, so
     /// the peer is owed a round whether or not its pair changed.
+    ///
+    /// A new peer is [`Standing::Silent`]: this side answers it but starts no
+    /// round with it until it speaks Keyhive or this side dials it (see
+    /// [`KeyhiveHandler::add_peer`](crate::handler::KeyhiveHandler::add_peer)).
+    /// Re-registering a peer replaces its connection and keeps its standing.
     pub async fn add_peer(&self, peer_id: KeyhivePeerId, conn: Conn) {
         let mut peers = self.peers.lock().await;
         self.synced_digests.lock().await.remove(&peer_id);
         self.owed.lock().await.insert(peer_id.clone());
         peers.insert(peer_id, conn);
+    }
+
+    /// Mark a registered peer as speaking Keyhive, so rounds this side starts
+    /// include it.
+    pub(crate) async fn mark_speaking(&self, peer_id: &KeyhivePeerId) {
+        self.peers.lock().await.mark_speaking(peer_id);
+    }
+
+    /// Mark a registered peer as speaking Keyhive without a frame from it, for
+    /// tests and benches whose peer has no live counterpart to speak.
+    #[cfg(feature = "test-utils")]
+    pub async fn mark_speaking_for_test(&self, peer_id: &KeyhivePeerId) {
+        self.mark_speaking(peer_id).await;
+    }
+
+    /// `peer_id`'s standing, or `None` if it is not registered.
+    pub async fn standing(&self, peer_id: &KeyhivePeerId) -> Option<Standing> {
+        self.peers.lock().await.standing(peer_id)
+    }
+
+    /// Whether `peer_id` is registered and speaks Keyhive.
+    pub(crate) async fn is_speaking(&self, peer_id: &KeyhivePeerId) -> bool {
+        self.standing(peer_id).await == Some(Standing::Speaking)
     }
 
     /// Unregister a peer connection and drop its syncpoint and its rounds
@@ -272,6 +349,11 @@ where
     /// Connected peer IDs.
     pub async fn peer_ids(&self) -> Vec<KeyhivePeerId> {
         self.peers.lock().await.ids().cloned().collect()
+    }
+
+    /// Connected peers that speak Keyhive.
+    pub async fn speaking_peer_ids(&self) -> Vec<KeyhivePeerId> {
+        self.peers.lock().await.speaking_ids().cloned().collect()
     }
 
     /// The local peer's keyhive ID.
@@ -388,21 +470,23 @@ where
 
     /// Initiate a keyhive sync with connected peers.
     ///
-    /// If `target` is `Some`, only that peer is synced. Otherwise all connected
-    /// peers are synced.
+    /// If `target` is `Some`, only that peer is synced, whatever its standing,
+    /// so this stays inside the crate: outside callers use
+    /// [`Self::sync_with_peer`], which checks standing first. Otherwise every
+    /// connected peer that speaks Keyhive is synced.
     ///
     /// # Errors
     ///
     /// Returns [`ProtocolError`] if peer ID conversion, message signing, or
     /// sending fails.
     #[tracing::instrument(name = "keyhive_sync", level = "debug", skip_all, fields(target = ?target))]
-    pub async fn sync_keyhive(
+    pub(crate) async fn sync_keyhive(
         &self,
         target: Option<&KeyhivePeerId>,
     ) -> Result<(), KeyhiveProtocolError<K, Conn, Async>> {
         let peer_ids = match target {
             Some(t) => vec![t.clone()],
-            None => self.peer_ids().await,
+            None => self.speaking_peer_ids().await,
         };
 
         for target_id in &peer_ids {
@@ -467,8 +551,8 @@ where
 
     /// Send a lightweight sync check to a peer.
     ///
-    /// This is called instead of [`sync_keyhive`](Self::sync_keyhive)
-    /// when there is an established syncpoint for the target. Computes the local
+    /// This is called instead of a full round when there is an established
+    /// syncpoint for the target. Computes the local
     /// total and sends a [`Message::SyncCheck`]. If keyhive does not know the
     /// target, there is nothing to check, so it starts a full round instead,
     /// which requests the target's contact card.
@@ -569,6 +653,10 @@ where
             .into());
         }
 
+        // A verified Keyhive frame is what makes a peer eligible for the
+        // rounds this side starts.
+        self.mark_speaking(from).await;
+
         match &message {
             Message::SyncRequest { .. } => self
                 .handle_sync_request(message, cached_sender_pair.as_deref())
@@ -598,6 +686,7 @@ where
                     && let Some(c) = conn
                 {
                     self.add_peer(sender_id.clone(), c).await;
+                    self.mark_speaking(sender_id).await;
                 }
                 let local_syncpoint_for_sender =
                     self.syncpoints.lock().await.get(sender_id).unwrap_or(0);
@@ -1319,25 +1408,63 @@ where
         Ok(Some(((hash_count + pending_count) as u64, digest)))
     }
 
-    /// Start a round with `peer`, as `mode` says.
+    /// Start a round with `peer`, as `mode` says, if it speaks Keyhive.
+    ///
+    /// A [`Standing::Silent`] peer is skipped and reported as
+    /// [`RoundStart::PeerSilent`]: it has not shown that it understands
+    /// Keyhive frames, so this side waits for it to speak first (see the
+    /// [module docs](self#who-starts-rounds)).
     ///
     /// # Errors
     ///
-    /// Returns [`ProtocolError`] if the protocol call fails.
+    /// Returns [`ProtocolError::UnknownPeer`] if `peer` is not registered, and
+    /// [`ProtocolError`] if the round cannot be started.
     #[tracing::instrument(name = "keyhive_sync_with_peer", level = "debug", skip_all, fields(peer = %peer))]
     pub async fn sync_with_peer(
         &self,
         peer: &KeyhivePeerId,
         mode: SyncMode,
-    ) -> Result<(), KeyhiveProtocolError<K, Conn, Async>> {
+    ) -> Result<RoundStart, KeyhiveProtocolError<K, Conn, Async>> {
+        match self.standing(peer).await {
+            None => return Err(ProtocolError::UnknownPeer(peer.clone())),
+            Some(Standing::Silent) => {
+                tracing::debug!("peer has not spoken Keyhive; not starting a round");
+                return Ok(RoundStart::PeerSilent);
+            }
+            Some(Standing::Speaking) => {}
+        }
         let syncpoint = match mode {
             SyncMode::Check => self.syncpoints.lock().await.get(peer),
             SyncMode::Full => None,
         };
         match syncpoint {
-            Some(sp) => self.sync_check_keyhive(peer, sp).await,
-            None => self.sync_keyhive(Some(peer)).await,
+            Some(sp) => self.sync_check_keyhive(peer, sp).await?,
+            None => self.sync_keyhive(Some(peer)).await?,
         }
+        Ok(RoundStart::Started)
+    }
+
+    /// Open Keyhive sync with a peer this side dialed.
+    ///
+    /// Marks the peer as speaking Keyhive and starts the first round, which
+    /// is what lets the acceptor know this side speaks it too. Only the dialer
+    /// opens: an acceptor that opened would send frames to every client,
+    /// including ones with Keyhive off. Nothing here checks which side
+    /// dialed, so only [`KeyhiveHandler::add_peer`], which does, calls it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::UnknownPeer`] if `peer` is not registered, and
+    /// [`ProtocolError`] if the opening round cannot be sent.
+    ///
+    /// [`KeyhiveHandler::add_peer`]: crate::handler::KeyhiveHandler::add_peer
+    pub(crate) async fn open_with_peer(
+        &self,
+        peer: &KeyhivePeerId,
+    ) -> Result<(), KeyhiveProtocolError<K, Conn, Async>> {
+        self.mark_speaking(peer).await;
+        // Marked Speaking above, so a registered peer always gets the round.
+        self.sync_with_peer(peer, SyncMode::Check).await.map(|_| ())
     }
 
     /// Refresh the periodic event cache from the underlying keyhive.
@@ -1421,7 +1548,10 @@ where
 
         let mut changed = Vec::new();
         for peer in ids {
-            if peer.same_identity(&local) || !self.has_peer(&peer).await {
+            // A silent peer is not sent rounds (see the module docs), so it
+            // is owed none; recording a digest for it would wrongly mark it
+            // synced for when it starts speaking.
+            if peer.same_identity(&local) || !self.is_speaking(&peer).await {
                 self.owed.lock().await.remove(&peer);
                 continue;
             }
@@ -1460,7 +1590,10 @@ where
         digest: PairDigest,
     ) -> Result<(), KeyhiveProtocolError<K, Conn, Async>> {
         let registration = self.peers.lock().await.registration(peer);
-        self.sync_with_peer(peer, SyncMode::Check).await?;
+        if self.sync_with_peer(peer, SyncMode::Check).await? == RoundStart::PeerSilent {
+            // Nothing went out, so nothing may be recorded as synced.
+            return Ok(());
+        }
 
         // Holding `peers` orders this against `add_peer` and `remove_peer`:
         // a registration that changed meanwhile means the round may have gone
@@ -3632,6 +3765,41 @@ mod tests {
         ));
     }
 
+    /// A silent peer is not a candidate: no round, no recorded digest. Once
+    /// it speaks, its changed pair gets a round.
+    #[tokio::test(flavor = "current_thread")]
+    async fn sync_changed_peers_skips_a_silent_peer_until_it_speaks() {
+        let TwoPeerHarness {
+            alice_proto,
+            bob_id,
+            bob_conn,
+            ..
+        } = exchange_contact_cards_and_setup().await;
+        while bob_conn.inbound_rx.try_recv().is_ok() {}
+
+        alice_proto.rebuild_cache().await.expect("rebuild");
+        alice_proto.sync_changed_peers().await;
+        assert!(
+            bob_conn.inbound_rx.try_recv().is_err(),
+            "a silent peer gets no round"
+        );
+        assert!(
+            !alice_proto
+                .synced_digests
+                .lock()
+                .await
+                .contains_key(&bob_id),
+            "and no digest that would mark it synced"
+        );
+
+        alice_proto.mark_speaking(&bob_id).await;
+        alice_proto.sync_changed_peers().await;
+        assert!(
+            bob_conn.inbound_rx.try_recv().is_ok(),
+            "once it speaks, its pair gets a round"
+        );
+    }
+
     /// After a rebuild, rounds start only with the peers whose pair set it
     /// changed, and not again while it stays the same.
     #[tokio::test(flavor = "current_thread")]
@@ -3643,6 +3811,8 @@ mod tests {
             bob_conn,
             ..
         } = exchange_contact_cards_and_setup().await;
+        // Rounds this side starts only reach a peer that speaks Keyhive.
+        alice_proto.mark_speaking(&bob_id).await;
         while bob_conn.inbound_rx.try_recv().is_ok() {}
 
         alice_proto.rebuild_cache().await.expect("rebuild");
@@ -3681,6 +3851,8 @@ mod tests {
             bob_id,
             ..
         } = exchange_contact_cards_and_setup().await;
+        // Rounds this side starts only reach a peer that speaks Keyhive.
+        alice_proto.mark_speaking(&bob_id).await;
         let (closed, bob_end) = create_channel_pair(alice_id.clone(), &bob_id);
         drop(bob_end);
         alice_proto.add_peer(bob_id.clone(), closed).await;
@@ -3711,6 +3883,8 @@ mod tests {
             bob_conn: _bob_end_of_the_old_connection,
             ..
         } = exchange_contact_cards_and_setup().await;
+        // Rounds this side starts only reach a peer that speaks Keyhive.
+        alice_proto.mark_speaking(&bob_id).await;
         alice_proto.rebuild_cache().await.expect("rebuild");
         alice_proto.sync_changed_peers().await;
         assert!(alice_proto.changed_peers(Candidates::All).await.is_empty());
@@ -3732,6 +3906,8 @@ mod tests {
             bob_conn: _bob_end,
             ..
         } = exchange_contact_cards_and_setup().await;
+        // Rounds this side starts only reach a peer that speaks Keyhive.
+        alice_proto.mark_speaking(&bob_id).await;
         alice_proto.rebuild_cache().await.expect("rebuild");
 
         // A connection whose queue is full, so the next send waits.
@@ -3739,10 +3915,13 @@ mod tests {
         let (_unused_tx, unused_rx) = async_channel::unbounded();
         let old = crate::test_utils::ChannelConnection::new(bob_id.clone(), full_tx, unused_rx);
         alice_proto.add_peer(bob_id.clone(), old).await;
-        alice_proto
-            .sync_with_peer(&bob_id, SyncMode::Full)
-            .await
-            .expect("fills the queue");
+        assert_eq!(
+            alice_proto
+                .sync_with_peer(&bob_id, SyncMode::Full)
+                .await
+                .expect("fills the queue"),
+            RoundStart::Started
+        );
         let (_, digest) = alice_proto
             .changed_peers(Candidates::All)
             .await
@@ -3790,6 +3969,8 @@ mod tests {
             bob_conn: _bob_end,
             ..
         } = exchange_contact_cards_and_setup().await;
+        // Rounds this side starts only reach a peer that speaks Keyhive.
+        alice_proto.mark_speaking(&bob_id).await;
         alice_proto.rebuild_cache().await.expect("rebuild");
         let (_, before) = alice_proto
             .changed_peers(Candidates::All)
@@ -3821,6 +4002,8 @@ mod tests {
             bob_conn: _bob_end,
             ..
         } = exchange_contact_cards_and_setup().await;
+        // Rounds this side starts only reach a peer that speaks Keyhive.
+        alice_proto.mark_speaking(&bob_id).await;
         alice_proto.rebuild_cache().await.expect("rebuild");
         alice_proto.sync_changed_peers().await;
         assert!(
@@ -4398,7 +4581,137 @@ mod protocol_behavioural {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn sync_check_with_no_syncpoint_does_full_sync() {
+    async fn rounds_with_an_unregistered_peer_are_refused() {
+        let TwoPeerHarness { alice_proto, .. } = exchange_contact_cards_and_setup().await;
+        let stranger = crate::test_utils::keyhive_peer_id(&crate::test_utils::make_keyhive().await);
+
+        assert_eq!(alice_proto.standing(&stranger).await, None);
+        assert!(matches!(
+            alice_proto.sync_with_peer(&stranger, SyncMode::Check).await,
+            Err(ProtocolError::UnknownPeer(_))
+        ));
+        assert!(matches!(
+            alice_proto.open_with_peer(&stranger).await,
+            Err(ProtocolError::UnknownPeer(_))
+        ));
+        assert_eq!(
+            alice_proto.standing(&stranger).await,
+            None,
+            "opening an unknown peer does not register it"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn standing_goes_from_silent_to_speaking_and_away_on_removal() {
+        // Keep bob's end open so the opening round can be sent.
+        let TwoPeerHarness {
+            alice_proto,
+            bob_id,
+            bob_conn: _bob_conn,
+            ..
+        } = exchange_contact_cards_and_setup().await;
+
+        assert_eq!(alice_proto.standing(&bob_id).await, Some(Standing::Silent));
+        alice_proto.open_with_peer(&bob_id).await.expect("open");
+        assert_eq!(
+            alice_proto.standing(&bob_id).await,
+            Some(Standing::Speaking)
+        );
+        alice_proto.remove_peer(&bob_id).await;
+        assert_eq!(alice_proto.standing(&bob_id).await, None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sync_changed_peer_records_no_digest_for_a_silent_peer() {
+        let TwoPeerHarness {
+            alice_proto,
+            bob_id,
+            bob_conn,
+            ..
+        } = exchange_contact_cards_and_setup().await;
+        while bob_conn.inbound_rx.try_recv().is_ok() {}
+
+        alice_proto
+            .sync_changed_peer(&bob_id, PairDigest::from_bytes([1; 32]))
+            .await
+            .expect("a silent peer is not an error");
+
+        assert!(bob_conn.inbound_rx.try_recv().is_err(), "nothing went out");
+        assert!(
+            !alice_proto
+                .synced_digests
+                .lock()
+                .await
+                .contains_key(&bob_id),
+            "so nothing is recorded as synced"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_silent_peer_is_not_sent_rounds() {
+        let TwoPeerHarness {
+            alice_proto,
+            alice_id,
+            bob_id,
+            bob_conn,
+            ..
+        } = exchange_contact_cards_and_setup().await;
+
+        assert_eq!(
+            alice_proto
+                .sync_with_peer(&bob_id, SyncMode::Check)
+                .await
+                .expect("sync_with_peer"),
+            RoundStart::PeerSilent
+        );
+        assert_eq!(
+            alice_proto
+                .sync_with_peer(&bob_id, SyncMode::Full)
+                .await
+                .expect("sync_with_peer"),
+            RoundStart::PeerSilent
+        );
+        alice_proto.sync_keyhive(None).await.expect("sync_keyhive");
+
+        let messages = drain_channel(&bob_conn, &alice_id);
+        assert!(messages.is_empty(), "expected no frames, got {messages:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_frame_from_a_peer_makes_it_eligible_for_rounds() {
+        let TwoPeerHarness {
+            alice_proto,
+            bob_proto,
+            alice_id,
+            bob_id,
+            alice_conn,
+            bob_conn,
+            ..
+        } = exchange_contact_cards_and_setup().await;
+        assert!(!alice_proto.is_speaking(&bob_id).await);
+
+        bob_proto
+            .sync_keyhive(Some(&alice_id))
+            .await
+            .expect("bob opens");
+        let frame = alice_conn.inbound_rx.recv().await.expect("bob's frame");
+        alice_proto
+            .handle_message(&bob_id, frame, None)
+            .await
+            .expect("alice handles bob's frame");
+        assert!(alice_proto.is_speaking(&bob_id).await);
+
+        drain_channel(&bob_conn, &alice_id);
+        alice_proto.sync_keyhive(None).await.expect("sync_keyhive");
+        let messages = drain_channel(&bob_conn, &alice_id);
+        assert!(
+            matches!(messages.first(), Some(Message::SyncRequest { .. })),
+            "expected SyncRequest, got {messages:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn opening_sends_a_round_to_a_silent_peer() {
         let TwoPeerHarness {
             alice_proto,
             alice_id,
@@ -4408,9 +4721,53 @@ mod protocol_behavioural {
         } = exchange_contact_cards_and_setup().await;
 
         alice_proto
-            .sync_with_peer(&bob_id, SyncMode::Check)
+            .open_with_peer(&bob_id)
             .await
-            .expect("sync_with_peer");
+            .expect("open_with_peer");
+
+        assert!(alice_proto.is_speaking(&bob_id).await);
+        let messages = drain_channel(&bob_conn, &alice_id);
+        assert!(
+            matches!(messages.first(), Some(Message::SyncRequest { .. })),
+            "expected SyncRequest, got {messages:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn re_registering_a_peer_keeps_its_standing() {
+        let TwoPeerHarness {
+            alice_proto,
+            bob_id,
+            alice_conn,
+            ..
+        } = exchange_contact_cards_and_setup().await;
+        alice_proto.mark_speaking(&bob_id).await;
+
+        alice_proto.add_peer(bob_id.clone(), alice_conn).await;
+        assert!(alice_proto.is_speaking(&bob_id).await);
+
+        alice_proto.remove_peer(&bob_id).await;
+        assert!(!alice_proto.is_speaking(&bob_id).await);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sync_check_with_no_syncpoint_does_full_sync() {
+        let TwoPeerHarness {
+            alice_proto,
+            alice_id,
+            bob_id,
+            bob_conn,
+            ..
+        } = exchange_contact_cards_and_setup().await;
+        alice_proto.mark_speaking(&bob_id).await;
+
+        assert_eq!(
+            alice_proto
+                .sync_with_peer(&bob_id, SyncMode::Check)
+                .await
+                .expect("sync_with_peer"),
+            RoundStart::Started
+        );
 
         let messages = drain_channel(&bob_conn, &alice_id);
         assert!(
@@ -4428,13 +4785,17 @@ mod protocol_behavioural {
             bob_conn,
             ..
         } = exchange_contact_cards_and_setup().await;
+        alice_proto.mark_speaking(&bob_id).await;
 
         alice_proto.syncpoints.lock().await.set(bob_id.clone(), 0);
 
-        alice_proto
-            .sync_with_peer(&bob_id, SyncMode::Check)
-            .await
-            .expect("sync_with_peer");
+        assert_eq!(
+            alice_proto
+                .sync_with_peer(&bob_id, SyncMode::Check)
+                .await
+                .expect("sync_with_peer"),
+            RoundStart::Started
+        );
 
         let messages = drain_channel(&bob_conn, &alice_id);
         assert!(
@@ -4452,12 +4813,16 @@ mod protocol_behavioural {
             bob_conn,
             ..
         } = exchange_contact_cards_and_setup().await;
+        alice_proto.mark_speaking(&bob_id).await;
         alice_proto.syncpoints.lock().await.set(bob_id.clone(), 0);
 
-        alice_proto
-            .sync_with_peer(&bob_id, SyncMode::Full)
-            .await
-            .expect("sync_with_peer");
+        assert_eq!(
+            alice_proto
+                .sync_with_peer(&bob_id, SyncMode::Full)
+                .await
+                .expect("sync_with_peer"),
+            RoundStart::Started
+        );
 
         let messages = drain_channel(&bob_conn, &alice_id);
         assert!(

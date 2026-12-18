@@ -412,8 +412,11 @@ mod tests {
             .add_peer(bob_id.clone(), TestConn::Open(bob_id.clone(), to_bob))
             .await;
         protocol
-            .add_peer(carol_id.clone(), TestConn::Stuck(carol_id))
+            .add_peer(carol_id.clone(), TestConn::Stuck(carol_id.clone()))
             .await;
+        // The loop only starts rounds with peers that speak Keyhive.
+        protocol.mark_speaking(&bob_id).await;
+        protocol.mark_speaking(&carol_id).await;
         (protocol, relay, bob_id, bob_inbox)
     }
 

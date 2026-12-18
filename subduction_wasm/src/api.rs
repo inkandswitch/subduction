@@ -548,7 +548,7 @@ impl SubductionApi {
             |node, handler| async move { node.register_frame_handler(handler).await },
         )
     }
-    /// Start a keyhive sync round with a connected peer.
+    /// Start a Keyhive sync round with a connected peer that speaks Keyhive.
     #[wasm_bindgen(js_name = syncKeyhiveWithPeer)]
     pub fn sync_keyhive_with_peer(&self, peer: &JsValue) -> js_sys::Promise {
         self.admit(
@@ -556,7 +556,8 @@ impl SubductionApi {
             |node, peer| async move { node.sync_keyhive_with_peer(&peer, SyncMode::Check).await },
         )
     }
-    /// Start a keyhive sync round with a connected peer from a full comparison.
+    /// Start a Keyhive sync round from a full comparison with a connected peer
+    /// that speaks Keyhive.
     #[wasm_bindgen(js_name = fullSyncKeyhiveWithPeer)]
     pub fn full_sync_keyhive_with_peer(&self, peer: &JsValue) -> js_sys::Promise {
         self.admit(

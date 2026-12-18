@@ -33,7 +33,7 @@ use keyhive_crypto::identifier::Identifier;
 use keyline::power::Power;
 use nonempty::nonempty;
 use subduction_keyhive::{
-    KeyhivePeerId,
+    KeyhivePeerId, RoundStart, SyncMode,
     test_utils::{
         SimpleKeyhive, TestProtocol, create_channel_pair, keyhive_peer_id, make_keyhive,
         make_protocol_with_shared_keyhive,
@@ -159,14 +159,18 @@ fn probe(accounts: usize) {
     let peer = &server.peers[accounts / 2];
     let (to_peer, from_server) = create_channel_pair(proto.peer_id(), peer);
     block_on(proto.add_peer(peer.clone(), to_peer.clone()));
+    block_on(proto.mark_speaking_for_test(peer));
     let t_round_cached = avg(20, || {
-        block_on(proto.sync_keyhive(Some(peer))).expect("sync cached");
+        let started = block_on(proto.sync_with_peer(peer, SyncMode::Full)).expect("sync cached");
+        assert_eq!(started, RoundStart::Started);
         from_server.inbound_rx.try_recv().expect("request sent");
     });
     let (cold, _shared, _storage) = block_on(make_protocol_with_shared_keyhive(server.kh.clone()));
     block_on(cold.add_peer(peer.clone(), to_peer.clone()));
+    block_on(cold.mark_speaking_for_test(peer));
     let t_round_live = avg(5, || {
-        block_on(cold.sync_keyhive(Some(peer))).expect("sync live");
+        let started = block_on(cold.sync_with_peer(peer, SyncMode::Full)).expect("sync live");
+        assert_eq!(started, RoundStart::Started);
         from_server.inbound_rx.try_recv().expect("request sent");
     });
 
@@ -183,7 +187,11 @@ fn probe(accounts: usize) {
     let start = Instant::now();
     let frame_done = block_on(async {
         let (refreshed, frame) = futures::join!(proto.refresh_cache(), async {
-            proto.sync_keyhive(Some(peer)).await.expect("sync");
+            let started = proto
+                .sync_with_peer(peer, SyncMode::Full)
+                .await
+                .expect("sync");
+            assert_eq!(started, RoundStart::Started);
             start.elapsed()
         });
         refreshed.expect("refresh");
