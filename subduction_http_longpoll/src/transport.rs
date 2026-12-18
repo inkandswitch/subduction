@@ -13,13 +13,17 @@
 //! [`Multiplexer`], identical to other transports.
 
 use alloc::{sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use async_lock::Mutex;
 use future_form::{FutureForm, Local, Sendable, future_form};
-use rand::{Rng, rand_core::UnwrapErr, rngs::SysRng};
 use subduction_core::{peer::id::PeerId, transport::Transport};
 
 use crate::error::{DisconnectionError, RecvError, SendError};
+
+/// Labels each transport's log lines. Unique within the process; it carries
+/// no identity (equality compares the shared state itself).
+static NEXT_CHAN_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Channel capacity for outbound messages (server → client via `/lp/recv`).
 const OUTBOUND_CHANNEL_CAPACITY: usize = 1024;
@@ -88,7 +92,7 @@ impl HttpLongPollTransport {
     pub fn new(peer_id: PeerId) -> Self {
         let (inbound_writer, inbound_reader) = async_channel::bounded(INBOUND_CHANNEL_CAPACITY);
         let (outbound_tx, outbound_rx) = async_channel::bounded(OUTBOUND_CHANNEL_CAPACITY);
-        let chan_id = UnwrapErr(SysRng).next_u64();
+        let chan_id = NEXT_CHAN_ID.fetch_add(1, Ordering::Relaxed);
 
         Self {
             inner: Arc::new(Inner {

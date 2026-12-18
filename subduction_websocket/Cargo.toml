@@ -22,7 +22,6 @@ futures = { workspace = true }
 future_form = { workspace = true }
 futures-timer = { workspace = true, optional = true }
 futures-util = { workspace = true }
-rand = { workspace = true }
 sedimentree_core = { workspace = true }
 subduction_core = { workspace = true }
 subduction_crypto = { workspace = true }
@@ -100,9 +99,6 @@ std = [
   "futures/std",
   "futures-util/io",
   "futures-util/std",
-  "rand/std",
-  "rand/std_rng",
-  "rand/thread_rng",
   "sedimentree_core/std",
   "subduction_core/system_time",
   "thiserror/std",

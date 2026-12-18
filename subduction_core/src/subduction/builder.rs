@@ -1122,3 +1122,39 @@ impl<
         (subduction, listener, manager, extra)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::sync::Arc;
+
+    use future_form::Sendable;
+    use subduction_crypto::{entropy::DeterministicEntropy, signer::memory::MemorySigner};
+
+    use super::SubductionBuilder;
+    use crate::{
+        connection::test_utils::{InstantTimeout, TokioSpawn},
+        policy::open::OpenPolicy,
+        storage::memory::MemoryStorage,
+        test_utils::ChannelConn,
+    };
+
+    fn default_store_keys(seed: u8) -> (u64, u64) {
+        let (node, _handler, _listener, _manager) = SubductionBuilder::new()
+            .signer(MemorySigner::from_bytes(&[1; 32]))
+            .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
+            .spawner(TokioSpawn)
+            .timer(InstantTimeout)
+            .entropy(DeterministicEntropy::new([seed; 32]))
+            .build::<Sendable, ChannelConn>();
+        node.minimized_tree_store.sip_keys()
+    }
+
+    /// The default tree store is made at build time and keyed from the
+    /// node's entropy, not the platform's RNG: the same seed gives the same
+    /// shard key.
+    #[tokio::test]
+    async fn the_default_tree_store_is_keyed_from_the_nodes_entropy() {
+        assert_eq!(default_store_keys(3), default_store_keys(3));
+        assert_ne!(default_store_keys(3), default_store_keys(4));
+    }
+}

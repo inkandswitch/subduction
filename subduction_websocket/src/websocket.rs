@@ -28,6 +28,10 @@ use crate::{
     sleep::Sleeper,
 };
 
+/// Labels each connection's log lines. Unique within the process; it carries
+/// no identity (equality compares the shared channels themselves).
+static NEXT_CHAN_ID: AtomicU64 = AtomicU64::new(0);
+
 /// Channel capacity for outbound messages.
 ///
 /// This is sized to allow many concurrent sends without blocking while still
@@ -481,7 +485,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin, Async: FutureForm> WebSocket<T, Async> {
         let (inbound_writer, inbound_reader) = async_channel::bounded(128);
         let (outbound_tx, outbound_rx) =
             async_channel::bounded::<Outbound>(OUTBOUND_CHANNEL_CAPACITY);
-        let chan_id = rand::random::<u64>();
+        let chan_id = NEXT_CHAN_ID.fetch_add(1, Ordering::Relaxed);
 
         let ws_sender = Arc::new(Mutex::new(Some(ws_writer)));
         // This channel doesn't carry any messages and is purely used to signal cancellation to the

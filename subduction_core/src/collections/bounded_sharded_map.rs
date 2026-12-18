@@ -102,6 +102,12 @@ impl<K: Hash + Ord, V, const N: usize> BoundedShardedMap<K, V, N> {
         }
     }
 
+    /// Returns the `SipHash` keys used for shard selection.
+    #[must_use]
+    pub const fn sip_keys(&self) -> (u64, u64) {
+        self.inner.sip_keys()
+    }
+
     /// Bound the resident entries with an **approximate** capacity.
     ///
     /// The cap is enforced **per shard**, not globally: each shard holds at

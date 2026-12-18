@@ -77,6 +77,11 @@ impl<const SHARDS: usize> MemoryMinimizedTreeStore<SHARDS> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn sip_keys(&self) -> (u64, u64) {
+        self.trees.sip_keys()
+    }
+
     /// A copy of the resident tree for `id`, if any.
     pub async fn get_cloned(&self, id: SedimentreeId) -> Option<MinimizedSedimentree> {
         self.trees.get_cloned(&id).await

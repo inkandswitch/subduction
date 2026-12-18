@@ -13,14 +13,20 @@
 //! shared [`Multiplexer`], identical to other transports.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::fmt::Debug;
+use core::{
+    fmt::Debug,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use future_form::Sendable;
 use futures::{FutureExt, future::BoxFuture};
-use rand::Rng;
 use subduction_core::{peer::id::PeerId, transport::Transport};
 
 use crate::error::{DisconnectionError, RecvError, SendError};
+
+/// Labels each transport's log lines. Unique within the process; it carries
+/// no identity (equality compares the shared state itself).
+static NEXT_CHAN_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Channel capacity for outbound messages.
 const OUTBOUND_CHANNEL_CAPACITY: usize = 1024;
@@ -70,7 +76,7 @@ impl IrohTransport {
     ) -> (Self, async_channel::Receiver<Vec<u8>>) {
         let (inbound_writer, inbound_reader) = async_channel::bounded(INBOUND_CHANNEL_CAPACITY);
         let (outbound_tx, outbound_rx) = async_channel::bounded(OUTBOUND_CHANNEL_CAPACITY);
-        let chan_id = rand::rand_core::UnwrapErr(rand::rngs::SysRng).next_u64();
+        let chan_id = NEXT_CHAN_ID.fetch_add(1, Ordering::Relaxed);
 
         let conn = Self {
             inner: Arc::new(Inner {
