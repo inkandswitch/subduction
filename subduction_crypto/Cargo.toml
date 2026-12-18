@@ -14,6 +14,7 @@ rust-version.workspace = true
 
 [dependencies]
 arbitrary = { workspace = true, optional = true, features = ["derive"] }
+blake3 = { workspace = true, optional = true }
 bolero = { workspace = true, optional = true, features = ["arbitrary"] }
 ed25519-dalek = { workspace = true, features = ["zeroize"] }
 future_form = { workspace = true }
@@ -26,7 +27,7 @@ thiserror = { workspace = true }
 [dev-dependencies]
 arbitrary = { workspace = true, optional = false, features = ["derive"] }
 bolero = { workspace = true, features = ["arbitrary"] }
-subduction_crypto = { path = ".", features = ["bolero"] }
+subduction_crypto = { path = ".", features = ["bolero", "test_utils"] }
 testresult = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
 
@@ -41,6 +42,8 @@ std = [
   "serde/std",
   "thiserror/std"
 ]
+# `DeterministicEntropy`, a seeded source for reproducible tests.
+test_utils = ["dep:blake3"]
 
 [lints]
 workspace = true

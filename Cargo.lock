@@ -5224,6 +5224,7 @@ name = "subduction_crypto"
 version = "0.13.0"
 dependencies = [
  "arbitrary",
+ "blake3",
  "bolero",
  "ed25519-dalek",
  "future_form",

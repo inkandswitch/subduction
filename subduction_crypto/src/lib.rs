@@ -30,6 +30,7 @@
 
 extern crate alloc;
 
+pub mod entropy;
 pub mod nonce;
 pub mod signed;
 pub mod signer;
