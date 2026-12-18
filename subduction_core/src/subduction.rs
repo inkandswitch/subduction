@@ -2904,6 +2904,73 @@ where
         resident || !matches!(fetcher.contains_sedimentree_id().await, Ok(false))
     }
 
+    /// Dispatch one queued message to the handler, or route a misdirected sync
+    /// response to its caller. A message from a detached link is dropped.
+    async fn dispatch_queued(
+        self: &Arc<Self>,
+        queued: QueuedDispatch<Authenticated<Conn, Async>, Hdl::Message>,
+        done_tx: &async_channel::Sender<DispatchOutcome<Hdl::HandlerError>>,
+    ) {
+        // The per-peer permit was acquired upstream in the connection reader
+        // and rides the queue here; it's moved into the dispatch task and
+        // released on completion.
+        #[cfg(feature = "metrics")]
+        crate::metrics::msg_queue_dwell(queued.enqueued_at.elapsed().as_secs_f64());
+        let QueuedDispatch {
+            id,
+            conn,
+            msg,
+            permit,
+            ..
+        } = queued;
+        if !self.links.contains(&conn.peer_id(), id).await {
+            return; // Already detached while the message was queued.
+        }
+
+        let peer_id = conn.peer_id();
+        // Don't Debug-format `msg` — it can embed commit/blob bytes.
+        tracing::trace!(peer = %peer_id, "listener received message");
+
+        if let Some(resp) = msg.try_as_batch_sync_response() {
+            tracing::debug!(
+                peer = %peer_id,
+                "BatchSyncResponse arrived via msg_queue (expected response_queue) — routing to multiplexer"
+            );
+            let consumed = self.links.resolve(peer_id, id, resp).await;
+            if !consumed {
+                tracing::warn!(
+                    peer = %peer_id,
+                    "BatchSyncResponse via safety net had no pending caller"
+                );
+                #[cfg(feature = "metrics")]
+                crate::metrics::late_response();
+            }
+
+            // Not a dispatch — `permit` drops here, releasing the slot.
+            return;
+        }
+
+        let propagate = msg
+            .try_as_subscribe_request()
+            .map(|sed_id| (sed_id, peer_id));
+
+        // Increment before spawning; the matching decrement happens in the
+        // `done_rx` arm when the task reports its outcome (guaranteed exactly
+        // once per task).
+        #[cfg(feature = "metrics")]
+        crate::metrics::dispatch_inflight_inc();
+
+        self.spawner.spawn(Async::dispatch_task(
+            Arc::clone(self),
+            self.handler.clone(),
+            (id, conn),
+            msg,
+            propagate,
+            done_tx.clone(),
+            permit,
+        ));
+    }
+
     /// Listen for incoming messages and dispatch them through the handler.
     ///
     /// This method runs indefinitely, processing messages as they arrive.
@@ -2929,8 +2996,6 @@ where
         self: Arc<Self>,
     ) -> Result<(), ListenError<Async, E::Storage, Conn, Hdl::Message>> {
         tracing::info!("starting Subduction listener with spawned dispatch");
-
-        let handler = &self.handler;
 
         #[allow(clippy::type_complexity)]
         let (done_tx, done_rx): (
@@ -3008,6 +3073,16 @@ where
                 // permits and resolve waiting callers.
                 closed_result = self.connection_closed.recv().fuse() => {
                     if let Ok((id, peer_id)) = closed_result {
+                        // A reader queues its last messages before it reports
+                        // the close. Dispatch what is queued now, while the
+                        // link is still registered, so they are not dropped.
+                        for _ in 0..self.msg_queue.len() {
+                            let Ok(queued) = self.msg_queue.try_recv() else {
+                                break;
+                            };
+                            self.dispatch_queued(queued, &done_tx).await;
+                        }
+
                         tracing::warn!(conn = %id, peer = %peer_id, "connection closed, removing");
                         self.lost(id, peer_id).await;
                     } else {
@@ -3019,58 +3094,8 @@ where
                 }
 
                 received = self.msg_queue.recv().fuse() => {
-                    // The per-peer permit was acquired upstream in the
-                    // connection reader and rides the queue here; it's moved
-                    // into the dispatch task and released on completion.
                     if let Ok(queued) = received {
-                        #[cfg(feature = "metrics")]
-                        crate::metrics::msg_queue_dwell(queued.enqueued_at.elapsed().as_secs_f64());
-                        let QueuedDispatch { id, conn, msg, permit, .. } = queued;
-                        if !self.links.contains(&conn.peer_id(), id).await {
-                            continue; // Already detached while the message was queued.
-                        }
-
-                        let peer_id = conn.peer_id();
-                        // Don't Debug-format `msg` — it can embed commit/blob bytes.
-                        tracing::trace!(peer = %peer_id, "listener received message");
-
-                        if let Some(resp) = msg.try_as_batch_sync_response() {
-                            tracing::debug!(
-                                peer = %peer_id,
-                                "BatchSyncResponse arrived via msg_queue (expected response_queue) — routing to multiplexer"
-                            );
-                            let consumed = self.links.resolve(peer_id, id, resp).await;
-                            if !consumed {
-                                tracing::warn!(
-                                    peer = %peer_id,
-                                    "BatchSyncResponse via safety net had no pending caller"
-                                );
-                                #[cfg(feature = "metrics")]
-                                crate::metrics::late_response();
-                            }
-                            // Not a dispatch — `permit` drops here, releasing the slot.
-                            continue;
-                        }
-
-                        let propagate = msg
-                            .try_as_subscribe_request()
-                            .map(|sed_id| (sed_id, peer_id));
-
-                        // Increment before spawning; the matching decrement
-                        // happens in the `done_rx` arm when the task reports
-                        // its outcome (guaranteed exactly once per task).
-                        #[cfg(feature = "metrics")]
-                        crate::metrics::dispatch_inflight_inc();
-
-                        self.spawner.spawn(Async::dispatch_task(
-                            Arc::clone(&self),
-                            handler.clone(),
-                            (id, conn),
-                            msg,
-                            propagate,
-                            done_tx.clone(),
-                            permit,
-                        ));
+                        self.dispatch_queued(queued, &done_tx).await;
                     } else {
                         tracing::info!("SyncMessage queue closed");
                         break;

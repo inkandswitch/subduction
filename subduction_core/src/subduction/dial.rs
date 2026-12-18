@@ -595,6 +595,9 @@ type DialNode<F, E, T, H, M> = Subduction<'static, F, E, MessageTransport<T>, H,
 /// Exactly one owner at each suspension point, including during manager handoff.
 enum Owned<F: FutureForm, T: Clone> {
     Nothing,
+    /// Opened by this attempt but not yet checked against the registry. It may
+    /// be another link's wire, so cleanup disconnects it only if no link holds it.
+    Unchecked(T),
     Wire(T),
     Registered(Arc<Link<MessageTransport<T>, F>>),
 }
@@ -775,9 +778,10 @@ where
         };
 
         // A registered wire's reader is consuming its frames, so a handshake
-        // over it would stall until the attempt timeout. Take ownership only
-        // after this check: cancelling it must not disconnect another link's wire.
+        // over it would stall until the attempt timeout.
+        *owned = Owned::Unchecked(wire.clone());
         if node.links.holds(&MessageTransport::new(wire.clone())).await {
+            *owned = Owned::Nothing;
             return Err(Failure::already_registered());
         }
 
@@ -798,7 +802,7 @@ where
         let entry = node
             .admit_connection(&auth, Some(self.session.clone()))
             .await
-            .map_err(|error| Failure::terminal(admission(error)))?;
+            .map_err(admission)?;
         let Some((entry, reader)) = entry else {
             // Lost a race with another registration of the same wire.
             *owned = Owned::Nothing;
@@ -806,9 +810,7 @@ where
         };
 
         *owned = Owned::Registered(entry.clone());
-        node.handoff(&entry, reader)
-            .await
-            .map_err(|error| Failure::terminal(admission(error)))?;
+        node.handoff(&entry, reader).await.map_err(admission)?;
         let peer = auth.peer_id();
         node.links.confirm_dial(&entry, deadline).await?;
         Ok(peer)
@@ -821,6 +823,15 @@ where
 
         let wire = match owned {
             Owned::Nothing => return,
+            Owned::Unchecked(wire) => {
+                if let Some(node) = self.node.upgrade()
+                    && node.links.holds(&MessageTransport::new(wire.clone())).await
+                {
+                    return;
+                }
+
+                wire
+            }
             Owned::Wire(wire) => wire,
             Owned::Registered(entry) => {
                 if let Some(node) = self.node.upgrade() {
@@ -960,15 +971,21 @@ fn report<E: core::error::Error + ?Sized>(error: &E) -> String {
     text
 }
 
-fn admission<D: core::error::Error>(error: AddConnectionError<D>) -> DialFailure {
-    DialFailure::Admission(match error {
-        AddConnectionError::ShuttingDown => AddConnectionError::ShuttingDown,
-        AddConnectionError::ConnectionDisallowed(reason) => {
-            AddConnectionError::ConnectionDisallowed(report(&reason))
-        }
-
-        AddConnectionError::SendToClosedChannel => AddConnectionError::SendToClosedChannel,
-    })
+/// A policy refusal may lift later, for example once membership syncs, so it
+/// is retried; shutdown and a closed connection manager are final.
+fn admission<D: core::error::Error>(error: AddConnectionError<D>) -> Failure {
+    let (retryable, error) = match error {
+        AddConnectionError::ShuttingDown => (false, AddConnectionError::ShuttingDown),
+        AddConnectionError::ConnectionDisallowed(reason) => (
+            true,
+            AddConnectionError::ConnectionDisallowed(report(&reason)),
+        ),
+        AddConnectionError::SendToClosedChannel => (false, AddConnectionError::SendToClosedChannel),
+    };
+    Failure {
+        cause: DialFailure::Admission(error),
+        retryable,
+    }
 }
 
 #[cfg(all(test, feature = "std"))]

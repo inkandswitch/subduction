@@ -5,7 +5,7 @@ use crate::{
     handler::sync::SyncHandler,
     handshake::rejection::RejectionReason,
     nonce_cache::NonceCache,
-    policy::open::OpenPolicy,
+    policy::{connection::ConnectionPolicy, open::OpenPolicy, storage::StoragePolicy},
     remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
     subduction::builder::SubductionBuilder,
@@ -14,7 +14,11 @@ use crate::{
 };
 use futures::future::BoxFuture;
 use sedimentree_core::{depth::CountLeadingZeroBytes, id::SedimentreeId};
-use std::cell::OnceCell;
+use std::{
+    cell::OnceCell,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use subduction_crypto::verified_author::VerifiedAuthor;
 use testresult::TestResult;
 
 std::thread_local! {
@@ -406,6 +410,172 @@ async fn non_retryable_open_error_closes_a_retrying_dial() -> TestResult {
         Some(DialFailure::Open("refused for good".into()))
     );
     assert_eq!(local.pending_dial_windows(), 0);
+    Ok(())
+}
+
+/// A channel wire that counts how often the node disconnects it.
+#[derive(Clone, Debug)]
+struct CountingWire {
+    inner: ChannelTransport,
+    disconnects: Arc<AtomicUsize>,
+}
+
+impl Default for CountingWire {
+    fn default() -> Self {
+        Self {
+            inner: ChannelTransport::pair().0,
+            disconnects: Arc::default(),
+        }
+    }
+}
+
+impl PartialEq for CountingWire {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+}
+
+impl Transport<Sendable> for CountingWire {
+    type SendError = ChannelClosed;
+    type RecvError = ChannelClosed;
+    type DisconnectionError = core::convert::Infallible;
+
+    fn send_bytes(&self, bytes: &[u8]) -> BoxFuture<'_, Result<(), Self::SendError>> {
+        self.inner.send_bytes(bytes)
+    }
+
+    fn recv_bytes(&self) -> BoxFuture<'_, Result<Vec<u8>, Self::RecvError>> {
+        self.inner.recv_bytes()
+    }
+
+    fn disconnect(&self) -> BoxFuture<'_, Result<(), Self::DisconnectionError>> {
+        self.disconnects.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Hands out the same freshly opened wire on every attempt.
+struct Fresh(CountingWire);
+
+impl Dialer<Sendable> for Fresh {
+    type Wire = CountingWire;
+    type Error = ChannelClosed;
+
+    fn connect(&self) -> BoxFuture<'_, Result<Self::Wire, Self::Error>> {
+        let wire = self.0.clone();
+        Box::pin(async move { Ok(wire) })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_during_the_reuse_check_disconnects_the_fresh_wire() -> TestResult {
+    let (local, _) = spawn_node::<MessageTransport<CountingWire>, _>(25, TokioTimeout);
+    // A pending admission holds the registry lock, so the reuse check waits.
+    let blocker = Authenticated::new_for_test(
+        MessageTransport::new(CountingWire::default()),
+        make_peer_id(26),
+        Direction::Accepted,
+    );
+    let held = local
+        .links
+        .begin_admission::<core::convert::Infallible>(&blocker, None)
+        .await?;
+    let wire = CountingWire::default();
+    let dial = local.dial(
+        Fresh(wire.clone()),
+        Audience::known(make_peer_id(27)),
+        options()?,
+    )?;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+
+    let closing = tokio::spawn({
+        let dial = dial.clone();
+        async move { dial.close().await }
+    });
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    drop(held);
+    closing.await?;
+    assert_eq!(wire.disconnects.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("not a member yet")]
+struct NotYet;
+
+/// Refuses the first connection, as a policy might before membership syncs.
+#[derive(Default)]
+struct RefuseOnce(AtomicBool);
+
+impl ConnectionPolicy<Sendable> for RefuseOnce {
+    type ConnectionDisallowed = NotYet;
+
+    fn authorize_connect(&self, _peer: PeerId) -> BoxFuture<'_, Result<(), NotYet>> {
+        let refuse = !self.0.swap(true, Ordering::SeqCst);
+        Box::pin(async move { if refuse { Err(NotYet) } else { Ok(()) } })
+    }
+}
+
+impl StoragePolicy<Sendable> for RefuseOnce {
+    type FetchDisallowed = core::convert::Infallible;
+    type PutDisallowed = core::convert::Infallible;
+
+    fn authorize_fetch(
+        &self,
+        _peer: PeerId,
+        _id: SedimentreeId,
+    ) -> BoxFuture<'_, Result<(), Self::FetchDisallowed>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn authorize_put(
+        &self,
+        _requestor: PeerId,
+        _author: VerifiedAuthor,
+        _id: SedimentreeId,
+    ) -> BoxFuture<'_, Result<(), Self::PutDisallowed>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn filter_authorized_fetch(
+        &self,
+        _peer: PeerId,
+        ids: Vec<SedimentreeId>,
+    ) -> BoxFuture<'_, Vec<SedimentreeId>> {
+        Box::pin(async { ids })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_policy_refusal_is_retried() -> TestResult {
+    let (local, _handler, listener, manager) = SubductionBuilder::new()
+        .signer(make_signer(28))
+        .storage(MemoryStorage::new(), Arc::new(RefuseOnce::default()))
+        .spawner(TokioSpawn)
+        .timer(TokioTimeout)
+        .build::<Sendable, ChannelConn>();
+    tokio::spawn(listener);
+    tokio::spawn(manager);
+    let (remote, remote_peer) = spawn_node::<ChannelConn, _>(29, TokioTimeout);
+    let (script, open, attempts) = script();
+    let dial = local.dial(script, Audience::known(remote_peer), options()?)?;
+
+    provide_wire(&open, &remote, remote_peer, make_peer_id(28), None).await?;
+    attempts.recv().await?;
+    let backoff = state(&dial, DialState::Backoff).await?;
+    assert!(matches!(
+        backoff.last_failure,
+        Some(DialFailure::Admission(
+            AddConnectionError::ConnectionDisallowed(_)
+        ))
+    ));
+
+    dial.retry_now();
+    attempts.recv().await?;
+    provide_wire(&open, &remote, remote_peer, make_peer_id(28), None).await?;
+    state(&dial, DialState::Connected).await?;
+    local.shutdown();
+    dial.close().await;
     Ok(())
 }
 

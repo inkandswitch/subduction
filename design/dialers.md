@@ -41,7 +41,8 @@ With no `retry` policy the node makes one attempt. With a policy, these lead to 
 
 - open errors, unless `Dialer::is_retryable` says otherwise;
 - transport loss and attempt timeouts;
-- a responder that rejects the challenge for clock drift or a replayed nonce, since a later attempt carries a new timestamp and nonce.
+- a responder that rejects the challenge for clock drift or a replayed nonce, since a later attempt carries a new timestamp and nonce;
+- the node's connection policy refusing the peer, since the policy may admit it later (for example once membership syncs).
 
 An identity mismatch, an invalid audience or signature, and a protocol violation are terminal (`AuthenticateError::is_transient`). `handle.retry_now()` ends a current backoff early; it neither interrupts an active attempt nor renews the window.
 
