@@ -178,7 +178,7 @@ where
     Rounds: futures::Stream<Item = Result<LoadProgress, LoadError>>,
 {
     use futures::StreamExt;
-    let scan = || super::snapshot::items(fetcher, |attempt| watch.finish_read(attempt));
+    let scan = || super::snapshot::items(fetcher, Some(watch));
     let items = scan().await?;
     let active = output.lookup_active.clone();
     let delivery = async {

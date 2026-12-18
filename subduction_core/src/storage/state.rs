@@ -33,10 +33,11 @@
 //! work, then consume the tracking handle through [`TrackedMutation::persist`].
 //! That operation owns persistence, store maintenance, settlement and notification.
 //!
-//! A reader filling an empty store calls [`TreeCoordination::prepare_cache_read`].
-//! This waits until no writes or deletes are in progress and returns a
-//! [`cache::CacheRead`] bound to the tree and destination store. After loading
-//! storage, the reader consumes that handle through [`cache::CacheRead::populate`].
+//! A reader filling an empty store uses [`Fetcher`](super::fetcher::Fetcher)
+//! to scan metadata or full records. Both wait for pending writes and observe
+//! the complete inventory. The scan yields the data and a [`cache::CacheRead`]
+//! bound to this tree and store. The reader builds the tree, then consumes
+//! that handle through [`cache::CacheRead::populate`].
 //! If a mutation overlapped the read, populating requests a retry. The raw
 //! validity check and settlement operations are private: callers cannot separate
 //! them from the store critical sections implemented in [`mod@cache`].
@@ -65,7 +66,7 @@
 //! at most 256 items or 4 MiB. Overflow also asks the watcher to reread. These
 //! limits do not bound the size of a full storage read.
 //!
-//! Queue updates happen with the revision change under the store lock; readers
+//! Queue updates happen with the revision change under the tree lock; readers
 //! and watchers are woken after the locks are released. Storage I/O and executor
 //! calls never run while the counter locks are held.
 //!
@@ -89,10 +90,20 @@
 //! If the executor drops an unfinished task, its guard marks the shared state
 //! closed: backend work may still be running, so readers cannot assume it has
 //! finished. The store keeps the tree from before that write; see the design
-//! notes on a write lost mid-maintenance for when that matters. Changes made directly through an unrelated storage handle are not
-//! tracked here either.
+//! notes on a write lost mid-maintenance for when that matters.
+//!
+//! Other nodes sharing storage do not publish to our queues. While a tree is
+//! watched, compare full storage scans with the sum of record digests from
+//! the last scan and the writes we announced. A discrepancy requests the same
+//! recovery as queue overflow. This is opportunistic: point reads and cache
+//! hits don't scan.
 
 pub(crate) mod cache;
+mod scan;
+mod tree_residue;
+pub(super) use scan::Inventory;
+pub(crate) use scan::Scan;
+pub(super) use tree_residue::TreeResidue;
 
 use crate::{
     subduction::watch_driver::LookupProgress,
@@ -184,6 +195,7 @@ struct TreeInner {
     active_mutations: usize,
     next_watch_id: u64,
     watchers: Map<WatchId, WatchState>,
+    announced: Option<TreeResidue>,
 }
 impl TreeInner {
     fn register(&mut self, notify: async_channel::Sender<()>) -> WatchId {
@@ -311,25 +323,30 @@ impl TreeCoordination {
     /// Wait for pending mutations to finish, then prepare to read storage.
     ///
     /// The returned attempt does not lock storage or prevent new mutations.
-    /// Watchers accept it through `Watch::finish_read`; store readers use
-    /// `prepare_cache_read` instead so validation cannot escape populating.
-    pub(crate) async fn prepare_read(&self) -> ReadAttempt {
+    async fn prepare_read(&self) -> ReadAttempt {
         loop {
             // Listen first so a mutation finishing between the check and the
             // await cannot leave this reader waiting for a missed notification.
             let changed = self.state.changed.listen();
-            let revision = {
-                let state = self.state.inner.lock();
-                (state.active_mutations == 0).then_some(state.revision)
-            };
-            if let Some(revision) = revision {
-                return ReadAttempt {
-                    coordination: self.clone(),
-                    revision,
-                };
+            if let Some(attempt) = self.try_read() {
+                return attempt;
             }
             changed.await;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_mutations(&self) {
+        drop(self.prepare_read().await);
+    }
+
+    fn try_read(&self) -> Option<ReadAttempt> {
+        let state = self.state.inner.lock();
+        (state.active_mutations == 0).then(|| ReadAttempt {
+            coordination: self.clone(),
+            revision: state.revision,
+            watched: !state.watchers.is_empty(),
+        })
     }
 }
 
@@ -337,15 +354,51 @@ impl TreeCoordination {
 /// This is not a storage snapshot or a lock: overlapping mutations invalidate it.
 #[derive(Debug)]
 #[must_use = "check the attempt before using the storage read"]
-pub(crate) struct ReadAttempt {
+struct ReadAttempt {
     coordination: TreeCoordination,
     revision: u64,
+    watched: bool,
 }
 impl ReadAttempt {
+    /// Compare a complete scan before discarding covered or duplicate records.
+    /// Only the discovering read can still be accepted at the new revision:
+    /// older snapshots must not clear the rescan request. A watch doing the
+    /// scan itself clears its own request when it accepts this snapshot.
+    fn observe(&mut self, residue: impl FnOnce() -> TreeResidue) {
+        if !self.watched {
+            return;
+        }
+        let actual = residue();
+        let mut state = self.coordination.state.inner.lock();
+        if state.revision != self.revision || state.watchers.is_empty() {
+            return;
+        }
+        let expected = state.announced.replace(actual);
+        if expected == Some(actual) {
+            return;
+        }
+        // Even the first scan may race an older, still unfinished snapshot.
+        state.revision = state.revision.wrapping_add(1);
+        self.revision = state.revision;
+        if expected.is_none() {
+            // All watches are still opening or already recovering.
+            return;
+        }
+        let mut wake = Vec::new();
+        for watch in state.watchers.values_mut() {
+            watch.changes.invalidate();
+            wake.push(watch.notify.clone());
+        }
+        drop(state);
+        for notify in wake {
+            let _ = notify.try_send(());
+        }
+    }
+
     /// Whether no mutation has started or finished since this read was prepared.
     /// When storing the result, call this while holding the store lock and keep
     /// that lock until populating finishes; an earlier check is not enough.
-    pub(crate) fn is_current(&self) -> bool {
+    fn is_current(&self) -> bool {
         let state = self.coordination.state.inner.lock();
         state.active_mutations == 0 && state.revision == self.revision
     }
@@ -373,7 +426,15 @@ impl TrackedMutation {
         if self.completed {
             return;
         }
+        // Hash outside the tree mutex. Idempotent saves can overcount; the
+        // next scan then conservatively requests recovery and resets the sum.
+        let delta = items.map(TreeResidue::items);
         let mut state = self.coordination.state.inner.lock();
+        if let (Some(sum), Some(delta)) = (&mut state.announced, delta) {
+            sum.merge(delta);
+        } else {
+            state.announced = None;
+        }
         state.active_mutations -= 1;
         state.revision = state.revision.wrapping_add(1);
         for watch in state.watchers.values_mut() {
@@ -426,7 +487,7 @@ impl Watch {
     }
     #[cfg(test)]
     /// Prepare a storage read after any pending mutations finish.
-    pub(crate) async fn prepare_read(&self) -> ReadAttempt {
+    async fn prepare_read(&self) -> ReadAttempt {
         TreeCoordination {
             state: self.tree.clone(),
         }
@@ -435,7 +496,7 @@ impl Watch {
     }
     /// Accept this watch's read and clear notifications covered by it.
     /// Validation and clearing are one operation under the tree mutex.
-    pub(crate) fn finish_read(&self, attempt: &ReadAttempt) -> bool {
+    fn finish_read(&self, attempt: &ReadAttempt) -> bool {
         let mut state = self.tree.inner.lock();
         if !Arc::ptr_eq(&self.tree, &attempt.coordination.state)
             || state.active_mutations != 0
@@ -496,7 +557,12 @@ impl Watch {
 }
 impl Drop for Watch {
     fn drop(&mut self) {
-        let removed = self.tree.inner.lock().watchers.remove(&self.id);
+        let mut state = self.tree.inner.lock();
+        let removed = state.watchers.remove(&self.id);
+        if state.watchers.is_empty() {
+            state.announced = None;
+        }
+        drop(state);
         // Release queued data and the sender after releasing the tree lock.
         drop(removed);
     }

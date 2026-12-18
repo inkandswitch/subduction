@@ -30,7 +30,7 @@ use crate::{
     peer::id::PeerId,
     policy::storage::StoragePolicy,
     storage::{
-        fetcher::Fetcher,
+        fetcher::{Fetcher, Metadata},
         mutation::MutationError,
         powerbox::StoragePowerbox,
         putter::Putter,
@@ -528,32 +528,20 @@ pub(crate) async fn load_record_blob<Async: FutureForm, Store: Storage<Async>>(
 
 /// Reconstruct a sedimentree's full history directly from storage.
 ///
-/// Returns `Ok(None)` if storage holds no commits and no fragments for `id`
+/// Returns `None` if storage holds no commits and no fragments
 /// (a brand-new or empty tree); otherwise the rebuilt tree.
 ///
 /// The tree is **not** minimized here: membership checks can use the full
 /// history without a [`DepthMetric`]. Readers needing the minimal form prepare
 /// the loaded tree before populating the store (see [`get_or_hydrate`]).
-pub(crate) async fn load_tree<Async: FutureForm, Store: Storage<Async>>(
-    access: &crate::storage::fetcher::Fetcher<Async, Store>,
-) -> Result<Option<MinimizedSedimentree>, Store::Error> {
-    #[cfg(feature = "metrics")]
-    let hydration = crate::metrics::HydrationGuard::new();
-    // Metadata-only: the rebuilt tree holds no blobs (see `get_or_hydrate`).
-    let loose_commits = access.load_loose_commit_metas().await?;
-    let fragments = access.load_fragment_metas().await?;
-
-    if loose_commits.is_empty() && fragments.is_empty() {
-        // Not-found probes drop the guard without a duration sample.
-        return Ok(None);
+pub(super) fn build_tree(data: Metadata) -> Option<MinimizedSedimentree> {
+    if data.commits.is_empty() && data.fragments.is_empty() {
+        return None;
     }
-    #[cfg(feature = "metrics")]
-    hydration.complete();
-    // Full history, not yet minimized: wrap dirty so the next read minimizes.
-    Ok(Some(MinimizedSedimentree::new(Sedimentree::new(
-        fragments,
-        loose_commits,
-    ))))
+    Some(MinimizedSedimentree::new(Sedimentree::new(
+        data.fragments,
+        data.commits,
+    )))
 }
 
 /// Read a tree from the store, loading it from storage if needed.
@@ -605,8 +593,11 @@ where
             Resident::Miss(seen) => seen,
         };
         count.miss(fetcher.sedimentree_id());
-        let read = coordination.prepare_cache_read(cache, seen).await;
-        let mut loaded = load_tree(fetcher).await?;
+        let (metadata, read) = fetcher
+            .scan_metadata()
+            .await?
+            .for_cache::<Async, _>(cache, seen);
+        let mut loaded = build_tree(metadata);
         if loaded.is_none() && fetcher.contains_sedimentree_id().await? {
             loaded = Some(MinimizedSedimentree::default());
         }

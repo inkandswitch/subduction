@@ -25,9 +25,7 @@ async fn populating_checks_revision_after_acquiring_the_store_lock() {
     let state = Arc::new(StorageState::default());
     let tree = state.tree(ID);
     let cache = Cache::<1>::new();
-    let read = tree
-        .prepare_cache_read::<Sendable, _>(&cache, Some(()))
-        .await;
+    let read = CacheRead::<Sendable, _>::new(tree.prepare_read().await, &cache, Some(()));
     let mut inspect = |_: &mut MinimizedSedimentree| ();
     let populate = read.populate(Some(MinimizedSedimentree::default()), &mut inspect);
     futures::pin_mut!(populate);
@@ -52,14 +50,10 @@ async fn read_handle_populates_only_its_own_tree_key() {
     let state = Arc::new(StorageState::default());
     let other = SedimentreeId::new([72; 32]);
     let cache = Cache::<1>::new();
-    let first = state
-        .tree(ID)
-        .prepare_cache_read::<Sendable, _>(&cache, Some(()))
-        .await;
-    let second = state
-        .tree(other)
-        .prepare_cache_read::<Sendable, _>(&cache, Some(()))
-        .await;
+    let first =
+        CacheRead::<Sendable, _>::new(state.tree(ID).prepare_read().await, &cache, Some(()));
+    let second =
+        CacheRead::<Sendable, _>::new(state.tree(other).prepare_read().await, &cache, Some(()));
     assert_eq!(second.populate(None, &mut |_| ()).await, Some(None));
     assert_eq!(
         first
