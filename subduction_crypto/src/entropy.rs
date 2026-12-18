@@ -180,12 +180,16 @@ mod tests {
     /// nodes sharing one source continue its stream rather than copy it.
     #[test]
     fn wrappers_draw_from_the_wrapped_source() {
+        // Generic, so each call goes through the wrapper's own impl.
+        fn draw<E: Entropy>(source: E) -> [u8; 32] {
+            source.bytes()
+        }
+
         let expected = DeterministicEntropy::new([8; 32]);
         let source = DeterministicEntropy::new([8; 32]);
-        let shared = Arc::new(source.clone());
-        assert_eq!((&source).bytes::<32>(), expected.bytes::<32>());
-        assert_eq!(shared.bytes::<32>(), expected.bytes::<32>());
-        assert_eq!(Box::new(source).bytes::<32>(), expected.bytes::<32>());
+        assert_eq!(draw(&source), expected.bytes::<32>());
+        assert_eq!(draw(Arc::new(source.clone())), expected.bytes::<32>());
+        assert_eq!(draw(Box::new(source)), expected.bytes::<32>());
     }
 
     /// Clones continue one stream: no block comes out twice.
