@@ -43,7 +43,7 @@ impl SedimentreeId {
     #[must_use]
     pub fn random() -> Self {
         let mut id = [0u8; 32];
-        getrandom::fill(&mut id).expect("OS RNG unavailable");
+        getrandom::getrandom(&mut id).expect("OS RNG unavailable");
         Self(id)
     }
 }
