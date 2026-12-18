@@ -4,15 +4,15 @@
 //!
 //! ```text
 //! cargo bench -p subduction_keyhive --features test-utils,runtime --bench grant_latency -- \
-//!     --accounts 0,100 --trials 10 --mode baseline,ingest
+//!     --accounts 0,100 --trials 10 --mode baseline,sync
 //! ```
 //!
 //! Each `--mode` includes the ones before it:
 //!
-//! - `baseline`: the server rebuilds its cache on a 2 s tick only.
-//! - `ingest`: it also rebuilds as soon as a frame changes keyhive.
-//! - `sync`: after a rebuild it also starts a round with each peer whose
-//!   pair set changed (`refresh_loop`, as the CLI runs it).
+//! - `baseline`: the server only answers the clients' rounds.
+//! - `sync`: it also starts a round with each peer whose pair set changed,
+//!   when a frame changes keyhive and on a 2 s tick (`refresh_loop`, as the
+//!   CLI runs it).
 //! - `eager`: a client also starts a round as soon as it changes keyhive
 //!   itself, as `KeyhiveSync` would if `LocalKeyhive`'s events started a
 //!   tick. Simulated: the trial wakes Alice's driver after granting.
@@ -26,10 +26,9 @@
 //! Three whole Subduction nodes with keyhive over in-memory connections (no
 //! network delay), on a multi-threaded runtime. The drivers mirror
 //! production: each client ticks every 2 s like automerge-repo's
-//! `KeyhiveSync` (refresh its cache, then check each peer), and the server
-//! refreshes its cache every 2 s like `subduction_cli`. The server carries a
-//! background of `--accounts` Patchwork-shaped accounts so its rebuilds cost
-//! what they would on a shared relay.
+//! `KeyhiveSync` (check each peer). The server carries a background of
+//! `--accounts` Patchwork-shaped accounts so its pairs cost what they would
+//! on a shared relay.
 //!
 //! Per trial, Alice creates a document, makes the server its relay, and
 //! waits for the server to learn it. After a staggered pause (so trials land
@@ -79,7 +78,6 @@ type TestNode = Node<ChannelTransport>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Mode {
     Baseline,
-    Ingest,
     Sync,
     Eager,
 }
@@ -88,7 +86,6 @@ impl Mode {
     fn parse(s: &str) -> Self {
         match s {
             "baseline" => Self::Baseline,
-            "ingest" => Self::Ingest,
             "sync" => Self::Sync,
             "eager" => Self::Eager,
             other => panic!("unknown mode {other}"),
@@ -97,7 +94,7 @@ impl Mode {
 }
 
 const TICK: Duration = Duration::from_secs(2);
-/// The relay's minimum gap between rebuilds, as the CLI sets it.
+/// The relay's minimum gap between passes, as the CLI sets it.
 const MIN_GAP: Duration = Duration::from_millis(50);
 const POLL: Duration = Duration::from_millis(10);
 const TRIAL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -157,7 +154,7 @@ async fn add_background(kh: &SendableRuntimeKeyhive, accounts: usize) {
 }
 
 /// automerge-repo's `KeyhiveSync`: every tick, and whenever `local_change`
-/// is woken, refresh the cache, then start a round with each connected peer.
+/// is woken, start a round with each connected peer.
 fn client_driver(
     node: &Arc<TestNode>,
     phase: Duration,
@@ -170,7 +167,6 @@ fn client_driver(
         loop {
             let _: Either<_, _> = select(pin!(tick.tick()), pin!(local_change.notified())).await;
             let protocol = node.keyhive_handler.protocol();
-            drop(protocol.refresh_cache().await);
             for peer in protocol.peer_ids().await {
                 drop(protocol.sync_with_peer(&peer, SyncMode::Check).await);
             }
@@ -178,31 +174,19 @@ fn client_driver(
     })
 }
 
-/// The server's refresh task, as `mode` says.
+/// The server's `refresh_loop`, if `mode` runs one; otherwise the server
+/// only answers the clients' rounds.
 fn server_driver(node: &Arc<TestNode>, mode: Mode) -> JoinHandle<()> {
     let node = Arc::clone(node);
     tokio::spawn(async move {
-        let protocol = node.keyhive_handler.protocol();
         if mode >= Mode::Sync {
             let schedule = RefreshSchedule::new(TICK, MIN_GAP).expect("non-zero tick");
             refresh_loop(
-                Arc::clone(protocol),
+                Arc::clone(node.keyhive_handler.protocol()),
                 schedule,
                 node.refresh_on_ingest.clone(),
             )
             .await;
-            return;
-        }
-        let mut tick = time::interval(TICK);
-        tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-        loop {
-            if mode >= Mode::Ingest {
-                let _: Either<_, _> =
-                    select(pin!(tick.tick()), pin!(node.refresh_on_ingest.woken())).await;
-            } else {
-                tick.tick().await;
-            }
-            drop(protocol.refresh_cache().await);
         }
     })
 }

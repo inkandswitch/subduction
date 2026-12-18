@@ -235,7 +235,7 @@ pub(crate) struct ServerArgs {
     /// - `keyhive` (default): keyhive-based access control and sync. The full
     ///   keyhive stack is initialized (storage, identity, protocol, on-disk
     ///   ingest), inbound keyhive (SUK) wire messages are delegated, peers are
-    ///   registered with keyhive, and the keyhive cache refresh runs (subject
+    ///   registered with keyhive, and the keyhive refresh task runs (subject
     ///   to `--keyhive-cache-refresh`).
     /// - `open`: allow-all storage policy with keyhive entirely absent. No
     ///   keyhive storage, identity, protocol, ingest, refresh, or peer
@@ -244,15 +244,13 @@ pub(crate) struct ServerArgs {
     #[arg(long, value_enum, default_value_t = AuthMode::Keyhive)]
     pub(crate) auth: AuthMode,
 
-    /// Run the keyhive cache refresh task.
+    /// Run the keyhive refresh task.
     ///
-    /// It rebuilds the keyhive event cache when a peer's frame changes
-    /// keyhive (and every 5 min as a safety net), and then starts a sync round
-    /// with each connected peer that speaks Keyhive and whose shared events
-    /// changed, so clients get grants and
-    /// revocations without waiting for their own timers. With it off, each
-    /// round is answered from keyhive directly, which costs more per round,
-    /// and clients only hear of changes when their own rounds ask.
+    /// When a peer's frame changes keyhive (and every 5 min as a safety net),
+    /// it starts a sync round with each connected peer that speaks Keyhive
+    /// and whose shared events changed, so clients get grants and revocations
+    /// without waiting for their own timers. With it off, clients only hear
+    /// of changes when their own rounds ask.
     ///
     /// Only takes effect under `--auth keyhive`; in `open` mode keyhive is
     /// absent so no refresh task exists regardless of this flag.
@@ -273,7 +271,7 @@ pub(crate) enum AuthMode {
 impl AuthMode {
     /// Whether `--auth` selected keyhive: the full keyhive stack is
     /// initialized and inbound SUK messages are delegated. (The periodic
-    /// cache refresh additionally depends on `--keyhive-cache-refresh`.)
+    /// refresh task additionally depends on `--keyhive-cache-refresh`.)
     pub(crate) const fn keyhive_enabled(self) -> bool {
         matches!(self, AuthMode::Keyhive)
     }
@@ -295,9 +293,9 @@ impl ServerArgs {
 /// Default interval for refreshing storage metrics (1 minute).
 const DEFAULT_METRICS_REFRESH_SECS: u64 = 60;
 
-/// Keyhive event cache refreshes: on ingest, pausing after each at least
-/// 50 ms or as long as it took, so a stream of ingests can't keep a core
-/// rebuilding. The 5 min period is only a safety net that retries peers whose
+/// Keyhive refresh passes: on ingest, pausing after each at least 50 ms or
+/// as long as it took, so a stream of ingests can't keep a core comparing
+/// peers. The 5 min period is only a safety net that retries peers whose
 /// round did not land; ingests drive propagation.
 const KEYHIVE_REFRESH: RefreshSchedule =
     RefreshSchedule::new(Duration::from_secs(5 * 60), Duration::from_millis(50))
@@ -341,17 +339,22 @@ async fn run_with_keyhive(args: ServerArgs, token: CancellationToken) -> Result<
             contact_card.to_bytes(),
         ));
 
+    let ingest_started = Instant::now();
     if let Err(e) = keyhive_protocol.ingest_from_storage().await {
         tracing::warn!(error = %e, "keyhive ingest_from_storage failed");
     }
+    tracing::info!(
+        took = ?ingest_started.elapsed(),
+        total_ops = keyhive_protocol.total_ops().await.ok(),
+        "keyhive store replayed"
+    );
 
     // Keyhive-backed authorization.
     let storage_policy = Arc::new(CliKeyhivePolicyHandle::new(Arc::clone(&shared_keyhive)));
 
-    // Keyhive cache refresh: whenever a frame changes keyhive, and every 5 min.
-    // After each rebuild it starts a round with each peer the rebuild changed
-    // something for, so clients hear of grants without waiting for their own
-    // timers.
+    // Keyhive refresh: whenever a frame changes keyhive, and every 5 min as a
+    // safety net, start a round with each peer whose shared events changed, so
+    // clients hear of grants without waiting for their own timers.
     let refresh_on_ingest = RefreshOnIngest::new();
     if args.keyhive_cache_refresh {
         let refresh = refresh_loop(
@@ -366,7 +369,7 @@ async fn run_with_keyhive(args: ServerArgs, token: CancellationToken) -> Result<
                 () = refresh_cancel.cancelled() => {}
                 () = refresh => {}
             }
-            tracing::debug!("keyhive cache refresh task shutting down");
+            tracing::debug!("keyhive refresh task shutting down");
         });
     }
 
@@ -1738,7 +1741,7 @@ mod tests {
         let args = parse(&[]);
         assert_eq!(args.auth, AuthMode::Keyhive);
         assert!(args.auth.keyhive_enabled());
-        // Cache refresh defaults on, and is eligible to run in keyhive mode.
+        // The refresh task defaults on, and is eligible to run in keyhive mode.
         assert!(args.keyhive_cache_refresh);
     }
 
