@@ -31,7 +31,13 @@ The supervisor runs one attempt at a time. `attempt_timeout` covers opening the 
 
 Each registration gets a fresh `LinkId`, reader, and request multiplexer in the [link registry](../subduction_core/src/subduction/links.rs). Registration order determines route preference. Responses and loss notifications carry the link ID, so a late reader cannot deliver a response to a replacement link or tear it down. Inbound and one-shot links use the same registry but have no dial to retry them.
 
-With no `retry` policy the node makes one attempt. With a policy, open errors, transport loss, and attempt timeouts lead to exponential backoff with jitter and a cap. An identity mismatch or incompatible handshake is terminal. `handle.retry_now()` ends a current backoff early; it neither interrupts an active attempt nor renews the window.
+With no `retry` policy the node makes one attempt. With a policy, these lead to exponential backoff with jitter and a cap:
+
+- open errors, unless `Dialer::is_retryable` says otherwise;
+- transport loss and attempt timeouts;
+- a responder that rejects the challenge for clock drift or a replayed nonce, since a later attempt carries a new timestamp and nonce.
+
+An identity mismatch, an invalid audience or signature, and a protocol violation are terminal (`AuthenticateError::is_transient`). `handle.retry_now()` ends a current backoff early; it neither interrupts an active attempt nor renews the window.
 
 ## Startup and recovery windows
 

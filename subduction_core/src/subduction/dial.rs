@@ -730,11 +730,8 @@ where
             Nonce::random(),
         )
         .await
-        .map_err(|error| Failure {
-            retryable: matches!(
-                error,
-                AuthenticateError::Transport(_) | AuthenticateError::ConnectionClosed
-            ),
+        .map_err(|error: AuthenticateError<_>| Failure {
+            retryable: error.is_transient(),
             message: error.to_string(),
         })?;
         let entry = node

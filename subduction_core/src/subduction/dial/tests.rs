@@ -336,6 +336,42 @@ async fn discovery_pins_its_first_peer_until_disconnected() -> TestResult {
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn clock_drift_rejection_is_retried() -> TestResult {
+    let (local, local_peer) = spawn_node::<ChannelConn, _>(19, TokioTimeout);
+    let (remote, remote_peer) = spawn_node::<ChannelConn, _>(20, TokioTimeout);
+    let (script, open, attempts) = script();
+    let dial = local.dial(script, Audience::known(remote_peer), options())?;
+    let (outbound, inbound) = ChannelTransport::pair();
+    open.try_send(Ok(outbound))?;
+    let skewed = handshake::respond::<Sendable, _, _, _, _>(
+        WireHandshake(inbound),
+        |WireHandshake(wire), _| (MessageTransport::new(wire), ()),
+        remote.signer(),
+        &NonceCache::default(),
+        remote_peer,
+        None,
+        TimestampSeconds::new(42 + 3600),
+        Duration::from_secs(60),
+    )
+    .await;
+    assert!(skewed.is_err(), "the skewed responder rejects");
+    attempts.recv().await?;
+    let backoff = state(&dial, DialState::Backoff).await?;
+    assert_eq!(
+        backoff.last_failure.as_deref(),
+        Some("handshake rejected: ClockDrift")
+    );
+
+    dial.retry_now();
+    attempts.recv().await?;
+    provide_wire(&open, &remote, remote_peer, local_peer, None).await?;
+    state(&dial, DialState::Connected).await?;
+    local.shutdown();
+    dial.close().await;
+    Ok(())
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("refused for good")]
 struct Refused;

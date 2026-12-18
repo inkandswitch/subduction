@@ -357,6 +357,28 @@ pub enum AuthenticateError<E> {
     SimultaneousOpenPeerMismatch,
 }
 
+impl<E> AuthenticateError<E> {
+    /// Whether a later attempt may succeed. The wire may recover, a skewed
+    /// clock may be corrected, and a fresh attempt uses a new nonce. Identity,
+    /// signature, and protocol failures repeat on every attempt.
+    #[must_use]
+    pub const fn is_transient(&self) -> bool {
+        match self {
+            Self::Transport(_) | Self::ConnectionClosed => true,
+            Self::Rejected { reason, .. } => match reason {
+                RejectionReason::ClockDrift | RejectionReason::ReplayedNonce => true,
+                RejectionReason::InvalidAudience | RejectionReason::InvalidSignature => false,
+            },
+            Self::Decode(_)
+            | Self::Handshake(_)
+            | Self::UnexpectedMessage
+            | Self::ReflectedChallenge
+            | Self::ReflectionAttack
+            | Self::SimultaneousOpenPeerMismatch => false,
+        }
+    }
+}
+
 /// Result of a successful initiator-side handshake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InitiateResult {
