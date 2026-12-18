@@ -58,6 +58,16 @@ An identity mismatch, an invalid audience or signature, and a protocol violation
 
 `pending_dial_windows()` counts held guards, not connected peers or documents. `handle.status()` reports the dial's state, current or last peer, last failure, and `blocks_lookup_settlement`; `changed(revision)` waits for an update. A dial can be in `Backoff` with that flag **false**. Core exposes this information but does not decide when a document lookup is settled. Ordinary watches follow registered links; neither an inbound listener nor waiting to discover an endpoint creates a dial window.
 
+## After a redial
+
+A replacement link starts a new session. Nothing from the old link carries over, so state that depends on the link is rebuilt or must be renewed:
+
+- **Subscriptions:** when a peer's last link goes, the node clears that peer's subscriptions in both directions, and does so again before committing the first link of a new session. Nothing replays them on the replacement.
+- **Watches:** each open `load_and_watch` stream runs one sync round per registered link, with `subscribe` set. A replacement link gets a fresh round that re-subscribes the watched sedimentree, so a watch recovers without help from the caller.
+- **Explicit subscriptions:** a subscription made with `sync_with_peer(…, subscribe: true)` is gone once its link is replaced. Call it again when the dial is `Connected` again.
+- **Relayed subscriptions:** a relay subscribes upstream on behalf of its clients. If the relay's upstream link is replaced, those subscriptions return only when a client subscribes again; a client's watch does not, because its own link to the relay did not change.
+- **Handler state:** handlers onboard every registration through `Handler::on_connection_ready`. In Wasm this subscribes the node's ephemeral topics and registers the peer with Keyhive.
+
 ## Cancellation and shutdown
 
 `handle.close().await` stops the dial and waits for the cleanup it owns. Dropping a pending open cancels its future; the opener is responsible for resources it has not handed over. Once the node owns the transport, it disconnects it on failure or cancellation. A registered attempt rolls back only its own link ID. The supervisor waits for disconnects it owns before retrying; the attempt timeout does not cut that cleanup short.

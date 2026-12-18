@@ -58,6 +58,10 @@ struct RemoveSubscriptions {
 
 When a peer disconnects (all connections closed), the server automatically removes them from all subscription sets.
 
+### After a Redial
+
+Subscriptions are not replayed when a dial replaces a lost link. Watches re-subscribe on the new link by themselves; a subscription made with `sync_with_peer` must be requested again. See [dialers](../dialers.md#after-a-redial).
+
 ## Subscription State
 
 The server maintains a map of sedimentree IDs to subscribed peer IDs:
