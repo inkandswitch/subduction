@@ -2,8 +2,8 @@
 //!
 //! # Why one type, several traits
 //!
-//! A node has six effects: storage, policy, signing, spawning, timing, and
-//! keeping minimized trees. Naming each as its own type parameter makes every
+//! A node has seven effects: storage, policy, signing, spawning, timing,
+//! keeping minimized trees, and drawing random bytes. Naming each as its own type parameter makes every
 //! node and handler type long, and lets a node and its handler drift apart.
 //! Instead, one effects type `E` names them all, so a node and its handler
 //! name their components once:
@@ -25,11 +25,12 @@
 //!
 //! # Effects
 //!
-//! Seven traits cover the six effects; policy has two. Each names its
+//! Eight traits cover the seven effects; policy has two. Each names its
 //! component as an associated type:
 //!
 //! | Capability                | Associated type      | Bound                   | Purpose                               |
 //! |---------------------------|----------------------|-------------------------|---------------------------------------|
+//! | [`HasEntropy`]            | `Entropy`            | [`Entropy`]             | Draw nonces, seeds, ids, and keys     |
 //! | [`HasMinimizedTreeStore`] | `MinimizedTreeStore` | [`MinimizedTreeStore`]  | Keep built trees for hot reads        |
 //! | [`HasStoragePolicy`]      | `Policy`             | [`StoragePolicy`]       | Decide who may fetch and put          |
 //! | [`HasConnectionPolicy`]   | `Policy`             | + [`ConnectionPolicy`]  | Also decide who may connect           |
@@ -112,6 +113,7 @@
 //!     type MinimizedTreeStore = MemoryMinimizedTreeStore;
 //! }
 //!
+//! impl HasEntropy for ServerEffects { type Entropy = OsEntropy; }
 //! impl HasSigner<Sendable> for ServerEffects { type Signer = MemorySigner; }
 //! impl HasSpawner<Sendable> for ServerEffects { type Spawner = TokioSpawn; }
 //! impl HasTimer<Sendable> for ServerEffects { type Timer = FuturesTimerTimeout; }
@@ -125,6 +127,8 @@
 //! [`Handler`]: crate::handler::Handler
 //! [`MinimizedTreeStore`]: crate::minimized_tree_store::MinimizedTreeStore
 //! [`HasConnectionPolicy`]: policy::HasConnectionPolicy
+//! [`HasEntropy`]: entropy::HasEntropy
+//! [`Entropy`]: subduction_crypto::entropy::Entropy
 //! [`HasMinimizedTreeStore`]: minimized_tree_store::HasMinimizedTreeStore
 //! [`HasStoragePolicy`]: policy::HasStoragePolicy
 //! [`Signer`]: subduction_crypto::signer::Signer
@@ -137,6 +141,7 @@
 //! [`Timeout`]: crate::timeout::Timeout
 
 pub mod config;
+pub mod entropy;
 pub mod minimized_tree_store;
 pub mod policy;
 pub mod signer;
@@ -149,8 +154,8 @@ use future_form::{FutureForm, Local, Sendable};
 use crate::{minimized_tree_store::MinimizedTreeStore, policy::connection::ConnectionPolicy};
 
 use self::{
-    minimized_tree_store::HasMinimizedTreeStore, policy::HasConnectionPolicy, signer::HasSigner,
-    spawner::HasSpawner, storage::HasStorage, timer::HasTimer,
+    entropy::HasEntropy, minimized_tree_store::HasMinimizedTreeStore, policy::HasConnectionPolicy,
+    signer::HasSigner, spawner::HasSpawner, storage::HasStorage, timer::HasTimer,
 };
 
 /// Every capability a [`Subduction`](crate::subduction::Subduction) node uses.
@@ -166,6 +171,7 @@ use self::{
 /// [`StorageTasks::storage_powerbox`]: crate::subduction::StorageTasks::storage_powerbox
 pub trait Effects<Async: FutureForm>:
     HasConnectionPolicy<Async>
+    + HasEntropy
     + HasMinimizedTreeStore<Async>
     + HasSigner<Async>
     + HasSpawner<Async, Spawner: Send + Sync + 'static>
@@ -177,6 +183,7 @@ pub trait Effects<Async: FutureForm>:
 impl<
     Async: FutureForm,
     E: HasConnectionPolicy<Async>
+        + HasEntropy
         + HasMinimizedTreeStore<Async>
         + HasSigner<Async>
         + HasSpawner<Async, Spawner: Send + Sync + 'static>
@@ -198,6 +205,7 @@ impl<
 pub trait SendableEffects: 'static
     + Effects<
         Sendable,
+        Entropy: Send + Sync,
         FetchDisallowed: Send,
         MinimizedTreeStore: Send
                                 + Sync
@@ -216,6 +224,7 @@ impl<
     E: 'static
         + Effects<
             Sendable,
+            Entropy: Send + Sync,
             FetchDisallowed: Send,
             MinimizedTreeStore: Send
                                     + Sync

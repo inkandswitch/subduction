@@ -134,7 +134,8 @@ use sedimentree_core::{
 };
 use spawn_guard::AbortOnDrop;
 use subduction_crypto::{
-    signed::Signed, signer::Signer, verified_author::VerifiedAuthor, verified_meta::VerifiedMeta,
+    entropy::Entropy, signed::Signed, signer::Signer, verified_author::VerifiedAuthor,
+    verified_meta::VerifiedMeta,
 };
 
 /// Capacity of the `connection_closed` channel (closure notifications,
@@ -209,6 +210,10 @@ pub struct Subduction<
     /// On `Sendable` this is `tokio::spawn`; on `Local`, `spawn_local`.
     spawner: E::Spawner,
 
+    /// Source of every random value the node draws: handshake nonces,
+    /// fingerprint seeds, request ids, and hash keys.
+    entropy: E::Entropy,
+
     _phantom: core::marker::PhantomData<&'a Async>,
 }
 
@@ -217,7 +222,7 @@ impl<
     Async: SubductionFutureForm<'a, Conn, Hdl::Message>
         + NodeTasks<
             'a,
-            Config<Store, Policy, Sign, Timer, Sp, Trees>,
+            Config<Store, Policy, Sign, Timer, Sp, Trees, Ent>,
             Conn,
             Hdl::Message,
             Hdl,
@@ -229,10 +234,11 @@ impl<
     Timer: Timeout<Async> + Clone + 'static,
     Sp: Spawn<Async> + Clone + Send + Sync + 'static,
     Trees: MinimizedTreeStore<Async>,
+    Ent: Entropy,
     Conn: Connection<Async, Hdl::Message> + PartialEq + 'a,
     Hdl: Handler<Async, Conn> + RemoteHeadsNotifier<Async>,
     Metric: DepthMetric,
-> Subduction<'a, Async, Config<Store, Policy, Sign, Timer, Sp, Trees>, Conn, Hdl, Metric>
+> Subduction<'a, Async, Config<Store, Policy, Sign, Timer, Sp, Trees, Ent>, Conn, Hdl, Metric>
 where
     'a: 'static,
     Hdl::Message: From<SyncMessage>,
@@ -294,6 +300,7 @@ where
     ///     DEFAULT_ROUNDTRIP_TIMEOUT,
     ///     depth_metric,
     ///     spawner,
+    ///     OsEntropy,
     /// );
     /// ```
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -311,6 +318,7 @@ where
         default_roundtrip_timeout: Duration,
         depth_metric: Metric,
         spawner: Sp,
+        entropy: Ent,
     ) -> (Arc<Self>, ListenerFuture<'a, Async>, ManagerFuture<Async>) {
         Self::with_effects(
             handler,
@@ -326,6 +334,7 @@ where
             default_roundtrip_timeout,
             depth_metric,
             spawner,
+            entropy,
         )
     }
 }
@@ -373,6 +382,7 @@ where
         default_roundtrip_timeout: Duration,
         depth_metric: Metric,
         spawner: E::Spawner,
+        entropy: E::Entropy,
     ) -> (Arc<Self>, ListenerFuture<'a, Async>, ManagerFuture<Async>)
     where
         Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
@@ -424,6 +434,7 @@ where
             abort_manager_handle,
             abort_listener_handle,
             spawner: stored_spawner,
+            entropy,
             _phantom: PhantomData,
         });
 
@@ -451,6 +462,12 @@ where
     #[must_use]
     pub const fn signer(&self) -> &E::Signer {
         &self.signer
+    }
+
+    /// The node's source of random bytes.
+    #[must_use]
+    pub const fn entropy(&self) -> &E::Entropy {
+        &self.entropy
     }
 
     /// Get this instance's peer ID (derived from the signer's verifying key).
@@ -3309,7 +3326,7 @@ mod tests {
         id::SedimentreeId,
         loose_commit::{LooseCommit, id::CommitId},
     };
-    use subduction_crypto::signer::memory::MemorySigner;
+    use subduction_crypto::{entropy::OsEntropy, signer::memory::MemorySigner};
     use testresult::TestResult;
 
     type ReconstructionHandler = SyncHandler<
@@ -3567,6 +3584,7 @@ mod tests {
             Duration::from_secs(30),
             CountLeadingZeroBytes,
             TokioSpawn,
+            OsEntropy,
         );
 
         let id = SedimentreeId::new([0x5A; 32]);

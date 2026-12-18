@@ -68,7 +68,7 @@ use subduction_core::{
     timestamp::TimestampSeconds,
     transport::message::MessageTransport,
 };
-use subduction_crypto::signed::Signed;
+use subduction_crypto::{entropy::OsEntropy, signed::Signed};
 use subduction_ephemeral::{
     config::EphemeralConfig,
     handler::EphemeralHandler,
@@ -227,6 +227,7 @@ impl Node {
             default_roundtrip_timeout,
             depth_metric,
             spawner.clone(),
+            OsEntropy,
         );
         // Independently tracked: completing one must not drop the other's work.
         spawner.spawn(
