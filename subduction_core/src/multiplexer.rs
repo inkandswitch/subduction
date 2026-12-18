@@ -79,21 +79,18 @@ pub enum CallError {
 }
 
 impl Multiplexer {
-    /// Create a new multiplexer.
+    /// Create a new multiplexer whose request ids count up from
+    /// `first_request_id`.
     ///
-    /// # Panics
-    ///
-    /// Panics if the platform's random number generator is unavailable.
+    /// Pass a random value: each link starts somewhere unpredictable, so a
+    /// late response to an earlier link to the same peer is unlikely to
+    /// match a pending call on this one.
     #[must_use]
-    #[allow(clippy::expect_used)]
-    pub fn new(peer_id: PeerId) -> Self {
+    #[allow(clippy::missing_const_for_fn)] // `Map::new` is const only without `std`
+    pub fn new(peer_id: PeerId, first_request_id: u64) -> Self {
         Self {
             peer_id,
-            req_id_counter: AtomicU64::new({
-                let mut buf = [0u8; 8];
-                getrandom::getrandom(&mut buf).expect("RNG unavailable");
-                u64::from_be_bytes(buf)
-            }),
+            req_id_counter: AtomicU64::new(first_request_id),
             pending: Mutex::new(Map::new()),
             closed: AtomicBool::new(false),
         }
@@ -255,7 +252,7 @@ mod tests {
     use core::time::Duration;
 
     fn test_mux() -> Multiplexer {
-        Multiplexer::new(PeerId::new([1u8; 32]))
+        Multiplexer::new(PeerId::new([1u8; 32]), 0)
     }
 
     #[tokio::test]

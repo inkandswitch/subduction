@@ -28,7 +28,8 @@ use crate::{
 /// Slots, in order: storage, policy, signer, timer, spawner, minimized tree
 /// store, entropy. The tree store defaults to the in-process
 /// [`MemoryMinimizedTreeStore`], and entropy to the platform's RNG
-/// ([`OsEntropy`]).
+/// ([`OsEntropy`]), which is an [`Entropy`] only with the `getrandom`
+/// feature; without it, name a source of your own.
 pub struct Config<Store, Policy, Sign, Timer, Sp, Trees = MemoryMinimizedTreeStore, Ent = OsEntropy>(
     #[allow(clippy::type_complexity)]
     PhantomData<fn() -> (Store, Policy, Sign, Timer, Sp, Trees, Ent)>,

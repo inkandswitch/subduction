@@ -81,6 +81,7 @@ impl<K: Hash + Ord, V, const N: usize> BoundedShardedMap<K, V, N> {
     /// # Panics
     ///
     /// Panics if the system random number generator fails.
+    #[cfg(feature = "getrandom")]
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -489,6 +490,7 @@ impl<K: Hash + Ord + fmt::Debug, V> fmt::Debug for Checkout<K, V> {
     }
 }
 
+#[cfg(feature = "getrandom")]
 impl<K: Hash + Ord, V, const N: usize> Default for BoundedShardedMap<K, V, N> {
     fn default() -> Self {
         Self::new()

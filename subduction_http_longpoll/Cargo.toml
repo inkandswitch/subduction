@@ -26,7 +26,7 @@ hyper = { workspace = true, features = ["http1", "server"], optional = true }
 rand = { workspace = true, features = ["sys_rng"] }
 reqwest = { workspace = true, optional = true }
 sedimentree_core = { workspace = true }
-subduction_core = { workspace = true }
+subduction_core = { workspace = true, features = ["getrandom"] }
 subduction_crypto = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

@@ -4,6 +4,9 @@ use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use future_form::{FutureForm, Local, Sendable, future_form};
 
 use super::Signer;
+use crate::entropy::Entropy;
+#[cfg(feature = "getrandom")]
+use crate::entropy::OsEntropy;
 
 /// An in-memory signer that holds an ed25519 signing key.
 #[derive(Clone)]
@@ -18,17 +21,22 @@ impl MemorySigner {
         Self { signing_key }
     }
 
-    /// Create a new local signer with a randomly generated key.
+    /// Create a new local signer with a key drawn from `entropy`.
+    #[must_use]
+    pub fn generate_with<E: Entropy>(entropy: &E) -> Self {
+        Self::new(SigningKey::from_bytes(&entropy.bytes()))
+    }
+
+    /// Create a new local signer with a key from the platform's RNG
+    /// ([`OsEntropy`]).
     ///
     /// # Panics
     ///
-    /// Panics if the system random number generator fails.
-    #[allow(clippy::expect_used)]
+    /// Panics if the platform's random number generator is unavailable.
+    #[cfg(feature = "getrandom")]
     #[must_use]
     pub fn generate() -> Self {
-        let mut bytes = [0u8; 32];
-        getrandom::getrandom(&mut bytes).expect("getrandom failed");
-        Self::new(SigningKey::from_bytes(&bytes))
+        Self::generate_with(&OsEntropy)
     }
 
     /// Create a local signer from raw key bytes.

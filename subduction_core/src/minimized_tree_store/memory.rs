@@ -8,6 +8,7 @@ use sedimentree_core::{
     id::SedimentreeId,
     sedimentree::{Sedimentree, minimized::MinimizedSedimentree},
 };
+use subduction_crypto::entropy::Entropy;
 
 use super::{Lookup, MinimizedTreeStore, Populate};
 use crate::collections::bounded_sharded_map::{BoundedShardedMap, Checkout};
@@ -27,11 +28,12 @@ pub struct MemoryMinimizedTreeStore<const SHARDS: usize = 256> {
 }
 
 impl<const SHARDS: usize> MemoryMinimizedTreeStore<SHARDS> {
-    /// An empty, unbounded store.
+    /// An empty, unbounded store keyed from the platform's RNG.
     ///
     /// # Panics
     ///
-    /// Panics if the system random number generator fails.
+    /// Panics if the platform's random number generator is unavailable.
+    #[cfg(feature = "getrandom")]
     #[must_use]
     pub fn new() -> Self {
         Self::from_map(BoundedShardedMap::new())
@@ -45,10 +47,20 @@ impl<const SHARDS: usize> MemoryMinimizedTreeStore<SHARDS> {
     ///
     /// # Panics
     ///
-    /// Panics if the system random number generator fails.
+    /// Panics if the platform's random number generator is unavailable.
+    #[cfg(feature = "getrandom")]
     #[must_use]
     pub fn with_capacity(max_trees: usize) -> Self {
         Self::from_map(BoundedShardedMap::new().with_capacity(max_trees))
+    }
+
+    /// An empty, unbounded store whose shard key comes from `entropy`.
+    #[must_use]
+    pub fn from_entropy<E: Entropy>(entropy: &E) -> Self {
+        Self::from_map(BoundedShardedMap::with_key(
+            u64::from_le_bytes(entropy.bytes()),
+            u64::from_le_bytes(entropy.bytes()),
+        ))
     }
 
     /// Wrap an existing map, for example one built with a fixed shard key.
@@ -105,6 +117,7 @@ impl<const SHARDS: usize> Clone for MemoryMinimizedTreeStore<SHARDS> {
     }
 }
 
+#[cfg(feature = "getrandom")]
 impl<const SHARDS: usize> Default for MemoryMinimizedTreeStore<SHARDS> {
     fn default() -> Self {
         Self::new()

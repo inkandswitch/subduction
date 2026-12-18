@@ -26,7 +26,7 @@ use future_form::{FutureForm, Local, Sendable, future_form};
 use futures::future::{FutureExt, select};
 use sedimentree_core::depth::DepthMetric;
 use spin::Mutex;
-use subduction_crypto::nonce::Nonce;
+use subduction_crypto::{entropy::Entropy, nonce::Nonce};
 
 /// An opener for one outbound attempt. Dropping the attempt future cancels it;
 /// the opener must clean up any resources it has not handed to the node.
@@ -138,9 +138,9 @@ impl BackoffPolicy {
         self.healthy_after
     }
 
-    #[allow(clippy::cast_possible_truncation)] // Only a 16-bit sample is needed for jitter.
-    fn delay(self, failures: u32) -> Duration {
-        let sample = f64::from(Nonce::random().as_u128() as u16) / f64::from(u16::MAX);
+    /// The delay before retry `failures`, scaled by `jitter` (a uniform sample).
+    fn delay(self, failures: u32, jitter: u16) -> Duration {
+        let sample = f64::from(jitter) / f64::from(u16::MAX);
         exponential_delay(
             self.initial_delay,
             self.max_delay,
@@ -795,7 +795,7 @@ where
             node.signer(),
             self.audience,
             E::Timer::wall_time(),
-            Nonce::random(),
+            Nonce::from_bytes(node.entropy().bytes()),
         )
         .await
         .map_err(|error: AuthenticateError<_>| Failure {
@@ -852,7 +852,12 @@ where
 
     async fn wait_to_retry(&self, failure: Failure, backoff: Option<BackoffPolicy>) -> bool {
         let session = &self.session;
-        let delay = backoff.map(|policy| policy.delay(session.data.lock().failures));
+        // A node that is gone has no retry left to spread out.
+        let jitter = self
+            .node
+            .upgrade()
+            .map_or(0, |node| u16::from_le_bytes(node.entropy().bytes()));
+        let delay = backoff.map(|policy| policy.delay(session.data.lock().failures, jitter));
         let scheduled = session.update(|s| {
             if s.stopping {
                 return false;

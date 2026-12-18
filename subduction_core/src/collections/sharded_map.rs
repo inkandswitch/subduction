@@ -30,7 +30,7 @@ use siphasher::sip::SipHasher24;
 /// ```ignore
 /// use subduction_core::sharded_map::ShardedMap;
 ///
-/// // With random key (requires `getrandom` feature)
+/// // With a key from the platform's RNG (requires the `getrandom` feature)
 /// let map: ShardedMap<SedimentreeId, Sedimentree> = ShardedMap::new();
 ///
 /// // With explicit key (deterministic, for testing)
@@ -48,33 +48,20 @@ pub struct ShardedMap<K: Hash + Ord, V, const N: usize = 256> {
 }
 
 impl<K: Hash + Ord, V, const N: usize> ShardedMap<K, V, N> {
-    /// Creates a new empty [`ShardedMap`] with a randomly generated key.
+    /// Creates a new empty [`ShardedMap`] keyed from the platform's RNG
+    /// ([`OsEntropy`](subduction_crypto::entropy::OsEntropy)).
     ///
     /// # Panics
     ///
-    /// Panics if the system random number generator fails.
+    /// Panics if the platform's random number generator is unavailable.
+    #[cfg(feature = "getrandom")]
     #[must_use]
     pub fn new() -> Self {
-        let mut key_bytes = [0u8; 16];
-
-        #[allow(clippy::expect_used)]
-        getrandom::getrandom(&mut key_bytes).expect("getrandom failed");
-
-        #[allow(clippy::expect_used)]
-        let key0 = u64::from_le_bytes(
-            key_bytes[0..8]
-                .try_into()
-                .expect("generated too few key bytes"),
-        );
-
-        #[allow(clippy::expect_used)]
-        let key1 = u64::from_le_bytes(
-            key_bytes[8..16]
-                .try_into()
-                .expect("generated too few key bytes"),
-        );
-
-        Self::with_key(key0, key1)
+        use subduction_crypto::entropy::{Entropy, OsEntropy};
+        Self::with_key(
+            u64::from_le_bytes(OsEntropy.bytes()),
+            u64::from_le_bytes(OsEntropy.bytes()),
+        )
     }
 
     /// Creates a new empty [`ShardedMap`] with the given `SipHash` keys.
@@ -322,6 +309,7 @@ impl<K: Hash + Ord, V, const N: usize> ShardedMap<K, V, N> {
     }
 }
 
+#[cfg(feature = "getrandom")]
 impl<K: Hash + Ord, V, const N: usize> Default for ShardedMap<K, V, N> {
     fn default() -> Self {
         Self::new()

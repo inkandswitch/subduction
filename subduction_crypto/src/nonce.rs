@@ -1,5 +1,9 @@
 //! Random nonce for challenge uniqueness.
 
+use crate::entropy::Entropy;
+#[cfg(feature = "getrandom")]
+use crate::entropy::OsEntropy;
+
 /// A random nonce for challenge uniqueness.
 ///
 /// 128 bits provides sufficient collision resistance for replay protection
@@ -11,19 +15,23 @@
 pub struct Nonce([u8; 16]);
 
 impl Nonce {
-    /// Create a random nonce using `getrandom`.
+    /// A nonce drawn from `entropy`.
     ///
     /// This is the recommended constructor for production use.
+    #[must_use]
+    pub fn from_entropy<E: Entropy>(entropy: &E) -> Self {
+        Self(entropy.bytes())
+    }
+
+    /// A nonce drawn from the platform's RNG ([`OsEntropy`]).
     ///
     /// # Panics
     ///
-    /// Panics if the system random number generator fails.
-    #[allow(clippy::expect_used)]
+    /// Panics if the platform's random number generator is unavailable.
+    #[cfg(feature = "getrandom")]
     #[must_use]
     pub fn random() -> Self {
-        let mut bytes = [0u8; 16];
-        getrandom::getrandom(&mut bytes).expect("getrandom failed");
-        Self(bytes)
+        Self::from_entropy(&OsEntropy)
     }
 
     /// Create a nonce from a raw `u128` value.

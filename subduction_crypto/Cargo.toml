@@ -19,7 +19,7 @@ bolero = { workspace = true, optional = true, features = ["arbitrary"] }
 ed25519-dalek = { workspace = true, features = ["zeroize"] }
 future_form = { workspace = true }
 futures = { workspace = true }
-getrandom = { workspace = true }
+getrandom = { workspace = true, optional = true }
 sedimentree_core = { workspace = true }
 serde = { workspace = true, optional = true, features = ["derive"] }
 thiserror = { workspace = true }
@@ -27,7 +27,7 @@ thiserror = { workspace = true }
 [dev-dependencies]
 arbitrary = { workspace = true, optional = false, features = ["derive"] }
 bolero = { workspace = true, features = ["arbitrary"] }
-subduction_crypto = { path = ".", features = ["bolero", "test_utils"] }
+subduction_crypto = { path = ".", features = ["bolero", "getrandom", "test_utils"] }
 testresult = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
 
@@ -35,6 +35,9 @@ tokio = { workspace = true, features = ["macros", "rt"] }
 default = []
 arbitrary = ["dep:arbitrary", "std"]
 bolero = ["dep:bolero", "arbitrary", "std"]
+# `OsEntropy`, and the conveniences built on it (`Nonce::random`,
+# `MemorySigner::generate`).
+getrandom = ["dep:getrandom"]
 serde = ["dep:serde", "ed25519-dalek/serde"]
 std = [
   "ed25519-dalek/alloc",

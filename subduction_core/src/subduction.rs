@@ -734,7 +734,9 @@ where
             self.clear_peer_subscriptions(peer_id).await;
         }
 
-        Ok(Some(admission.commit()?))
+        Ok(Some(
+            admission.commit(u64::from_le_bytes(self.entropy.bytes()))?,
+        ))
     }
 
     async fn handoff(
@@ -1614,7 +1616,10 @@ where
             tracing::debug!(%peer, tree = ?id, %error, "policy rejected outgoing sync");
             return Ok(Ok(RoundOutcome::Excluded));
         }
-        let seed = FingerprintSeed::random();
+        let seed = FingerprintSeed::new(
+            u64::from_le_bytes(self.entropy.bytes()),
+            u64::from_le_bytes(self.entropy.bytes()),
+        );
         let resolver = tree.fingerprint_resolver(&seed);
         let response = link
             .request_sync::<_, Hdl::Message, _>(

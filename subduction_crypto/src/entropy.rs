@@ -9,15 +9,17 @@
 //!
 //! | Source                   | Use                                              |
 //! |--------------------------|--------------------------------------------------|
-//! | [`OsEntropy`]            | The platform's RNG, through `getrandom`          |
+//! | [`OsEntropy`]            | The platform's RNG, with the `getrandom` feature |
 //! | [`DeterministicEntropy`] | Reproducible bytes from a seed, for tests only   |
 //! | Your own type            | A hardware RNG, or any other secure source       |
 //!
 //! ```
+//! # #[cfg(feature = "getrandom")] {
 //! use subduction_crypto::entropy::{Entropy, OsEntropy};
 //!
 //! let key: [u8; 16] = OsEntropy.bytes();
 //! assert_ne!(key, OsEntropy.bytes::<16>());
+//! # }
 //! ```
 
 #[cfg(any(test, feature = "test_utils"))]
@@ -47,9 +49,14 @@ pub trait Entropy {
 ///
 /// That is the OS RNG where there is an OS, `crypto.getRandomValues` in a
 /// browser or worker, and the hardware RNG on ESP-IDF.
+///
+/// The type always exists, so it can be the default entropy of a node's
+/// configuration, but it implements [`Entropy`] only with the `getrandom`
+/// feature. Without it, pass your own source.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OsEntropy;
 
+#[cfg(feature = "getrandom")]
 impl Entropy for OsEntropy {
     /// # Panics
     ///

@@ -112,7 +112,8 @@ tokio_base = [
   "dep:tokio",
   "dep:tokio-util",
   "futures-timer",
-  "std"
+  "std",
+  "subduction_core/getrandom",
 ]
 tokio_client_any = ["tokio_base"]
 tokio_server_any = ["tokio_base"]
