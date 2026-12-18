@@ -309,7 +309,7 @@ impl HandshakeMessage {
 }
 
 /// Errors that can occur during authentication.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum AuthenticateError<E> {
     /// Transport-level error.
     #[error("transport error: {0}")]
@@ -358,6 +358,27 @@ pub enum AuthenticateError<E> {
 }
 
 impl<E> AuthenticateError<E> {
+    /// Replace the transport error, keeping every other variant.
+    pub fn map_transport<T, M: FnOnce(E) -> T>(self, map: M) -> AuthenticateError<T> {
+        match self {
+            Self::Transport(error) => AuthenticateError::Transport(map(error)),
+            Self::Decode(error) => AuthenticateError::Decode(error),
+            Self::Handshake(error) => AuthenticateError::Handshake(error),
+            Self::Rejected {
+                reason,
+                responder_timestamp,
+            } => AuthenticateError::Rejected {
+                reason,
+                responder_timestamp,
+            },
+            Self::UnexpectedMessage => AuthenticateError::UnexpectedMessage,
+            Self::ConnectionClosed => AuthenticateError::ConnectionClosed,
+            Self::ReflectedChallenge => AuthenticateError::ReflectedChallenge,
+            Self::ReflectionAttack => AuthenticateError::ReflectionAttack,
+            Self::SimultaneousOpenPeerMismatch => AuthenticateError::SimultaneousOpenPeerMismatch,
+        }
+    }
+
     /// Whether a later attempt may succeed. The wire may recover, a skewed
     /// clock may be corrected, and a fresh attempt uses a new nonce. Identity,
     /// signature, and protocol failures repeat on every attempt.

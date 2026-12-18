@@ -3,6 +3,7 @@ use crate::{
     authenticated::Authenticated,
     connection::test_utils::{ChannelClosed, ChannelTransport, TokioSpawn, TokioTimeout},
     handler::sync::SyncHandler,
+    handshake::rejection::RejectionReason,
     nonce_cache::NonceCache,
     policy::open::OpenPolicy,
     remote_heads::RemoteHeads,
@@ -108,7 +109,10 @@ async fn startup_counts_before_poll_and_through_backoff_then_retries_in_backgrou
     attempts.recv().await?;
     let backoff = state(&dial, DialState::Backoff).await?;
     assert!(backoff.blocks_lookup_settlement);
-    assert_eq!(backoff.last_failure.as_deref(), Some("channel closed"));
+    assert_eq!(
+        backoff.last_failure,
+        Some(DialFailure::Open("channel closed".into()))
+    );
     tokio::time::advance(Duration::from_secs(4)).await;
     tokio::task::yield_now().await;
     assert_eq!(local.pending_dial_windows(), 0);
@@ -284,10 +288,7 @@ async fn dialer_returning_a_registered_wire_stops_before_handshake() -> TestResu
     let started = tokio::time::Instant::now();
     reused.try_send(Ok(wire.clone()))?;
     let closed = state(&second, DialState::Closed).await?;
-    assert_eq!(
-        closed.last_failure.as_deref(),
-        Some("dialer returned an already registered transport")
-    );
+    assert_eq!(closed.last_failure, Some(DialFailure::AlreadyRegistered));
     assert!(
         started.elapsed() < options()?.attempt_timeout,
         "no handshake waits on the live link's reader"
@@ -358,10 +359,13 @@ async fn clock_drift_rejection_is_retried() -> TestResult {
     assert!(skewed.is_err(), "the skewed responder rejects");
     attempts.recv().await?;
     let backoff = state(&dial, DialState::Backoff).await?;
-    assert_eq!(
-        backoff.last_failure.as_deref(),
-        Some("handshake rejected: ClockDrift")
-    );
+    assert!(matches!(
+        backoff.last_failure,
+        Some(DialFailure::Handshake(AuthenticateError::Rejected {
+            reason: RejectionReason::ClockDrift,
+            ..
+        }))
+    ));
 
     dial.retry_now();
     attempts.recv().await?;
@@ -397,7 +401,10 @@ async fn non_retryable_open_error_closes_a_retrying_dial() -> TestResult {
     let (local, _) = spawn_node::<ChannelConn, _>(21, TokioTimeout);
     let dial = local.dial(Refusing, Audience::known(make_peer_id(22)), options()?)?;
     let closed = state(&dial, DialState::Closed).await?;
-    assert_eq!(closed.last_failure.as_deref(), Some("refused for good"));
+    assert_eq!(
+        closed.last_failure,
+        Some(DialFailure::Open("refused for good".into()))
+    );
     assert_eq!(local.pending_dial_windows(), 0);
     Ok(())
 }

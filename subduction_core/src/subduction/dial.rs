@@ -2,6 +2,7 @@
 
 use super::{
     ListenError, ManagedCall, ManagedConnection, RemoteHeadsNotifier, Subduction, SyncMessage,
+    error::AddConnectionError,
     links::Link,
     startup::{SettlementWindow, Startup},
 };
@@ -195,7 +196,7 @@ pub struct DialStatus {
     /// Current or last registered identity.
     pub peer_id: Option<PeerId>,
     /// Last attempt failure or reason the wire was lost.
-    pub last_failure: Option<String>,
+    pub last_failure: Option<DialFailure>,
     /// Whether this logical connection currently holds a lookup settlement guard.
     pub blocks_lookup_settlement: bool,
 }
@@ -316,7 +317,7 @@ struct Data {
     state: DialState,
     revision: u64,
     peer_id: Option<PeerId>,
-    last_failure: Option<String>,
+    last_failure: Option<DialFailure>,
     stopping: bool,
     lost: bool,
     failures: u32,
@@ -386,7 +387,7 @@ impl Session {
 
     pub(super) fn confirm_before(&self, peer: PeerId, deadline: Duration) -> Result<(), Failure> {
         if self.now() >= deadline {
-            return Err(Failure::transient("connection attempt timed out"));
+            return Err(Failure::transient(DialFailure::TimedOut));
         }
 
         self.update(|s| {
@@ -401,7 +402,7 @@ impl Session {
             true
         })
         .then_some(())
-        .ok_or_else(|| Failure::transient("connection lost during registration"))
+        .ok_or_else(|| Failure::transient(DialFailure::LostDuringRegistration))
     }
 
     fn now(&self) -> Duration {
@@ -520,7 +521,7 @@ impl Session {
                 }
 
                 s.state = DialState::Connecting;
-                s.last_failure = Some("connection lost".into());
+                s.last_failure = Some(DialFailure::Lost);
             }
 
             true
@@ -544,13 +545,13 @@ macro_rules! impl_wire_handshake {
         where T::SendError: $( $bounds + )* 'static,
               T::RecvError: $( $bounds + )* 'static,
         {
-            type Error = WireFailure;
+            type Error = WireFailure<T::SendError, T::RecvError>;
             fn send(&mut self, bytes: Vec<u8>) -> <$form as FutureForm>::Future<'_, Result<(), Self::Error>> {
-                async move { self.0.send_bytes(&bytes).await.map_err(|e| WireFailure(e.to_string())) }.$boxed()
+                async move { self.0.send_bytes(&bytes).await.map_err(WireFailure::Send) }.$boxed()
             }
 
             fn recv(&mut self) -> <$form as FutureForm>::Future<'_, Result<Vec<u8>, Self::Error>> {
-                async move { self.0.recv_bytes().await.map_err(|e| WireFailure(e.to_string())) }.$boxed()
+                async move { self.0.recv_bytes().await.map_err(WireFailure::Recv) }.$boxed()
             }
         }
     };
@@ -561,31 +562,31 @@ impl_wire_handshake!(Sendable, boxed, Send, Sync);
 
 #[derive(Debug)]
 pub(super) struct Failure {
-    message: String,
+    cause: DialFailure,
     retryable: bool,
 }
 
 impl Failure {
-    pub(super) fn transient<S: Into<String>>(message: S) -> Self {
+    pub(super) const fn transient(cause: DialFailure) -> Self {
         Self {
-            message: message.into(),
+            cause,
             retryable: true,
         }
     }
 
-    fn terminal<S: Into<String>>(message: S) -> Self {
+    const fn terminal(cause: DialFailure) -> Self {
         Self {
-            message: message.into(),
+            cause,
             retryable: false,
         }
     }
 
-    fn stopped() -> Self {
-        Self::terminal("connection attempt cancelled")
+    const fn stopped() -> Self {
+        Self::terminal(DialFailure::Cancelled)
     }
 
-    fn already_registered() -> Self {
-        Self::terminal("dialer returned an already registered transport")
+    const fn already_registered() -> Self {
+        Self::terminal(DialFailure::AlreadyRegistered)
     }
 }
 
@@ -704,7 +705,7 @@ where
     E: Effects<F>,
     E::Timer: Clock<F>,
     T: Transport<F> + 'static,
-    WireHandshake<T>: Handshake<F, Error = WireFailure>,
+    WireHandshake<T>: Handshake<F, Error = WireFailure<T::SendError, T::RecvError>>,
     D: Dialer<F, Wire = T>,
     MessageTransport<T>: Connection<F, H::Message>,
     H: Handler<F, MessageTransport<T>> + RemoteHeadsNotifier<F>,
@@ -733,7 +734,7 @@ where
                     }
 
                     self.session.wait_until(|s| s.stopping || s.lost).await;
-                    Failure::transient("connection lost")
+                    Failure::transient(DialFailure::Lost)
                 }
 
                 Err(failure) => failure,
@@ -754,7 +755,7 @@ where
             .saturating_add(self.options.attempt_timeout);
         futures::select_biased! {
             () = self.session.wait_until(|s| s.stopping).fuse() => Err(Failure::stopped()),
-            () = self.timer.sleep(self.options.attempt_timeout).fuse() => Err(Failure::transient("connection attempt timed out")),
+            () = self.timer.sleep(self.options.attempt_timeout).fuse() => Err(Failure::transient(DialFailure::TimedOut)),
             result = self.establish(owned,deadline).fuse() => result,
         }
     }
@@ -766,7 +767,7 @@ where
     ) -> Result<PeerId, Failure> {
         let wire = self.dialer.connect().await.map_err(|error| Failure {
             retryable: D::is_retryable(&error),
-            message: error.to_string(),
+            cause: DialFailure::Open(report(&error)),
         })?;
         let Some(node) = self.node.upgrade() else {
             *owned = Owned::Wire(wire);
@@ -792,12 +793,12 @@ where
         .await
         .map_err(|error: AuthenticateError<_>| Failure {
             retryable: error.is_transient(),
-            message: error.to_string(),
+            cause: DialFailure::Handshake(error.map_transport(|wire| report(&wire))),
         })?;
         let entry = node
             .admit_connection(&auth, Some(self.session.clone()))
             .await
-            .map_err(|error| Failure::terminal(error.to_string()))?;
+            .map_err(|error| Failure::terminal(admission(error)))?;
         let Some((entry, reader)) = entry else {
             // Lost a race with another registration of the same wire.
             *owned = Owned::Nothing;
@@ -807,7 +808,7 @@ where
         *owned = Owned::Registered(entry.clone());
         node.handoff(&entry, reader)
             .await
-            .map_err(|error| Failure::terminal(error.to_string()))?;
+            .map_err(|error| Failure::terminal(admission(error)))?;
         let peer = auth.peer_id();
         node.links.confirm_dial(&entry, deadline).await?;
         Ok(peer)
@@ -844,7 +845,7 @@ where
                 return false;
             }
 
-            s.last_failure = Some(failure.message);
+            s.last_failure = Some(failure.cause);
             if delay.is_some() {
                 s.state = DialState::Backoff;
                 s.failures = s.failures.saturating_add(1);
@@ -893,10 +894,82 @@ pub enum InvalidBackoff {
     },
 }
 
+/// Why an attempt failed or a link ended, as shown in [`DialStatus::last_failure`].
+///
+/// Errors from the dialer, the transport, and the connection policy are kept
+/// as text with their whole source chain: the status is shared across threads
+/// and with JavaScript, where those types cannot travel.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum DialFailure {
+    /// The dialer could not open a wire.
+    #[error("{0}")]
+    Open(String),
+
+    /// Authentication failed or the responder rejected the challenge.
+    #[error(transparent)]
+    Handshake(AuthenticateError<String>),
+
+    /// The node refused to register the authenticated link.
+    #[error(transparent)]
+    Admission(AddConnectionError<String>),
+
+    /// The attempt did not finish within `attempt_timeout`.
+    #[error("connection attempt timed out")]
+    TimedOut,
+
+    /// The registered link was lost.
+    #[error("connection lost")]
+    Lost,
+
+    /// The link was lost before the dial could confirm it.
+    #[error("connection lost during registration")]
+    LostDuringRegistration,
+
+    /// The dial stopped while an attempt was running.
+    #[error("connection attempt cancelled")]
+    Cancelled,
+
+    /// The dialer returned a wire that is already a registered link.
+    #[error("dialer returned an already registered transport")]
+    AlreadyRegistered,
+}
+
 /// The wire failed during the handshake.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-struct WireFailure(String);
+enum WireFailure<S, R> {
+    /// Sending failed.
+    #[error(transparent)]
+    Send(S),
+
+    /// Receiving failed.
+    #[error(transparent)]
+    Recv(R),
+}
+
+/// An error and its sources as one line.
+fn report<E: core::error::Error + ?Sized>(error: &E) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+
+    text
+}
+
+fn admission<D: core::error::Error>(error: AddConnectionError<D>) -> DialFailure {
+    DialFailure::Admission(match error {
+        AddConnectionError::ShuttingDown => AddConnectionError::ShuttingDown,
+        AddConnectionError::ConnectionDisallowed(reason) => {
+            AddConnectionError::ConnectionDisallowed(report(&reason))
+        }
+
+        AddConnectionError::SendToClosedChannel => AddConnectionError::SendToClosedChannel,
+    })
+}
 
 #[cfg(all(test, feature = "std"))]
 mod tests;

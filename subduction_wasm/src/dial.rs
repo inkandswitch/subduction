@@ -5,7 +5,10 @@ use crate::{
     runtime::{ManagedTransport, Runtime},
     transport::JsTransport,
 };
-use alloc::{format, string::String};
+use alloc::{
+    format,
+    string::{String, ToString},
+};
 use core::time::Duration;
 use future_form::Local;
 use futures::{FutureExt, future::LocalBoxFuture};
@@ -112,20 +115,22 @@ impl Dialer<Local> for JsDialer {
 
     fn connect(&self) -> LocalBoxFuture<'_, Result<ManagedTransport, OpenError>> {
         async move {
-            let controller = web_sys::AbortController::new().map_err(open_error)?;
+            let controller = web_sys::AbortController::new().map_err(OpenError::Js)?;
             let signal = controller.signal();
             let mut abort = AbortOpen(Some(controller));
             let opening = begin_dial(&self.owner, &self.connect, &signal);
-            let value = JsFuture::from(opening.opened()).await.map_err(open_error)?;
+            let value = JsFuture::from(opening.opened())
+                .await
+                .map_err(OpenError::Js)?;
             require_methods(
                 &value,
                 "transport",
                 &["sendBytes", "recvBytes", "disconnect", "onDisconnect"],
             )
-            .map_err(open_error)?;
+            .map_err(OpenError::Js)?;
             // A getter above can close the node. The abort guard still owns the
             // wire until this synchronous adoption step completes.
-            self.runtime.ensure_open().map_err(open_error)?;
+            self.runtime.ensure_open().map_err(OpenError::Js)?;
             let lease = self.runtime.own(value.unchecked_into::<JsTransport>());
             opening.claim();
             abort.0.take();
@@ -281,7 +286,7 @@ fn snapshot(status: DialStatus) -> JsValue {
             "lastFailure",
             status
                 .last_failure
-                .map_or(JsValue::UNDEFINED, JsValue::from),
+                .map_or(JsValue::UNDEFINED, |failure| failure.to_string().into()),
         ),
         (
             "blocksLookupSettlement",
@@ -334,20 +339,18 @@ pub(crate) enum OpenError {
     AlreadyRegistered,
 
     /// `connect` rejected, or returned something that is not a transport.
-    #[error("{0}")]
-    Js(String),
+    #[error("{}", js_message(.0))]
+    Js(JsValue),
 }
 
-#[allow(clippy::needless_pass_by_value)] // Used as the owned error mapper for JS Results.
-fn open_error(error: JsValue) -> OpenError {
-    OpenError::Js(
-        error
-            .as_string()
-            .or_else(|| {
-                error
-                    .dyn_ref::<js_sys::Error>()
-                    .and_then(|e| e.message().as_string())
-            })
-            .unwrap_or_else(|| format!("{error:?}")),
-    )
+/// A thrown string, an error's `message`, or failing that the value itself.
+fn js_message(error: &JsValue) -> String {
+    error
+        .as_string()
+        .or_else(|| {
+            js_sys::Reflect::get(error, &"message".into())
+                .ok()
+                .and_then(|message| message.as_string())
+        })
+        .unwrap_or_else(|| format!("{error:?}"))
 }

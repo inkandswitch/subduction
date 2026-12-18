@@ -275,7 +275,7 @@ impl<C: Clone, F: FutureForm> LinkRegistry<C, F> {
         let session = registry
             .find(&peer, link.id)
             .and_then(|entry| entry.origin.as_ref())
-            .ok_or_else(|| dial::Failure::transient("connection lost during registration"))?;
+            .ok_or_else(|| dial::Failure::transient(dial::DialFailure::LostDuringRegistration))?;
         session.confirm_before(peer, deadline)
     }
 
