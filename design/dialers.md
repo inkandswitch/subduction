@@ -27,7 +27,7 @@ let handle = node.dial(dialer, audience, DialOptions {
 
 ## Attempts and links
 
-The supervisor runs one attempt at a time. `attempt_timeout` covers opening the wire, authenticating the peer, and handing the registered link to the connection manager. Discovery pins the first successfully registered identity for subsequent attempts unless `rediscover_on_reconnect` is set.
+The supervisor runs one attempt at a time. `attempt_timeout` covers opening the wire, authenticating the peer, and handing the registered link to the connection manager. Discovery pins the first successfully registered identity for all later attempts, so a different key behind the same service is an identity mismatch.
 
 Each registration gets a fresh `LinkId`, reader, and request multiplexer in the [link registry](../subduction_core/src/subduction/links.rs). Registration order determines route preference. Responses and loss notifications carry the link ID, so a late reader cannot deliver a response to a replacement link or tear it down. Inbound and one-shot links use the same registry but have no dial to retry them.
 
@@ -49,7 +49,7 @@ With no `retry` policy the node makes one attempt. With a policy, open errors, t
 
 `handle.close().await` stops the dial and waits for the cleanup it owns. Dropping a pending open cancels its future; the opener is responsible for resources it has not handed over. Once the node owns the transport, it disconnects it on failure or cancellation. A registered attempt rolls back only its own link ID. The supervisor waits for disconnects it owns before retrying; the attempt timeout does not cut that cleanup short.
 
-`disconnect_from_peer` also stops dials bound to that identity, even in backoff; it leaves an unbound discovery dial alone. Node shutdown seals admission and stops all dials. The listener waits for admitted supervisors to finish during shutdown. The [lifecycle tests](../subduction_core/src/subduction/dial/tests.rs) exercise startup, loss, flapping, expiry, and shutdown with a scripted opener and a paused clock.
+An explicit disconnect closes the dial that owns the link. `disconnect_from_peer` closes every dial whose target, current, or last peer is that identity, even in backoff; it leaves alone a discovery dial that has not yet registered a peer. To move a discovery dial to another replica, close it and dial again. Node shutdown seals admission and stops all dials. The listener waits for admitted supervisors to finish during shutdown. The [lifecycle tests](../subduction_core/src/subduction/dial/tests.rs) exercise startup, loss, flapping, expiry, and shutdown with a scripted opener and a paused clock.
 
 ## Wasm binding
 

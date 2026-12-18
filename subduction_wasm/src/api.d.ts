@@ -69,8 +69,6 @@ export interface DialOptions {
     attemptTimeoutMilliseconds?: number;
     /** Maximum settlement wait per startup or recovery window. Omit to never block. */
     settleAfterMilliseconds?: number;
-    /** Allow discovery to authenticate a new identity on replacement. Default: false. */
-    rediscoverOnReconnect?: boolean;
 }
 export interface DialStatus {
     state: "connecting" | "connected" | "backoff" | "closed";

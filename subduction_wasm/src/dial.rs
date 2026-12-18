@@ -198,7 +198,6 @@ pub(crate) fn parse(
         TransportAudience::Service(service) => Audience::discover(service.as_bytes()),
     };
 
-    let rediscover = p::field(options, "rediscoverOnReconnect")?;
     let options = DialOptions {
         retry: backoff,
         attempt_timeout: milliseconds(
@@ -212,13 +211,6 @@ pub(crate) fn parse(
             "settleAfterMilliseconds",
             "options.settleAfterMilliseconds",
         )?,
-        rediscover_on_reconnect: if rediscover.is_undefined() {
-            false
-        } else {
-            rediscover
-                .as_bool()
-                .ok_or_else(|| p::invalid("options.rediscoverOnReconnect", "expected a boolean"))?
-        },
     };
 
     Ok((

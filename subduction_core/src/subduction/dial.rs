@@ -84,8 +84,6 @@ pub struct DialOptions {
     /// Maximum time this dial can block settlement at startup or in a recovery window.
     /// `None` never blocks. Expiry does not stop retries.
     pub settle_after: Option<Duration>,
-    /// Allow discovery to authenticate a different peer after a loss.
-    pub rediscover_on_reconnect: bool,
 }
 
 impl Default for DialOptions {
@@ -94,7 +92,6 @@ impl Default for DialOptions {
             retry: None,
             attempt_timeout: Duration::from_secs(10),
             settle_after: None,
-            rediscover_on_reconnect: false,
         }
     }
 }
@@ -649,9 +646,8 @@ where
             let mut resources = Owned::Nothing;
             let failure = match self.connect(&mut resources).await {
                 Ok(peer) => {
-                    if !self.options.rediscover_on_reconnect {
-                        self.audience = Audience::known(peer);
-                    }
+                    // Later attempts must reach the identity discovery first found.
+                    self.audience = Audience::known(peer);
                     self.session.wait_until(|s| s.stopping || s.lost).await;
                     Failure::transient("connection lost")
                 }

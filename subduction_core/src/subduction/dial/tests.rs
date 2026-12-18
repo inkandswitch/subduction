@@ -187,6 +187,7 @@ async fn provide_wire(
     remote: &TestNode<ChannelConn, TokioTimeout>,
     remote_peer: PeerId,
     local_peer: PeerId,
+    discovery: Option<Audience>,
 ) -> TestResult<ChannelTransport> {
     let (outbound, inbound) = ChannelTransport::pair();
     open.try_send(Ok(outbound.clone()))?;
@@ -196,7 +197,7 @@ async fn provide_wire(
         remote.signer(),
         &NonceCache::default(),
         remote_peer,
-        None,
+        discovery,
         TokioTimeout::wall_time(),
         Duration::from_secs(1),
     )
@@ -229,7 +230,7 @@ async fn recovery_guard_is_atomic_with_removal_and_flapping_does_not_renew_it() 
     let (remote, remote_peer) = spawn_node::<ChannelConn, _>(12, TokioTimeout);
     let (script, open, attempts) = script();
     let dial = local.dial(script, Audience::known(remote_peer), options())?;
-    let original = provide_wire(&open, &remote, remote_peer, local_peer).await?;
+    let original = provide_wire(&open, &remote, remote_peer, local_peer, None).await?;
     attempts.recv().await?;
     state(&dial, DialState::Connected).await?;
     lose_wire(&local, remote_peer, &original).await?;
@@ -242,7 +243,7 @@ async fn recovery_guard_is_atomic_with_removal_and_flapping_does_not_renew_it() 
     tokio::time::advance(Duration::from_secs(3)).await;
     dial.retry_now();
     attempts.recv().await?;
-    let replacement = provide_wire(&open, &remote, remote_peer, local_peer).await?;
+    let replacement = provide_wire(&open, &remote, remote_peer, local_peer, None).await?;
     assert!(
         !state(&dial, DialState::Connected)
             .await?
@@ -258,5 +259,36 @@ async fn recovery_guard_is_atomic_with_removal_and_flapping_does_not_renew_it() 
     local.shutdown();
     dial.close().await;
     assert_eq!(dial.status().state, DialState::Closed);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn discovery_pins_its_first_peer_until_disconnected() -> TestResult {
+    let (local, local_peer) = spawn_node::<ChannelConn, _>(17, TokioTimeout);
+    let (remote, remote_peer) = spawn_node::<ChannelConn, _>(18, TokioTimeout);
+    let service = Audience::discover(b"service");
+    let (script, open, attempts) = script();
+    let dial = local.dial(script, service, options())?;
+    let first = provide_wire(&open, &remote, remote_peer, local_peer, Some(service)).await?;
+    attempts.recv().await?;
+    state(&dial, DialState::Connected).await?;
+
+    lose_wire(&local, remote_peer, &first).await?;
+    state(&dial, DialState::Backoff).await?;
+    dial.retry_now();
+    attempts.recv().await?;
+    // Without the service name, the remote accepts only a challenge to its own key.
+    provide_wire(&open, &remote, remote_peer, local_peer, None).await?;
+    state(&dial, DialState::Connected).await?;
+
+    assert!(local.disconnect_from_peer(&remote_peer).await?);
+    state(&dial, DialState::Closed).await?;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        attempts.is_empty(),
+        "an explicit disconnect does not redial"
+    );
+    assert_eq!(local.pending_dial_windows(), 0);
     Ok(())
 }
