@@ -638,3 +638,83 @@ test('a dial handed a transport the node already holds closes, even with retry',
     assert.equal(opens, 1);
     assert.equal((await a.getConnectedPeerIds()).length, 1, 'the existing link survives');
 });
+
+test('onDisconnect alone reports loss when recvBytes never settles', async t => {
+    const a = node(t), b = node(t);
+    const wires = [];
+    // Reads hang once the port closes; only onDisconnect says the wire is gone.
+    function silentOnClose(inner) {
+        const listeners = new Set();
+        let lost = false;
+        const lose = () => {
+            if (lost) return;
+            lost = true;
+            for (const listener of listeners) listener();
+            listeners.clear();
+        };
+        return {
+            sendBytes: bytes => inner.sendBytes(bytes),
+            recvBytes: () => new Promise(resolve => { inner.recvBytes().then(resolve, () => {}); }),
+            async disconnect() { await inner.disconnect(); lose(); },
+            onDisconnect(listener) { if (lost) listener(); else listeners.add(listener); },
+            lose,
+        };
+    }
+    const dial = a.dial({ async connect() {
+        const { port1, port2 } = new MessageChannel();
+        const outgoing = silentOnClose(wasm.makeMessagePortTransport(port1));
+        const incoming = wasm.makeMessagePortTransport(port2);
+        wires.push({ outgoing, incoming });
+        b.acceptTransport(incoming, { serviceName: 'silent' }).catch(() => {});
+        return outgoing;
+    } }, { audience: { serviceName: 'silent' }, retry: { initialDelayMilliseconds: 10_000, maxDelayMilliseconds: 10_000 } });
+    try {
+        await dialStatus(dial, s => s.state === 'connected');
+        const [{ outgoing, incoming }] = wires;
+        outgoing.lose();
+        const backoff = await dialStatus(dial, s => s.state === 'backoff');
+        assert.equal(backoff.lastFailure, 'connection lost');
+        await incoming.disconnect();
+        dial.retryNow();
+        await dialStatus(dial, s => s.state === 'connected');
+        assert.equal(wires.length, 2);
+    } finally {
+        await deadline(dial.close());
+        await Promise.all(wires.flatMap(({ outgoing, incoming }) => [outgoing.disconnect(), incoming.disconnect()]));
+    }
+});
+
+test('a frame that arrived before onDisconnect is still read', async t => {
+    const a = node(t), b = node(t);
+    let opens = 0;
+    const dial = a.dial({ async connect() {
+        opens++;
+        const { port1, port2 } = new MessageChannel();
+        const inner = wasm.makeMessagePortTransport(port1);
+        // The responder answers a challenge for another service with a rejection.
+        b.acceptTransport(wasm.makeMessagePortTransport(port2), { serviceName: 'other' }).catch(() => {});
+        const listeners = new Set(), readers = [];
+        let lost = false, held;
+        // Report loss first, then hand over the frame that was already queued.
+        inner.recvBytes().then(frame => {
+            lost = true;
+            for (const listener of listeners) listener();
+            listeners.clear();
+            const reader = readers.shift();
+            if (reader) reader(frame); else held = frame;
+        }, () => {});
+        return {
+            sendBytes: bytes => inner.sendBytes(bytes),
+            recvBytes() {
+                if (held) { const frame = held; held = undefined; return Promise.resolve(frame); }
+                return new Promise(resolve => { if (!lost) readers.push(resolve); });
+            },
+            disconnect: () => inner.disconnect(),
+            onDisconnect(listener) { if (lost) listener(); else listeners.add(listener); },
+        };
+    } }, { audience: { serviceName: 'drain' }, retry: { initialDelayMilliseconds: 10_000, maxDelayMilliseconds: 10_000 } });
+    const closed = await dialStatus(dial, s => s.state !== 'connecting');
+    assert.equal(closed.state, 'closed', JSON.stringify(closed));
+    assert.equal(closed.lastFailure, 'handshake rejected: InvalidAudience');
+    assert.equal(opens, 1);
+});

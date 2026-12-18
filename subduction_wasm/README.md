@@ -77,8 +77,11 @@ abandon transport cleanup. A custom transport must finish disconnecting.
 If you already have an open transport, use `connectTransport()` or
 `acceptTransport()` instead.
 
-Return a new transport from each `connect` call; returning one the node
-already holds closes the dial.
+The node notices a dead wire when `recvBytes()` rejects or when the transport
+calls the node's `onDisconnect` listener, so a custom transport must do at least
+one. `onDisconnect` adds a listener: keep every listener, call each once, and
+call one added after the loss right away. Return a new transport from each
+`connect` call; returning one the node already holds closes the dial.
 
 A discovery dial (`audience: { serviceName }`) pins the first peer it
 authenticates. If the service later presents a different key, the dial closes

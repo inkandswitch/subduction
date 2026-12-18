@@ -18,7 +18,7 @@ use subduction_http_longpoll::{
     client::HttpLongPollClient, session::SessionId, transport::HttpLongPollTransport,
 };
 use thiserror::Error;
-use wasm_bindgen::{closure::Closure, prelude::*};
+use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
 /// Timeout backed by the host's setTimeout, also usable outside browsers.
@@ -51,6 +51,7 @@ impl Timeout<Local> for JsTimeout {
         .boxed_local()
     }
 }
+
 #[wasm_bindgen(inline_js = r#"
 // Capture the clock at module load; connection removal reads it under the
 // core registry lock and must not look up an application callback there.
@@ -63,6 +64,7 @@ export function monotonicMilliseconds() {
     if (Number.isFinite(elapsed) && elapsed > last) last = elapsed;
     return last;
 }
+
 "#)]
 extern "C" {
     #[wasm_bindgen(js_name = monotonicMilliseconds)]
@@ -158,17 +160,14 @@ impl WasmHttpLongPoll {
     /// Propagates disconnect failures.
     pub async fn disconnect(&self) -> Result<(), WasmHttpLongPollError> {
         Transport::<Local>::disconnect(&self.inner).await?;
-        self.on_disconnect.take_and_fire();
+        self.on_disconnect.fire();
         Ok(())
     }
-    /// Install the disconnect observer.
+
+    /// Add a listener for this transport's disconnect. Each listener fires once.
     #[wasm_bindgen(js_name = onDisconnect)]
     pub fn on_disconnect(&self, callback: js_sys::Function) {
-        self.on_disconnect.set(Closure::<dyn Fn()>::new(move || {
-            if let Err(e) = callback.call0(&JsValue::NULL) {
-                tracing::error!("onDisconnect callback threw: {e:?}");
-            }
-        }));
+        self.on_disconnect.add(callback);
     }
 }
 fn make_client(url: &str) -> HttpLongPollClient<FetchHttpClient> {

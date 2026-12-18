@@ -84,7 +84,7 @@ impl WasmWebSocket {
         let close_callback = on_disconnect.clone();
         let onclose = Closure::<dyn FnMut(_)>::new(move |_event: Event| {
             close_writer.close();
-            close_callback.take_and_fire();
+            close_callback.fire();
         });
         ws.set_binary_type(BinaryType::Arraybuffer);
         ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
@@ -164,14 +164,11 @@ impl WasmWebSocket {
     pub async fn wasm_disconnect(&self) {
         let _ = Transport::<Local>::disconnect(self).await;
     }
-    /// Install the runtime's disconnect observer.
+
+    /// Add a listener for this transport's disconnect. Each listener fires once.
     #[wasm_bindgen(js_name = onDisconnect)]
     pub fn on_disconnect(&self, callback: js_sys::Function) {
-        self.on_disconnect.set(Closure::<dyn Fn()>::new(move || {
-            if let Err(e) = callback.call0(&JsValue::NULL) {
-                tracing::error!("onDisconnect callback threw: {e:?}");
-            }
-        }));
+        self.on_disconnect.add(callback);
     }
 }
 impl PartialEq for WasmWebSocket {
@@ -210,7 +207,7 @@ impl Transport<Local> for WasmWebSocket {
             }
             self.inbound_closer.close();
             // Notify immediately, not on a later browser onclose event.
-            self.on_disconnect.take_and_fire();
+            self.on_disconnect.fire();
             Ok(())
         }
         .boxed_local()

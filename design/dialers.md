@@ -79,4 +79,6 @@ const handle = node.dial({ connect: signal => openTransport(url, signal) }, {
 
 The [binding](../subduction_wasm/src/dial.rs) aborts the signal if the pending open is cancelled or times out. If the promise still resolves with a transport after cancellation, the binding disconnects it instead of registering it. A transport the node already holds closes the dial. Callers with an already-open wire use `connectTransport()` or `acceptTransport()`.
 
+The node registers an `onDisconnect` listener on every transport it adopts and treats a call as loss of the link, so a transport whose pending `recvBytes()` never settles after the wire dies still triggers a redial. `onDisconnect` adds a listener: the built-in transports keep every listener, call each once, and call one added after the loss right away.
+
 `handle.status` exposes the current snapshot. `handle.subscribe(listener)` delivers it immediately and returns an unsubscribe function. After window expiry, for example, `state` can be `"backoff"` while `blocksLookupSettlement` is `false`. `retryNow()` shortens that backoff without reopening the window; `close()` returns a promise for dial cleanup. The [browser test](../subduction_wasm/e2e/dialer.spec.ts) verifies that after socket loss a nudge establishes a fresh authenticated link on the same dial.
