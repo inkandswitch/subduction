@@ -2,7 +2,6 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
-use subduction_core::{subduction::AddOptions, test_utils::commit_record};
 
 use future_form::Sendable;
 use sedimentree_core::{blob::BlobMeta, id::SedimentreeId, loose_commit::LooseCommit};
@@ -18,10 +17,10 @@ use subduction_core::{
     policy::open::OpenPolicy,
     remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
-    subduction::builder::SubductionBuilder,
+    subduction::{AddOptions, builder::SubductionBuilder},
     test_utils::{
-        ChannelConn, MockConn, TestNode, attach_mock, dial, make_blob, make_head, make_signer,
-        spawn_channel_node, spawn_mock_node, subscribe_request, wait_until,
+        ChannelConn, MockConn, TestNode, attach_mock, commit_record, dial, make_blob, make_head,
+        make_signer, spawn_channel_node, spawn_mock_node, subscribe_request, wait_until,
     },
     timeout::call::CallTimeout,
 };

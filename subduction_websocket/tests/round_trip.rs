@@ -6,10 +6,6 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
-use subduction_core::{
-    subduction::{AddOptions, WriteSync},
-    test_utils::commit_record,
-};
 use testresult::TestResult;
 
 use future_form::Sendable;
@@ -25,7 +21,11 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder, listener_future::ListenerFuture},
+    subduction::{
+        AddOptions, Subduction, WriteSync, builder::SubductionBuilder,
+        listener_future::ListenerFuture,
+    },
+    test_utils::commit_record,
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };

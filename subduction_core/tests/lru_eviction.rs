@@ -10,7 +10,6 @@
 #![allow(clippy::expect_used, clippy::indexing_slicing)]
 
 use std::{collections::BTreeSet, sync::Arc};
-use subduction_core::{subduction::AddOptions, test_utils::commit_record};
 
 use future_form::Sendable;
 use sedimentree_core::{
@@ -23,7 +22,8 @@ use subduction_core::{
     minimized_tree_store::memory::MemoryMinimizedTreeStore,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{AddOptions, Subduction, builder::SubductionBuilder},
+    test_utils::commit_record,
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use testresult::TestResult;

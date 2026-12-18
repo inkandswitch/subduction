@@ -45,7 +45,6 @@
 )]
 
 use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
-use subduction_core::{subduction::AddOptions, test_utils::commit_record};
 
 use async_channel::{Receiver, Sender};
 use async_tungstenite::tokio::{accept_async, client_async, connect_async_with_config};
@@ -68,7 +67,8 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{AddOptions, Subduction, builder::SubductionBuilder},
+    test_utils::commit_record,
     timeout::call::CallTimeout,
     timestamp::TimestampSeconds,
 };

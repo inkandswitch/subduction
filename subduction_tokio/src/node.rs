@@ -403,10 +403,10 @@ impl NodeHandle {
     ///
     /// # Errors
     /// Returns lifecycle, blob-validation, or storage errors; partial writes may remain.
-    pub async fn add(
+    pub async fn add<B: Into<Batch>>(
         &self,
         id: SedimentreeId,
-        batch: impl Into<Batch>,
+        batch: B,
         options: AddOptions,
     ) -> Result<(), Error> {
         let batch = batch.into();

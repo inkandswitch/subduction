@@ -541,10 +541,10 @@ impl Node {
         crate::stored::wrap(self.core.load_and_watch(*id), self.runtime.clone(), signal)
     }
     /// Persist a local write without waiting for peers.
-    pub async fn add(
+    pub async fn add<B: Into<Batch>>(
         &self,
         id: SedimentreeId,
-        batch: impl Into<Batch>,
+        batch: B,
         options: AddOptions,
     ) -> Result<(), JsValue> {
         self.runtime

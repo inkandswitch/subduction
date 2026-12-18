@@ -381,11 +381,17 @@ async fn main() -> Result<()> {
             .add(sed_id, batch, AddOptions::default())
             .await
             .map_err(|e| eyre!("upload failed: {e}"))?;
-        subduction
+        let (synced, _, errors) = subduction
             .sync_with_peer(&server_peer_id, sed_id, true, CallTimeout::Uncapped)
             .await
-            .map(|_| ())
-            .map_err(|e| eyre!("sync failed: {e}"))
+            .map_err(|e| eyre!("sync failed: {e}"))?;
+        match (synced, errors.first()) {
+            (true, _) => Ok(()),
+            (false, Some((_, error))) => Err(eyre!("sync failed: {error}")),
+            (false, None) => Err(eyre!(
+                "sync failed: no connection to the server, or it refused the document"
+            )),
+        }
     })
     .await
     .map_err(|_| eyre!("sync timed out after {}s", args.timeout))??;

@@ -18,10 +18,6 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
-use subduction_core::{
-    subduction::{AddOptions, WriteSync},
-    test_utils::commit_record,
-};
 
 use future_form::Sendable;
 use rand::Rng;
@@ -37,7 +33,8 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{AddOptions, Subduction, WriteSync, builder::SubductionBuilder},
+    test_utils::commit_record,
     timeout::call::CallTimeout,
     timestamp::TimestampSeconds,
     transport::message::MessageTransport,

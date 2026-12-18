@@ -10,10 +10,6 @@
 
 use core::{convert::Infallible, fmt};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
-use subduction_core::{
-    subduction::{AddOptions, WriteSync},
-    test_utils::{commit_record, fragment_record},
-};
 
 use future_form::Sendable;
 use futures::{FutureExt, future::BoxFuture};
@@ -32,7 +28,8 @@ use subduction_core::{
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, open::OpenPolicy, storage::StoragePolicy},
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{AddOptions, Subduction, WriteSync, builder::SubductionBuilder},
+    test_utils::{commit_record, fragment_record},
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };

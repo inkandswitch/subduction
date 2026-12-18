@@ -6,10 +6,6 @@
 #![allow(clippy::expect_used, clippy::indexing_slicing)]
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
-use subduction_core::{
-    subduction::{AddOptions, WriteSync},
-    test_utils::commit_record,
-};
 
 use core::convert::Infallible;
 use future_form::Sendable;
@@ -41,7 +37,8 @@ use subduction_core::{
     policy::{connection::ConnectionPolicy, open::OpenPolicy, storage::StoragePolicy},
     remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{AddOptions, Subduction, WriteSync, builder::SubductionBuilder},
+    test_utils::commit_record,
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };

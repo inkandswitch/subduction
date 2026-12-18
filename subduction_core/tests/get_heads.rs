@@ -13,10 +13,6 @@
 #![allow(clippy::expect_used)]
 
 use std::{collections::BTreeSet, sync::Arc};
-use subduction_core::{
-    subduction::AddOptions,
-    test_utils::{commit_record, fragment_record},
-};
 
 use future_form::Sendable;
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
@@ -35,8 +31,11 @@ use subduction_core::{
     handler::sync::SyncHandler,
     policy::open::OpenPolicy,
     storage::traits::Storage,
-    subduction::{Subduction, builder::SubductionBuilder},
-    test_utils::probe_storage::{ProbeError, ProbeStorage},
+    subduction::{AddOptions, Subduction, builder::SubductionBuilder},
+    test_utils::{
+        commit_record, fragment_record,
+        probe_storage::{ProbeError, ProbeStorage},
+    },
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use testresult::TestResult;

@@ -11,7 +11,6 @@ use std::{
     },
     vec::Vec,
 };
-use subduction_core::{subduction::AddOptions, test_utils::commit_record};
 
 use future_form::Sendable;
 use futures::{FutureExt, future::BoxFuture};
@@ -36,7 +35,8 @@ use subduction_core::{
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
     storage::memory::MemoryStorage,
-    subduction::builder::SubductionBuilder,
+    subduction::{AddOptions, builder::SubductionBuilder},
+    test_utils::commit_record,
     timeout::call::CallTimeout,
 };
 use subduction_crypto::verified_author::VerifiedAuthor;

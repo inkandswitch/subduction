@@ -98,7 +98,6 @@ use crate::{
         fetcher::Fetcher,
         mutation::{MutationError, Request, SpawnWorker, Submission},
         powerbox::StoragePowerbox,
-        putter::Putter,
         state::{StorageState, cache::Resident},
         traits::Storage,
     },
@@ -1117,9 +1116,10 @@ where
     /// Persist local records. A built record paired with its blob converts
     /// to a one-record batch. An empty batch is a no-op.
     ///
-    /// [`WriteSync::Forward`] schedules a best-effort push to existing
-    /// subscribers after persistence, without waiting for authorization or
-    /// delivery. Use explicit sync to reconcile with peers that are not
+    /// [`WriteSync::Forward`] pushes to existing authorized subscribers after
+    /// persistence. The push is stamped before `add` returns, so a later write
+    /// always carries a higher counter, but delivery is best effort and not
+    /// awaited. Use explicit sync to reconcile with peers that are not
     /// subscribed or when a per-peer result is needed. A forwarded commit whose
     /// parent was written with [`WriteSync::LocalOnly`] reaches subscribers
     /// without that parent until an explicit sync. Use [`Self::commit_depth`]
@@ -1128,17 +1128,12 @@ where
     /// # Errors
     /// Returns an input or storage error. Nontransactional storage can
     /// persist some items before reporting an error.
-    #[allow(clippy::type_complexity)]
-    pub async fn add(
-        self: &Arc<Self>,
+    pub async fn add<B: Into<Batch>>(
+        &self,
         id: SedimentreeId,
-        batch: impl Into<Batch>,
+        batch: B,
         options: AddOptions,
-    ) -> Result<(), AddError<E::StorageError>>
-    where
-        'a: 'static,
-        Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
-    {
+    ) -> Result<(), AddError<E::StorageError>> {
         let batch = batch.into();
         if batch.is_empty() {
             return Ok(());
@@ -1161,42 +1156,27 @@ where
                 blob,
             )?);
         }
-        let push = (options.sync == WriteSync::Forward).then(|| {
-            (
-                commits
-                    .iter()
-                    .map(|item| (item.signed().clone(), item.blob().clone()))
-                    .collect(),
-                fragments
-                    .iter()
-                    .map(|item| (item.signed().clone(), item.blob().clone()))
-                    .collect(),
-            )
+        let push = (options.sync == WriteSync::Forward).then(|| ingest::Ingested {
+            commits: commits
+                .iter()
+                .map(|item| (item.signed().clone(), item.blob().clone()))
+                .collect(),
+            fragments: fragments
+                .iter()
+                .map(|item| (item.signed().clone(), item.blob().clone()))
+                .collect(),
+            stored_content: true,
         });
-        let putter = self.storage.local_putter(id);
-        match (commits.len(), fragments.len()) {
-            (1, 0) => {
-                if let Some(item) = commits.pop() {
-                    self.insert_commit_locally(&putter, item).await?;
-                }
-            }
-            (0, 1) => {
-                if let Some(item) = fragments.pop() {
-                    self.insert_fragment_locally(&putter, item).await?;
-                }
-            }
-            _ => {
-                putter.save_batch(commits, fragments).await?;
-            }
-        }
+        self.storage
+            .local_putter(id)
+            .save_batch(commits, fragments)
+            .await?;
         self.minimize_tree(id).await;
-        if let Some((commits, fragments)) = push {
-            self.spawner.spawn(Async::push_local_write(
-                self.clone(),
-                id,
-                commits,
-                fragments,
-            ));
+        // Read the heads and stamp the counters before returning, so a later
+        // write cannot stamp a higher counter first. Only the sends are spawned.
+        if let Some(records) = push {
+            self.push_to_subscribers(id, &self.peer_id(), &records)
+                .await;
         }
         Ok(())
     }
@@ -2097,40 +2077,6 @@ where
         })
     }
 
-    /// Insert a commit locally, persisting to storage before updating in-memory state.
-    ///
-    /// Storage writes happen first for cancel safety: if the future is
-    /// dropped between the storage write and the in-memory update,
-    /// [`hydrate`](Self::hydrate) will rebuild correctly from storage.
-    /// Content-addressed storage makes the writes idempotent, so
-    /// duplicates are harmless (just a redundant I/O round-trip).
-    ///
-    /// # Errors
-    ///
-    /// Returns a storage error if persistence fails.
-    async fn insert_commit_locally(
-        &self,
-        putter: &Putter<Async, E::Storage>,
-        verified_meta: VerifiedMeta<LooseCommit>,
-    ) -> Result<bool, MutationError<E::StorageError>> {
-        ingest::insert_commit_locally(&self.minimized_tree_store, putter, verified_meta).await
-    }
-
-    /// Insert a fragment locally, persisting to storage before updating in-memory state.
-    ///
-    /// See [`insert_commit_locally`](Self::insert_commit_locally) for cancel safety rationale.
-    ///
-    /// # Errors
-    ///
-    /// Returns a storage error if persistence fails.
-    async fn insert_fragment_locally(
-        &self,
-        putter: &Putter<Async, E::Storage>,
-        verified_meta: VerifiedMeta<Fragment>,
-    ) -> Result<bool, MutationError<E::StorageError>> {
-        ingest::insert_fragment_locally(&self.minimized_tree_store, putter, verified_meta).await
-    }
-
     /// Re-minimize a sedimentree in the minimized tree store.
     ///
     /// Prunes dominated fragments and loose commits covered by fragments,
@@ -3012,17 +2958,6 @@ pub trait NodeTasks<
     + Sized where
     Hdl::HandlerError: Into<ListenError<Self, E::Storage, Conn, WireMsg>>,
 {
-    /// Push a persisted batch without keeping the writer waiting.
-    #[allow(clippy::type_complexity)]
-    fn push_local_write(
-        node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
-        id: SedimentreeId,
-        commits: Vec<(Signed<LooseCommit>, Blob)>,
-        fragments: Vec<(Signed<Fragment>, Blob)>,
-    ) -> Self::Future<'static, ()>
-    where
-        'a: 'static;
-
     /// Register the watch before scheduling its coordinator.
     #[allow(clippy::type_complexity)]
     fn start_watch(
@@ -3130,26 +3065,6 @@ where
     Hdl::HandlerError: Into<ListenError<Async, E::Storage, Conn, WireMsg>>,
     WireMsg: Encode + Decode + Clone + Send + Debug + From<SyncMessage> + 'static,
 {
-    fn push_local_write(
-        node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
-        id: SedimentreeId,
-        commits: Vec<(Signed<LooseCommit>, Blob)>,
-        fragments: Vec<(Signed<Fragment>, Blob)>,
-    ) -> Self::Future<'static, ()>
-    where
-        'a: 'static,
-    {
-        Async::from_future(async move {
-            let records = ingest::Ingested {
-                commits,
-                fragments,
-                stored_content: true,
-            };
-            node.push_to_subscribers(id, &node.peer_id(), &records)
-                .await;
-        })
-    }
-
     #[allow(clippy::type_complexity)]
     fn start_watch(
         node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
@@ -3659,6 +3574,9 @@ mod tests {
         let (_, parents, blob) = make_commit_parts();
         let commit = commit_record(id, CommitId::new([0xC0; 32]), parents, blob);
         subduction.add(id, commit, AddOptions::default()).await?;
+        // A write merges only into a resident tree; read once so the fragment
+        // below is merged in memory rather than left for the next hydration.
+        subduction.get_heads(id).await?;
 
         let (head, boundary, checkpoints, blob) = make_fragment_parts();
         let fragment = fragment_record(id, head, boundary, &checkpoints, blob);

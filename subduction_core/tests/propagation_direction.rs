@@ -21,10 +21,6 @@ use std::{
     },
     time::Duration,
 };
-use subduction_core::{
-    subduction::AddOptions,
-    test_utils::{commit_record, fragment_record},
-};
 
 use future_form::Sendable;
 use sedimentree_core::{blob::BlobMeta, id::SedimentreeId, loose_commit::LooseCommit};
@@ -36,9 +32,10 @@ use subduction_core::{
     },
     peer::id::PeerId,
     remote_heads::RemoteHeads,
+    subduction::AddOptions,
     test_utils::{
-        ChannelConn, TestNode, attach_mock, dial, make_blob, make_head, make_signer,
-        spawn_channel_node, spawn_mock_node, subscribe_request, wait_until,
+        ChannelConn, TestNode, attach_mock, commit_record, dial, fragment_record, make_blob,
+        make_head, make_signer, spawn_channel_node, spawn_mock_node, subscribe_request, wait_until,
     },
     timeout::call::CallTimeout,
 };

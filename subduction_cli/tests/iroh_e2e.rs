@@ -27,7 +27,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use subduction_core::test_utils::commit_record;
 
 use future_form::Sendable;
 use sedimentree_core::{
@@ -40,6 +39,7 @@ use subduction_core::{
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
     subduction::{Subduction, builder::SubductionBuilder},
+    test_utils::commit_record,
     timeout::call::CallTimeout,
     timestamp::TimestampSeconds,
     transport::message::MessageTransport,

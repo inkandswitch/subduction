@@ -1,6 +1,6 @@
 //! Inputs and completion errors for local record writes.
 
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, vec, vec::Vec};
 use sedimentree_core::{
     blob::{Blob, BlobMeta},
     fragment::Fragment,
@@ -45,8 +45,7 @@ impl Batch {
     /// # Errors
     /// Returns [`MissingBlob`] if a record has no matching blob.
     pub fn from_tree(tree: &Sedimentree, blobs: Vec<Blob>) -> Result<Self, MissingBlob> {
-        let blobs: alloc::collections::BTreeMap<_, _> =
-            blobs.into_iter().map(|blob| (blob.meta(), blob)).collect();
+        let blobs: BTreeMap<_, _> = blobs.into_iter().map(|blob| (blob.meta(), blob)).collect();
         let commits = tree
             .loose_commits()
             .map(|commit| {
@@ -75,13 +74,13 @@ impl Batch {
 
 impl From<(LooseCommit, Blob)> for Batch {
     fn from(commit: (LooseCommit, Blob)) -> Self {
-        Self::new(alloc::vec![commit], Vec::new())
+        Self::new(vec![commit], Vec::new())
     }
 }
 
 impl From<(Fragment, Blob)> for Batch {
     fn from(fragment: (Fragment, Blob)) -> Self {
-        Self::new(Vec::new(), alloc::vec![fragment])
+        Self::new(Vec::new(), vec![fragment])
     }
 }
 
@@ -97,30 +96,11 @@ impl From<Vec<(Fragment, Blob)>> for Batch {
     }
 }
 
-/// A tree record references a blob not supplied to [`Batch::from_tree`].
-#[derive(Debug, Clone, Copy, thiserror::Error)]
-#[error("no matching blob for {0:?}")]
-pub struct MissingBlob(pub BlobMeta);
-
 /// Options for a local write.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct AddOptions {
-    /// Whether to schedule background forwarding after persistence.
+    /// Whether to push to existing subscribers after persistence.
     pub sync: WriteSync,
-}
-
-/// Why a local write could not be acknowledged.
-#[derive(Debug, thiserror::Error)]
-pub enum AddError<E> {
-    /// At least one record belongs to a tree other than the target.
-    #[error("record belongs to a different sedimentree")]
-    WrongTree,
-    /// A blob does not agree with its metadata.
-    #[error(transparent)]
-    BlobMismatch(#[from] subduction_crypto::verified_meta::BlobMismatch),
-    /// Persistence failed or was interrupted.
-    #[error(transparent)]
-    Mutation(#[from] MutationError<E>),
 }
 
 /// Network work to start after a local write.
@@ -129,7 +109,37 @@ pub enum WriteSync {
     /// Persist without initiating network work.
     #[default]
     LocalOnly,
-    /// Schedule a best-effort push to existing authorized subscribers.
-    /// This does not start a sync round or wait for peer delivery.
+
+    /// Push to existing authorized subscribers. This does not start a sync
+    /// round or wait for peer delivery.
     Forward,
+}
+
+/// A tree record references a blob not supplied to [`Batch::from_tree`].
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("no matching blob for {0:?}")]
+pub struct MissingBlob(BlobMeta);
+
+impl MissingBlob {
+    /// The metadata of the blob that was not supplied.
+    #[must_use]
+    pub const fn meta(&self) -> BlobMeta {
+        self.0
+    }
+}
+
+/// Why a local write could not be acknowledged.
+#[derive(Debug, thiserror::Error)]
+pub enum AddError<E> {
+    /// At least one record belongs to a tree other than the target.
+    #[error("record belongs to a different sedimentree")]
+    WrongTree,
+
+    /// A blob does not agree with its metadata.
+    #[error(transparent)]
+    BlobMismatch(#[from] subduction_crypto::verified_meta::BlobMismatch),
+
+    /// Persistence failed or was interrupted.
+    #[error(transparent)]
+    Mutation(#[from] MutationError<E>),
 }

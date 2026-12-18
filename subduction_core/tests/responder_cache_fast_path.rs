@@ -22,7 +22,6 @@ use std::{
     },
     time::Duration,
 };
-use subduction_core::{subduction::AddOptions, test_utils::commit_record};
 
 use alloc::vec::Vec;
 use future_form::Sendable;
@@ -43,7 +42,8 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::{memory::MemoryStorage, traits::Storage},
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{AddOptions, Subduction, builder::SubductionBuilder},
+    test_utils::commit_record,
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -583,6 +583,8 @@ async fn cache_ahead_of_storage_omits_phantom_items() -> TestResult {
         )
         .await?;
     }
+    // Writes merge only into a resident tree; read once to make it resident.
+    bob.get_heads(sed_id).await?;
 
     // Delete the phantom from *storage only* (the Storage trait bypasses
     // the node entirely), leaving the resident tree claiming it.
@@ -674,6 +676,8 @@ async fn moderate_diff_on_large_tree_stays_on_point_reads() -> TestResult {
                 .await?;
         }
     }
+    // Writes merge only into a resident tree; read once to make it resident.
+    bob.get_heads(sed_id).await?;
 
     connect_pair(&alice, &alice_signer, &bob, &bob_signer).await?;
     tokio::time::sleep(Duration::from_millis(10)).await;

@@ -16,7 +16,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use subduction_core::{subduction::AddOptions, test_utils::commit_record};
 
 use future_form::Sendable;
 use sedimentree_core::{
@@ -36,8 +35,8 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder, upstream_peers},
-    test_utils::subscribe_request,
+    subduction::{AddOptions, Subduction, builder::SubductionBuilder, upstream_peers},
+    test_utils::{commit_record, subscribe_request},
 };
 use subduction_crypto::{signed::Signed, signer::memory::MemorySigner};
 

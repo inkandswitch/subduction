@@ -12,12 +12,12 @@
 //! ```
 
 use std::{collections::BTreeSet, time::Duration};
-use subduction_core::{subduction::AddOptions, test_utils::commit_record};
 
 use sedimentree_core::id::SedimentreeId;
 use subduction_core::{
     connection::test_utils::TokioTimeout,
-    test_utils::{dial_pausable, make_blob, make_head, spawn_node},
+    subduction::AddOptions,
+    test_utils::{commit_record, dial_pausable, make_blob, make_head, spawn_node},
     timeout::call::CallTimeout,
 };
 use testresult::TestResult;

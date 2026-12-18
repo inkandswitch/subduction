@@ -250,12 +250,14 @@ async fn fingerprint_summary_excludes_dominated_fragments() -> TestResult {
         )
         .await?;
 
-    // Get the in-memory tree and compute fingerprint summary
+    // Writes merge only into a resident tree, so read once to hydrate it,
+    // then compute the fingerprint summary from the in-memory tree.
+    subduction.get_heads(sed_id).await?;
     let tree = subduction
         .minimized_tree_store()
         .get_cloned(sed_id)
         .await
-        .expect("sedimentree should exist");
+        .ok_or("sedimentree should exist")?;
 
     let seed = FingerprintSeed::new(42, 99);
     let summary = tree.fingerprint_summarize(&seed);
