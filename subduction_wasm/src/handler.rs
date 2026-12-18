@@ -260,7 +260,11 @@ impl Handler<Local, WasmConn> for WasmComposedHandler {
         })
     }
 
-    fn on_connection_ready(&self, peer: PeerId) -> Option<LocalBoxFuture<'_, ()>> {
+    fn on_connection_ready<'a>(
+        &'a self,
+        conn: &'a Authenticated<WasmConn, Local>,
+    ) -> Option<LocalBoxFuture<'a, ()>> {
+        let peer = conn.peer_id();
         Some(Box::pin(async move {
             self.ephemeral.subscribe_peer(peer).await;
             if let Some(keyhive) = &self.keyhive.builtin

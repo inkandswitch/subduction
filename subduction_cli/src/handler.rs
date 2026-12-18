@@ -231,6 +231,13 @@ impl Handler<Sendable, CliConn> for CliHandler {
         })
     }
 
+    fn on_connection_ready<'a>(
+        &'a self,
+        conn: &'a Authenticated<CliConn, Sendable>,
+    ) -> Option<BoxFuture<'a, ()>> {
+        Handler::<Sendable, CliConn>::on_connection_ready(&self.keyhive, conn)
+    }
+
     fn on_peer_disconnect(&self, peer: PeerId) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             self.core.disconnect_core(peer).await;
