@@ -12,6 +12,9 @@ use async_lock::Mutex;
 use core::hash::{Hash, Hasher};
 use sedimentree_core::collections::Map;
 use siphasher::sip::SipHasher24;
+use subduction_crypto::entropy::Entropy;
+#[cfg(feature = "getrandom")]
+use subduction_crypto::entropy::OsEntropy;
 
 /// A sharded concurrent map with `N` independent shards.
 ///
@@ -57,10 +60,16 @@ impl<K: Hash + Ord, V, const N: usize> ShardedMap<K, V, N> {
     #[cfg(feature = "getrandom")]
     #[must_use]
     pub fn new() -> Self {
-        use subduction_crypto::entropy::{Entropy, OsEntropy};
+        Self::from_entropy(&OsEntropy)
+    }
+
+    /// Creates a new empty [`ShardedMap`] whose `SipHash` keys come from
+    /// `entropy`.
+    #[must_use]
+    pub fn from_entropy<E: Entropy>(entropy: &E) -> Self {
         Self::with_key(
-            u64::from_le_bytes(OsEntropy.bytes()),
-            u64::from_le_bytes(OsEntropy.bytes()),
+            u64::from_le_bytes(entropy.bytes()),
+            u64::from_le_bytes(entropy.bytes()),
         )
     }
 

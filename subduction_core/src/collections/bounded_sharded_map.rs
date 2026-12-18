@@ -41,6 +41,9 @@ use core::{
 
 use async_lock::MutexGuardArc;
 use sedimentree_core::collections::Map;
+use subduction_crypto::entropy::Entropy;
+#[cfg(feature = "getrandom")]
+use subduction_crypto::entropy::OsEntropy;
 
 use crate::collections::sharded_map::ShardedMap;
 
@@ -84,8 +87,14 @@ impl<K: Hash + Ord, V, const N: usize> BoundedShardedMap<K, V, N> {
     #[cfg(feature = "getrandom")]
     #[must_use]
     pub fn new() -> Self {
+        Self::from_entropy(&OsEntropy)
+    }
+
+    /// Create a new, unbounded map whose `SipHash` keys come from `entropy`.
+    #[must_use]
+    pub fn from_entropy<E: Entropy>(entropy: &E) -> Self {
         Self {
-            inner: ShardedMap::new(),
+            inner: ShardedMap::from_entropy(entropy),
             tick: AtomicU64::new(0),
             per_shard_capacity: None,
         }
@@ -102,9 +111,8 @@ impl<K: Hash + Ord, V, const N: usize> BoundedShardedMap<K, V, N> {
         }
     }
 
-    /// Returns the `SipHash` keys used for shard selection.
-    #[must_use]
-    pub const fn sip_keys(&self) -> (u64, u64) {
+    #[cfg(test)]
+    pub(crate) const fn sip_keys(&self) -> (u64, u64) {
         self.inner.sip_keys()
     }
 

@@ -9,6 +9,8 @@ use sedimentree_core::{
     sedimentree::{Sedimentree, minimized::MinimizedSedimentree},
 };
 use subduction_crypto::entropy::Entropy;
+#[cfg(feature = "getrandom")]
+use subduction_crypto::entropy::OsEntropy;
 
 use super::{Lookup, MinimizedTreeStore, Populate};
 use crate::collections::bounded_sharded_map::{BoundedShardedMap, Checkout};
@@ -42,7 +44,7 @@ impl<const SHARDS: usize> MemoryMinimizedTreeStore<SHARDS> {
     #[cfg(feature = "getrandom")]
     #[must_use]
     pub fn new() -> Self {
-        Self::from_map(BoundedShardedMap::new())
+        Self::from_entropy(&OsEntropy)
     }
 
     /// An empty store holding about `max_trees` trees, evicting the
@@ -57,16 +59,13 @@ impl<const SHARDS: usize> MemoryMinimizedTreeStore<SHARDS> {
     #[cfg(feature = "getrandom")]
     #[must_use]
     pub fn with_capacity(max_trees: usize) -> Self {
-        Self::from_map(BoundedShardedMap::new().with_capacity(max_trees))
+        Self::from_map(BoundedShardedMap::from_entropy(&OsEntropy).with_capacity(max_trees))
     }
 
     /// An empty, unbounded store whose shard key comes from `entropy`.
     #[must_use]
     pub fn from_entropy<E: Entropy>(entropy: &E) -> Self {
-        Self::from_map(BoundedShardedMap::with_key(
-            u64::from_le_bytes(entropy.bytes()),
-            u64::from_le_bytes(entropy.bytes()),
-        ))
+        Self::from_map(BoundedShardedMap::from_entropy(entropy))
     }
 
     /// Wrap an existing map, for example one built with a fixed shard key.
