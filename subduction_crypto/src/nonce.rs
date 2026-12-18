@@ -1,16 +1,15 @@
 //! Random nonce for challenge uniqueness.
 
-use crate::entropy::EntropySource;
-#[cfg(feature = "getrandom")]
-use crate::entropy::OsEntropySource;
+use crate::entropy::{EntropySource, FromEntropy};
 
 /// A random nonce for challenge uniqueness.
 ///
 /// 128 bits provides sufficient collision resistance for replay protection
 /// within a ~5 minute window, especially when combined with timestamps.
 ///
-/// Draw one with [`from_entropy`](Self::from_entropy).
-/// `random`, from the platform's RNG, needs the `getrandom` feature.
+/// Draw one from a source with [`FromEntropy::from_entropy`]. `Nonce::random()`,
+/// from the platform's RNG, comes from `Random` and
+/// needs the `getrandom` feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[cfg_attr(feature = "bolero", derive(bolero::generator::TypeGenerator))]
@@ -18,25 +17,6 @@ use crate::entropy::OsEntropySource;
 pub struct Nonce([u8; 16]);
 
 impl Nonce {
-    /// A nonce drawn from `entropy`.
-    ///
-    /// This is the recommended constructor for production use.
-    #[must_use]
-    pub fn from_entropy<E: EntropySource>(entropy: &E) -> Self {
-        Self(entropy.bytes())
-    }
-
-    /// A nonce drawn from the platform's RNG ([`OsEntropySource`]).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the platform's random number generator is unavailable.
-    #[cfg(feature = "getrandom")]
-    #[must_use]
-    pub fn random() -> Self {
-        Self::from_entropy(&OsEntropySource)
-    }
-
     /// Create a nonce from a raw `u128` value.
     ///
     /// This is intended for testing and deserialization. Production code should
@@ -65,6 +45,15 @@ impl Nonce {
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 16] {
         &self.0
+    }
+}
+
+/// The recommended constructor for production use, drawing from the node's
+/// source. `Nonce::random()` (from `Random`) draws
+/// from the platform's RNG.
+impl FromEntropy for Nonce {
+    fn from_entropy<E: EntropySource>(source: &E) -> Self {
+        Self(source.bytes())
     }
 }
 

@@ -31,7 +31,7 @@ use subduction_core::{
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
-use subduction_crypto::{nonce::Nonce, signer::memory::MemorySigner};
+use subduction_crypto::{entropy::Random, nonce::Nonce, signer::memory::MemorySigner};
 use subduction_websocket::{
     DEFAULT_MAX_MESSAGE_SIZE,
     tokio::{

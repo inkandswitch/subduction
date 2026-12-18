@@ -196,7 +196,7 @@ mod tests {
     mod proptests {
         use super::*;
         use futures::executor::block_on;
-        use subduction_crypto::entropy::{EntropySource, OsEntropySource};
+        use subduction_crypto::entropy::{EntropySource, OsEntropySource, Random};
 
         const ITERATIONS: usize = 100;
 

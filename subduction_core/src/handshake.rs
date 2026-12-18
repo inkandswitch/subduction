@@ -1545,7 +1545,7 @@ mod tests {
         use super::*;
         use future_form::Sendable;
         use futures::FutureExt;
-        use subduction_crypto::signer::memory::MemorySigner;
+        use subduction_crypto::{entropy::Random, signer::memory::MemorySigner};
         use testresult::TestResult;
 
         /// A paired in-memory handshake transport for testing.

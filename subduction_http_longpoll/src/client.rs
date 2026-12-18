@@ -499,6 +499,7 @@ mod poll_loop_tests {
     use std::sync::Arc;
 
     use future_form::Sendable;
+    use subduction_crypto::entropy::Random;
 
     use super::*;
     use crate::{http_client::HttpResponse, session::SessionId, transport::HttpLongPollTransport};

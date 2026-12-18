@@ -70,7 +70,11 @@ use subduction_core::{
     timestamp::TimestampSeconds,
     transport::message::MessageTransport,
 };
-use subduction_crypto::{entropy::EntropySource, nonce::Nonce, signed::Signed};
+use subduction_crypto::{
+    entropy::{EntropySource, FromEntropy},
+    nonce::Nonce,
+    signed::Signed,
+};
 use subduction_ephemeral::{
     config::EphemeralConfig,
     handler::EphemeralHandler,

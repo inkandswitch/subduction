@@ -23,7 +23,7 @@ use subduction_core::{
         message::{MessageRecvError, MessageTransport},
     },
 };
-use subduction_crypto::{nonce::Nonce, signer::Signer};
+use subduction_crypto::{entropy::Random, nonce::Nonce, signer::Signer};
 use tungstenite::{http::Uri, protocol::WebSocketConfig};
 
 /// Error type for client connection.

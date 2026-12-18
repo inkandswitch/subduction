@@ -30,7 +30,7 @@ use subduction_core::{
     timestamp::TimestampSeconds,
 };
 use subduction_crypto::{
-    entropy::{EntropySource, OsEntropySource},
+    entropy::{EntropySource, FromEntropy, OsEntropySource},
     signer::Signer,
 };
 

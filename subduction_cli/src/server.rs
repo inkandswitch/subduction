@@ -45,7 +45,7 @@ use subduction_core::{
     timestamp::TimestampSeconds,
     transport::message::MessageTransport,
 };
-use subduction_crypto::{nonce::Nonce, signer::memory::MemorySigner};
+use subduction_crypto::{entropy::FromEntropy, nonce::Nonce, signer::memory::MemorySigner};
 use subduction_http_longpoll::server::LongPollHandler;
 use subduction_redb_storage::RedbStorage;
 use subduction_websocket::{

@@ -7,11 +7,11 @@
 //! a test can replay a node from a seed, and a target without a `getrandom`
 //! backend, such as bare metal, can pass in its own hardware RNG.
 //!
-//! | Source                   | Use                                              |
-//! |--------------------------|--------------------------------------------------|
-//! | [`OsEntropySource`]            | The platform's RNG, with the `getrandom` feature |
-//! | `DeterministicEntropySource`   | Reproducible bytes from a seed (`test_utils`)    |
-//! | Your own type            | A hardware RNG, or any other secure source       |
+//! | Source                       | Use                                              |
+//! |------------------------------|--------------------------------------------------|
+//! | [`OsEntropySource`]          | The platform's RNG, with the `getrandom` feature |
+//! | `DeterministicEntropySource` | Reproducible bytes from a seed (`test_utils`)    |
+//! | Your own type                | A hardware RNG, or any other secure source       |
 //!
 //! ```
 //! # #[cfg(feature = "getrandom")] {
@@ -21,10 +21,30 @@
 //! assert_ne!(key, OsEntropySource.bytes::<16>());
 //! # }
 //! ```
+//!
+//! A type whose values are random, such as a nonce or a document id,
+//! implements [`FromEntropy`]. With the `getrandom` feature, every such type
+//! also gets `random()` from `Random`, drawing from the platform's RNG:
+//!
+//! ```
+//! use subduction_crypto::{
+//!     entropy::{DeterministicEntropySource, FromEntropy},
+//!     nonce::Nonce,
+//! };
+//!
+//! let source = DeterministicEntropySource::new([7; 32]);
+//! let nonce = Nonce::from_entropy(&source);
+//! # #[cfg(feature = "getrandom")] {
+//! use subduction_crypto::entropy::Random;
+//! assert_ne!(Nonce::random(), nonce);
+//! # }
+//! ```
 
 use alloc::{boxed::Box, sync::Arc};
 #[cfg(any(test, feature = "test_utils"))]
 use core::sync::atomic::{AtomicU64, Ordering};
+
+use sedimentree_core::id::SedimentreeId;
 
 /// A source of cryptographically secure random bytes.
 ///
@@ -103,6 +123,43 @@ impl EntropySource for OsEntropySource {
     #[allow(clippy::expect_used)]
     fn fill(&self, buf: &mut [u8]) {
         getrandom::getrandom(buf).expect("platform RNG unavailable");
+    }
+}
+
+/// A type whose values are random: built from bytes drawn from a source.
+///
+/// Implement it for values that must be unpredictable or unique, such as
+/// nonces and ids. `Random` then adds `random()`, from the platform's RNG.
+pub trait FromEntropy {
+    /// A value drawn from `source`.
+    #[must_use]
+    fn from_entropy<E: EntropySource>(source: &E) -> Self;
+}
+
+/// `random()` for every [`FromEntropy`] type, from the platform's RNG
+/// ([`OsEntropySource`]). Code that runs in a node should draw from the
+/// node's source with [`FromEntropy::from_entropy`] instead.
+#[cfg(feature = "getrandom")]
+pub trait Random: FromEntropy + Sized {
+    /// A value drawn from the platform's RNG.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the platform's random number generator is unavailable.
+    #[must_use]
+    fn random() -> Self {
+        Self::from_entropy(&OsEntropySource)
+    }
+}
+
+#[cfg(feature = "getrandom")]
+impl<T: FromEntropy> Random for T {}
+
+/// A fresh document id. Ids need to be unique rather than secret, but a
+/// random 32-byte id is unique without coordination.
+impl FromEntropy for SedimentreeId {
+    fn from_entropy<E: EntropySource>(source: &E) -> Self {
+        Self::new(source.bytes())
     }
 }
 
@@ -190,6 +247,21 @@ mod tests {
         assert_eq!(draw(&source), expected.bytes::<32>());
         assert_eq!(draw(Arc::new(source.clone())), expected.bytes::<32>());
         assert_eq!(draw(Box::new(source)), expected.bytes::<32>());
+    }
+
+    /// A `FromEntropy` value comes from the source it is given: the same seed
+    /// gives the same id, and the next draw a new one. `Random` draws fresh
+    /// values from the platform's RNG.
+    #[test]
+    fn from_entropy_draws_from_the_given_source() {
+        let (a, b) = (
+            DeterministicEntropySource::new([4; 32]),
+            DeterministicEntropySource::new([4; 32]),
+        );
+        let first = SedimentreeId::from_entropy(&a);
+        assert_eq!(first, SedimentreeId::from_entropy(&b));
+        assert_ne!(first, SedimentreeId::from_entropy(&a));
+        assert_ne!(SedimentreeId::random(), SedimentreeId::random());
     }
 
     /// Clones continue one stream: no block comes out twice.

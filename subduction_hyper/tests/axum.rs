@@ -28,7 +28,7 @@ use subduction_core::{
     timestamp::TimestampSeconds,
     transport::Transport,
 };
-use subduction_crypto::{nonce::Nonce, signer::memory::MemorySigner};
+use subduction_crypto::{entropy::Random, nonce::Nonce, signer::memory::MemorySigner};
 use subduction_hyper::{axum::TungsteniteUpgrade, upgrade::HyperIo};
 use subduction_websocket::{
     counted::InboundProgress,

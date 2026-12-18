@@ -46,7 +46,7 @@ use subduction_core::{
     timestamp::TimestampSeconds,
     transport::message::MessageTransport,
 };
-use subduction_crypto::{nonce::Nonce, signer::memory::MemorySigner};
+use subduction_crypto::{entropy::Random, nonce::Nonce, signer::memory::MemorySigner};
 use subduction_http_longpoll::{
     DEFAULT_MAX_BODY_SIZE, SESSION_ID_HEADER, client::HttpLongPollClient,
     http_client::reqwest_client::ReqwestHttpClient, server::LongPollHandler, session::SessionId,

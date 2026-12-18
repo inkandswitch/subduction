@@ -28,7 +28,7 @@ use subduction_core::{
     peer::id::PeerId,
     subduction::batch::{AddError, AddOptions, Batch, WriteSync},
 };
-use subduction_crypto::nonce::Nonce;
+use subduction_crypto::{entropy::FromEntropy, nonce::Nonce};
 use subduction_ephemeral::topic::Topic;
 use subduction_keyhive::SyncMode;
 use wasm_bindgen::prelude::*;

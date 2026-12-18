@@ -42,7 +42,7 @@ use subduction_core::{
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
-use subduction_crypto::{nonce::Nonce, signer::memory::MemorySigner};
+use subduction_crypto::{entropy::Random, nonce::Nonce, signer::memory::MemorySigner};
 use subduction_iroh::{DEFAULT_MAX_FRAME_SIZE, transport::IrohTransport};
 use subduction_websocket::timeout::FuturesTimerTimeout;
 use testresult::TestResult;

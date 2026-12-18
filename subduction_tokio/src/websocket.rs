@@ -5,7 +5,7 @@ use crate::{
 use futures::future::BoxFuture;
 use std::{future::IntoFuture, str::FromStr};
 use subduction_core::handshake::AuthenticateError;
-use subduction_crypto::nonce::Nonce;
+use subduction_crypto::{entropy::FromEntropy, nonce::Nonce};
 use subduction_websocket::{
     tokio::client::{ClientConnectError, TokioWebSocketClient},
     websocket::KeepAlive,

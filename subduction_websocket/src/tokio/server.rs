@@ -45,7 +45,7 @@ use subduction_core::{
     transport::message::MessageTransport,
 };
 use subduction_crypto::{
-    entropy::{EntropySource, OsEntropySource},
+    entropy::{EntropySource, FromEntropy, OsEntropySource},
     nonce::Nonce,
     signer::Signer,
 };

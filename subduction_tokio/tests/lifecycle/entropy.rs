@@ -1,4 +1,7 @@
-use subduction_crypto::{entropy::DeterministicEntropySource, nonce::Nonce};
+use subduction_crypto::{
+    entropy::{DeterministicEntropySource, FromEntropy},
+    nonce::Nonce,
+};
 
 use super::*;
 
