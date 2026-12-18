@@ -53,7 +53,9 @@ use crate::{
     },
     subduction::{
         error::{IoError, ListenError},
-        ingest, peers,
+        ingest,
+        links::LinkView,
+        peers,
     },
 };
 
@@ -89,7 +91,7 @@ pub struct SyncHandler<
     R: RemoteHeadsObserver = NoRemoteHeadsObserver,
 > {
     minimized_tree_store: E::MinimizedTreeStore,
-    connections: crate::subduction::links::LinkView<Conn, Async>,
+    connections: LinkView<Conn, Async>,
     subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>>,
     storage: StoragePowerbox<E::Storage, E::Policy, Async>,
     depth_metric: Metric,
@@ -157,7 +159,7 @@ impl<
     #[allow(clippy::type_complexity)]
     pub fn new(
         minimized_tree_store: E::MinimizedTreeStore,
-        connections: crate::subduction::links::LinkView<Conn, Async>,
+        connections: LinkView<Conn, Async>,
         subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>>,
         storage: StoragePowerbox<E::Storage, E::Policy, Async>,
         depth_metric: Metric,
@@ -192,7 +194,7 @@ impl<
     #[allow(clippy::type_complexity)]
     pub fn with_remote_heads_observer(
         minimized_tree_store: E::MinimizedTreeStore,
-        connections: crate::subduction::links::LinkView<Conn, Async>,
+        connections: LinkView<Conn, Async>,
         subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>>,
         storage: StoragePowerbox<E::Storage, E::Policy, Async>,
         depth_metric: Metric,
@@ -242,7 +244,7 @@ impl<
     ///
     /// [`EphemeralHandler`]: subduction_ephemeral::handler::EphemeralHandler
     #[allow(clippy::type_complexity)]
-    pub fn connections(&self) -> crate::subduction::links::LinkView<Conn, Async> {
+    pub fn connections(&self) -> LinkView<Conn, Async> {
         self.connections.clone()
     }
 

@@ -53,9 +53,9 @@ impl TokioWebSocketClient {
     /// # Errors
     ///
     /// Returns an error if the connection could not be established or handshake fails.
-    pub async fn new(
+    pub async fn new<S: Signer<Sendable>>(
         address: Uri,
-        signer: impl Signer<Sendable>,
+        signer: S,
         audience: Audience,
     ) -> Result<
         (
@@ -82,9 +82,9 @@ impl TokioWebSocketClient {
     /// # Errors
     ///
     /// Returns an error if the connection could not be established or handshake fails.
-    pub async fn with_max_message_size(
+    pub async fn with_max_message_size<S: Signer<Sendable>>(
         address: Uri,
-        signer: impl Signer<Sendable>,
+        signer: S,
         audience: Audience,
         max_message_size: usize,
     ) -> Result<
@@ -112,9 +112,9 @@ impl TokioWebSocketClient {
     /// # Errors
     ///
     /// Returns an error if the connection could not be established or handshake fails.
-    pub async fn with_keepalive(
+    pub async fn with_keepalive<S: Signer<Sendable>>(
         address: Uri,
-        signer: impl Signer<Sendable>,
+        signer: S,
         audience: Audience,
         keepalive: KeepAlive,
     ) -> Result<
@@ -141,9 +141,9 @@ impl TokioWebSocketClient {
     /// # Errors
     ///
     /// Returns an error if the connection could not be established or handshake fails.
-    pub async fn with_options(
+    pub async fn with_options<S: Signer<Sendable>>(
         address: Uri,
-        signer: impl Signer<Sendable>,
+        signer: S,
         audience: Audience,
         max_message_size: usize,
         keepalive: KeepAlive,

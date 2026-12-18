@@ -80,6 +80,7 @@ async fn state(dial: &DialHandle, state: DialState) -> TestResult<DialStatus> {
             assert_ne!(current.state, DialState::Closed);
             current = dial.changed(current.revision).await;
         }
+
         current
     })
     .await?)
@@ -155,6 +156,7 @@ async fn shutdown_rejects_new_dials_and_joins_admitted_supervisors() -> TestResu
         storage::memory::MemoryStorage, subduction::builder::SubductionBuilder,
         test_utils::make_signer,
     };
+
     let (node, _handler, listener, _manager) = SubductionBuilder::new()
         .signer(make_signer(15))
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))

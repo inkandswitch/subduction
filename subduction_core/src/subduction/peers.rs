@@ -27,7 +27,7 @@ use crate::{
     storage::{powerbox::StoragePowerbox, traits::Storage},
 };
 
-use super::ingest::Ingested;
+use super::{ingest::Ingested, links::LinkView};
 use sedimentree_core::codec::{decode::Decode, encode::Encode};
 
 /// Record that `peer_id` is subscribed to `sedimentree_id`.
@@ -69,7 +69,7 @@ pub(crate) async fn get_authorized_subscriber_conns<
 >(
     subscriptions: &Mutex<Map<SedimentreeId, Set<PeerId>>>,
     storage: &StoragePowerbox<Store, Auth, Async>,
-    connections: &super::links::LinkView<Conn, Async>,
+    connections: &LinkView<Conn, Async>,
     sedimentree_id: SedimentreeId,
     exclude_peer: &PeerId,
 ) -> Vec<Authenticated<Conn, Async>> {

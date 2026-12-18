@@ -14,6 +14,7 @@ use crate::{
     watch::{LoadError, PeerState, PeerSyncState, StoredItem, WatchEvent},
 };
 use alloc::{boxed::Box, vec::Vec};
+use event_listener::EventListener;
 use future_form::FutureForm;
 use futures::future::{Either, select};
 
@@ -139,13 +140,14 @@ const fn combine_status(a: PeerSyncState, b: PeerSyncState) -> PeerSyncState {
 /// removals cancel outstanding attempts, and a replacement gets a fresh round.
 /// Dropping this stream drops its listener and every in-flight round.
 #[allow(clippy::too_many_lines)]
-pub(super) fn connection_rounds<Conn, Key, Snapshot, SnapshotFuture, Sync, Round>(
-    listen: impl Fn() -> event_listener::EventListener + Clone,
+pub(super) fn connection_rounds<Conn, Key, Listen, Snapshot, SnapshotFuture, Sync, Round>(
+    listen: Listen,
     snapshot: Snapshot,
     sync: Sync,
 ) -> impl futures::Stream<Item = Result<Vec<PeerState>, LoadError>>
 where
     Key: Copy + Eq,
+    Listen: Fn() -> EventListener + Clone,
     Snapshot: Fn() -> SnapshotFuture,
     SnapshotFuture: core::future::Future<Output = Vec<(PeerId, Conn, Key)>>,
     Sync: Fn(Conn) -> Round,

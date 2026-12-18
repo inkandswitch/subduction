@@ -227,7 +227,7 @@ impl Runtime {
         }
     }
     /// Starts shutdown synchronously; the supervisor outlives every waiter.
-    pub(crate) fn close(&self, shutdown: impl FnOnce(), timeout: Duration) {
+    pub(crate) fn close<S: FnOnce()>(&self, shutdown: S, timeout: Duration) {
         if self.0.closing.replace(true) {
             return;
         }
@@ -240,6 +240,7 @@ impl Runtime {
         for transport in transports {
             drop(transport.start_disconnect());
         }
+
         let runtime = self.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let timed_out = JsTimeout
@@ -294,6 +295,7 @@ impl Runtime {
             .unwrap_or_else(|| Err(closed_error()))
     }
 }
+
 pub(crate) fn closed_error() -> JsValue {
     let error = js_sys::Error::new("Subduction is closing or closed");
     error.set_name("SubductionClosedError");
@@ -307,6 +309,7 @@ struct TransportState {
     owner: Weak<State>,
     disconnect: RefCell<Option<Disconnect>>,
 }
+
 /// A node-owned transport with idempotent, tracked cleanup.
 #[derive(Debug, Clone)]
 pub struct ManagedTransport(Rc<TransportState>);
@@ -382,6 +385,7 @@ impl TransportLease {
     pub(crate) fn is_fresh(&self) -> bool {
         self.disconnect_on_drop
     }
+
     pub(crate) fn transport(&self) -> ManagedTransport {
         self.transport.clone()
     }

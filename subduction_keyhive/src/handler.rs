@@ -17,6 +17,7 @@ use dupe::Dupe;
 use future_form::{FutureForm, Local, Sendable, future_form};
 use subduction_core::{
     authenticated::Authenticated, connection::Connection, handler::Handler, peer::id::PeerId,
+    subduction::links::LinkView,
 };
 
 use crate::{
@@ -26,7 +27,7 @@ use crate::{
 };
 
 /// Subduction's connections, by peer.
-pub type Connections<Conn, Async> = subduction_core::subduction::links::LinkView<Conn, Async>;
+pub type Connections<Conn, Async> = LinkView<Conn, Async>;
 
 /// Receives the [`MessageOutcome`] of each keyhive frame a [`KeyhiveHandler`]
 /// handles without error.
@@ -298,8 +299,9 @@ impl<Async: FutureForm, K, Store, Conn, Obs> Handler<Async, Conn>
 mod tests {
     use alloc::vec;
 
-    use subduction_core::connection::test_utils::{
-        ChannelMockConnection, ChannelMockConnectionHandle,
+    use subduction_core::{
+        connection::test_utils::{ChannelMockConnection, ChannelMockConnectionHandle},
+        subduction::links::LinkRegistry,
     };
 
     use super::*;
@@ -313,7 +315,7 @@ mod tests {
 
     const PEER: PeerId = PeerId::new([7; 32]);
 
-    type TestRegistry = subduction_core::subduction::links::LinkRegistry<MockConn, Local>;
+    type TestRegistry = LinkRegistry<MockConn, Local>;
 
     async fn make_handler() -> (TestHandler, TestRegistry) {
         let keyhive = make_keyhive().await;

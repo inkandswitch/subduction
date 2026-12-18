@@ -569,6 +569,7 @@ where
         let Some(link) = self.links.current_link(conn).await else {
             return Ok(false);
         };
+
         if self
             .unregister_link(&link, None, dial::Removal::Explicit)
             .await
@@ -576,6 +577,7 @@ where
         {
             return Ok(false);
         }
+
         link.connection().disconnect().await.map(|()| true)
     }
 
@@ -587,6 +589,7 @@ where
         for link in &links {
             link.close_pending().await;
         }
+
         join_all(links.into_iter().map(|link| async move {
             #[cfg(feature = "metrics")]
             crate::metrics::connection_closed();
@@ -615,11 +618,13 @@ where
         if links.is_empty() {
             return Ok(false);
         }
+
         self.teardown_peer(peer_id, &links).await;
         let results = join_all(links.iter().map(|link| link.connection().disconnect())).await;
         for result in results {
             result?;
         }
+
         Ok(true)
     }
 
@@ -628,14 +633,13 @@ where
     ///
     /// # Errors
     /// Returns an error if the node is closed or the options are invalid.
-    pub fn dial<D>(
+    pub fn dial<D: Dialer<Async> + 'static>(
         self: &Arc<Self>,
         dialer: D,
         audience: Audience,
         options: DialOptions,
     ) -> Result<DialHandle, DialError>
     where
-        D: Dialer<Async> + 'static,
         Async: dial::DialTask<Self, D>,
     {
         let (handle, task) = Async::prepare_dial(self, dialer, audience, options)?;
@@ -675,6 +679,7 @@ where
         let Some((entry, reader)) = self.admit_connection(&conn, None).await? else {
             return Ok(false);
         };
+
         if let Err(error) = self.handoff(&entry, reader).await {
             self.unregister_link(
                 &entry,
@@ -684,6 +689,7 @@ where
             .await;
             return Err(error);
         }
+
         Ok(true)
     }
 
@@ -706,9 +712,11 @@ where
         let Some(admission) = self.links.begin_admission(conn, dial).await? else {
             return Ok(None);
         };
+
         if admission.is_first_for_peer() {
             self.clear_peer_subscriptions(peer_id).await;
         }
+
         Ok(Some(admission.commit()?))
     }
 
@@ -739,9 +747,11 @@ where
         {
             return Err(AddConnectionError::SendToClosedChannel);
         }
+
         if let Some(ready) = self.handler.on_connection_ready(peer_id) {
             ready.await;
         }
+
         Ok(())
     }
 
@@ -792,6 +802,7 @@ where
         if let Some(task) = cleanup {
             self.spawner.spawn(task);
         }
+
         self.finish_removal(peer, last, detached).await;
         Some(last)
     }
@@ -844,6 +855,7 @@ where
         for link in detached {
             link.close_pending().await;
         }
+
         let gone = self
             .links
             .if_absent(peer_id, self.clear_peer_subscriptions(*peer_id))
@@ -886,6 +898,7 @@ where
         )
         .await
     }
+
     /*********
      * BLOBS *
      *********/
@@ -2344,6 +2357,7 @@ where
             }
         }
     }
+
     /// Get all commits for a given sedimentree ID.
     ///
     /// Hydrates from storage on a minimized tree store miss, so an evicted tree
@@ -2665,6 +2679,7 @@ where
                 }
             }
         }
+
         Ok(SendCount {
             commits: commits_sent,
             fragments: fragments_sent,
@@ -3001,6 +3016,7 @@ where
                         if !self.links.contains(&conn.peer_id(), id).await {
                             continue; // Already detached while the message was queued.
                         }
+
                         let peer_id = conn.peer_id();
                         // Don't Debug-format `msg` — it can embed commit/blob bytes.
                         tracing::trace!(peer = %peer_id, "listener received message");
@@ -3082,6 +3098,7 @@ where
         for peer in departed {
             self.handler.on_peer_disconnect(peer).await;
         }
+
         Ok(())
     }
 
@@ -3707,6 +3724,7 @@ where
         }));
         WatchStream::new(receiver, abort, terminal)
     }
+
     #[allow(clippy::type_complexity)]
     fn finite_fetch<'n>(
         node: &'n Subduction<'a, Self, E, Conn, Hdl, Metric>,
@@ -3917,6 +3935,7 @@ mod tests {
                     node.shutdown();
                     listener.await?;
                 }
+
                 _ => assert_eq!(node.remove_connection(&conn).await, Some(true)),
             }
             assert!(

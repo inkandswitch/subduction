@@ -1,5 +1,6 @@
 //! Adapts JavaScript dialers to the node-owned core dial supervisor.
 
+use super::api::{TransportAudience, require_methods};
 use crate::{
     runtime::{ManagedTransport, Runtime},
     transport::JsTransport,
@@ -12,7 +13,7 @@ use js_sys::{BigInt, Function, Promise};
 use sedimentree_wasm::pojo as p;
 use subduction_core::{
     handshake::audience::Audience,
-    subduction::dial::{BackoffPolicy, DialHandle, DialOptions, DialState, DialStatus},
+    subduction::dial::{BackoffPolicy, DialHandle, DialOptions, DialState, DialStatus, Dialer},
 };
 use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::{JsFuture, future_to_promise};
@@ -27,6 +28,7 @@ export function beginDial(owner, connect, signal) {
         wire = undefined;
         if (unowned) Promise.resolve().then(() => unowned.disconnect()).catch(() => {});
     }
+
     signal.addEventListener('abort', dispose, { once: true });
     const opened = Promise.resolve().then(() => {
         signal.throwIfAborted();
@@ -39,6 +41,7 @@ export function beginDial(owner, connect, signal) {
     });
     return { opened, claim() { signal.removeEventListener('abort', dispose); wire = undefined; } };
 }
+
 export function dialHandle(driver) {
     const listeners = new Set();
     let observing = false;
@@ -46,6 +49,7 @@ export function dialHandle(driver) {
         try { listener(value); }
         catch (error) { console.error('Subduction dial subscriber failed', error); }
     }
+
     async function observe(revision) {
         while (listeners.size) {
             await driver.changed(revision);
@@ -54,8 +58,10 @@ export function dialHandle(driver) {
             for (const listener of [...listeners]) if (listeners.has(listener)) notify(listener, value);
             if (value.state === 'closed') { listeners.clear(); break; }
         }
+
         observing = false;
     }
+
     return {
         get status() { const { revision, ...value } = driver.snapshot(); return value; },
         subscribe(listener) {
@@ -69,6 +75,7 @@ export function dialHandle(driver) {
         close() { return driver.close(); },
     };
 }
+
 "#)]
 extern "C" {
     type Opening;
@@ -88,24 +95,6 @@ pub(crate) struct JsDialer {
     runtime: Runtime,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub(crate) struct OpenError(String);
-
-#[allow(clippy::needless_pass_by_value)] // Used as the owned error mapper for JS Results.
-fn open_error(error: JsValue) -> OpenError {
-    OpenError(
-        error
-            .as_string()
-            .or_else(|| {
-                error
-                    .dyn_ref::<js_sys::Error>()
-                    .and_then(|e| e.message().as_string())
-            })
-            .unwrap_or_else(|| format!("{error:?}")),
-    )
-}
-
 struct AbortOpen(Option<web_sys::AbortController>);
 impl Drop for AbortOpen {
     fn drop(&mut self) {
@@ -115,7 +104,7 @@ impl Drop for AbortOpen {
     }
 }
 
-impl subduction_core::subduction::dial::Dialer<Local> for JsDialer {
+impl Dialer<Local> for JsDialer {
     type Wire = ManagedTransport;
     type Error = OpenError;
 
@@ -126,7 +115,7 @@ impl subduction_core::subduction::dial::Dialer<Local> for JsDialer {
             let mut abort = AbortOpen(Some(controller));
             let opening = begin_dial(&self.owner, &self.connect, &signal);
             let value = JsFuture::from(opening.opened()).await.map_err(open_error)?;
-            super::api::require_methods(
+            require_methods(
                 &value,
                 "transport",
                 &["sendBytes", "recvBytes", "disconnect", "onDisconnect"],
@@ -143,6 +132,7 @@ impl subduction_core::subduction::dial::Dialer<Local> for JsDialer {
                     "dialer returned an already owned transport".into(),
                 ));
             }
+
             let transport = lease.transport();
             lease.disarm_cleanup();
             Ok(transport)
@@ -156,10 +146,12 @@ fn milliseconds(obj: &JsValue, key: &str, path: &str) -> Result<Option<Duration>
     if value.is_undefined() {
         return Ok(None);
     }
+
     let ms = p::u32_value(&value, path)?;
     if ms > i32::MAX.cast_unsigned() {
         return Err(p::invalid(path, "expected a timer-safe integer"));
     }
+
     Ok(Some(Duration::from_millis(u64::from(ms))))
 }
 
@@ -200,10 +192,12 @@ pub(crate) fn parse(
             .unwrap_or(defaults.healthy_after),
         })
     };
-    let audience = match super::api::TransportAudience::parse(&p::field(options, "audience")?)? {
-        super::api::TransportAudience::Known(peer) => Audience::known(peer),
-        super::api::TransportAudience::Service(service) => Audience::discover(service.as_bytes()),
+
+    let audience = match TransportAudience::parse(&p::field(options, "audience")?)? {
+        TransportAudience::Known(peer) => Audience::known(peer),
+        TransportAudience::Service(service) => Audience::discover(service.as_bytes()),
     };
+
     let rediscover = p::field(options, "rediscoverOnReconnect")?;
     let options = DialOptions {
         retry: backoff,
@@ -226,6 +220,7 @@ pub(crate) fn parse(
                 .ok_or_else(|| p::invalid("options.rediscoverOnReconnect", "expected a boolean"))?
         },
     };
+
     Ok((
         JsDialer {
             owner: owner.clone(),
@@ -244,6 +239,7 @@ fn snapshot(status: DialStatus) -> JsValue {
         DialState::Backoff => "backoff",
         DialState::Closed => "closed",
     };
+
     p::object(&[
         ("revision", BigInt::from(status.revision).into()),
         ("state", state.into()),
@@ -300,4 +296,23 @@ impl DialDriver {
 
 pub(crate) fn handle(dial: DialHandle) -> JsValue {
     dial_handle(DialDriver(dial).into())
+}
+
+/// Why a JS dialer could not open a transport.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct OpenError(String);
+
+#[allow(clippy::needless_pass_by_value)] // Used as the owned error mapper for JS Results.
+fn open_error(error: JsValue) -> OpenError {
+    OpenError(
+        error
+            .as_string()
+            .or_else(|| {
+                error
+                    .dyn_ref::<js_sys::Error>()
+                    .and_then(|e| e.message().as_string())
+            })
+            .unwrap_or_else(|| format!("{error:?}")),
+    )
 }

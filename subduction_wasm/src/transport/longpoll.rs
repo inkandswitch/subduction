@@ -7,9 +7,11 @@ use future_form::Local;
 use futures::FutureExt;
 use subduction_core::{
     authenticated::Authenticated,
+    clock::Clock,
     peer::id::PeerId,
     spawn::Spawn,
     timeout::{TimedOut, Timeout},
+    timestamp::TimestampSeconds,
     transport::Transport,
 };
 use subduction_http_longpoll::{
@@ -67,14 +69,14 @@ extern "C" {
     fn monotonic_milliseconds() -> f64;
 }
 
-impl subduction_core::clock::Clock<Local> for JsTimeout {
+impl Clock<Local> for JsTimeout {
     fn monotonic() -> Duration {
         Duration::from_secs_f64(monotonic_milliseconds().max(0.0) / 1000.0)
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn wall_time() -> subduction_core::timestamp::TimestampSeconds {
-        subduction_core::timestamp::TimestampSeconds::new((js_sys::Date::now() / 1000.0) as u64)
+    fn wall_time() -> TimestampSeconds {
+        TimestampSeconds::new((js_sys::Date::now() / 1000.0) as u64)
     }
 
     fn sleep(&self, duration: Duration) -> futures::future::LocalBoxFuture<'_, ()> {
@@ -180,8 +182,8 @@ fn host_from_url(url: &str) -> String {
         .into()
 }
 #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-fn js_now() -> subduction_core::timestamp::TimestampSeconds {
-    subduction_core::timestamp::TimestampSeconds::new((js_sys::Date::now() / 1000.0) as u64)
+fn js_now() -> TimestampSeconds {
+    TimestampSeconds::new((js_sys::Date::now() / 1000.0) as u64)
 }
 pub(crate) async fn connect_authenticated(
     url: &str,

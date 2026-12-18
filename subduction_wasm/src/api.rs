@@ -1,9 +1,10 @@
 //! Public POJO boundary: admit owned core values synchronously, then convert
 //! core results exactly once on output. Node state has no wasm-bindgen ABI.
-use super::{JsSubductionOptions, Node, PeerSyncResult, PeerSyncResults};
+use super::{JsSubductionOptions, Node, PeerSyncResult, PeerSyncResults, dial};
 use crate::{
     error::{WasmConnectError, WasmHandshakeError, WasmWriteError},
     handler::JsFrameHandler,
+    runtime::closed_error,
     transport::{JsTransport, authenticated},
 };
 use alloc::{
@@ -736,24 +737,25 @@ impl SubductionApi {
     pub fn accept_transport(&self, transport: JsTransport, audience: &JsValue) -> js_sys::Promise {
         self.transport(transport, audience, true)
     }
+
     /// Admit a repeatable outbound dial. The node owns transport authentication,
     /// retries, and the optional lookup settlement window.
     #[wasm_bindgen(skip_typescript)]
     pub fn dial(&self, dialer: &JsValue, options: &JsValue) -> Result<JsValue, JsValue> {
         use subduction_core::subduction::dial::DialError;
         self.0.runtime.ensure_open()?;
-        let (dialer, audience, options) =
-            super::dial::parse(self.0.runtime.clone(), dialer, options)?;
+        let (dialer, audience, options) = dial::parse(self.0.runtime.clone(), dialer, options)?;
         self.0.runtime.ensure_open()?;
         self.0
             .core
             .dial(dialer, audience, options)
-            .map(super::dial::handle)
+            .map(dial::handle)
             .map_err(|error| match error {
-                DialError::Closed => crate::runtime::closed_error(),
+                DialError::Closed => closed_error(),
                 DialError::InvalidOptions => p::invalid("options", &error.to_string()),
             })
     }
+
     /// Link two local nodes through an owned, authenticated `MessageChannel`.
     pub fn link(a: &Self, b: &Self) -> js_sys::Promise {
         let b = b.0.clone();
@@ -765,6 +767,7 @@ impl SubductionApi {
             |a, b| async move { Node::link(&a, &b).await },
         )
     }
+
     /// Disconnect every connection to the specified peer.
     #[wasm_bindgen(js_name = disconnectFromPeer)]
     pub fn disconnect_from_peer(&self, peer: &JsValue) -> js_sys::Promise {
@@ -873,6 +876,7 @@ impl SubductionApi {
                     (false, TransportAudience::Known(peer)) => {
                         authenticated::setup(transport, node.core.signer(), &peer).await
                     }
+
                     (true, TransportAudience::Known(peer)) => {
                         let auth =
                             authenticated::accept(transport, node.core.signer(), None).await?;
@@ -884,10 +888,12 @@ impl SubductionApi {
                         }
                         Ok(auth)
                     }
+
                     (false, TransportAudience::Service(service)) => {
                         authenticated::setup_discover(transport, node.core.signer(), Some(service))
                             .await
                     }
+
                     (true, TransportAudience::Service(service)) => {
                         authenticated::accept_discover(transport, node.core.signer(), service).await
                     }
@@ -906,6 +912,7 @@ pub(super) enum TransportAudience {
     Known(PeerId),
     Service(String),
 }
+
 impl TransportAudience {
     pub(super) fn parse(value: &JsValue) -> Result<Self, JsValue> {
         p::record(value, "audience")?;
@@ -933,6 +940,7 @@ pub(crate) fn require_methods(value: &JsValue, path: &str, names: &[&str]) -> Re
     }
     Ok(())
 }
+
 pub(crate) fn read_peer(id: &JsValue) -> Result<PeerId, JsValue> {
     Ok(PeerId::new(p::unhex(id, "peerId")?))
 }

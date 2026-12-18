@@ -282,10 +282,12 @@ impl<Async: FutureForm, Conn, WireMsg: Encode + Decode> RunManager<Conn, WireMsg
                             tasks_guard.swap_remove(pos);
                         }
                     }
+
                     // Explicitly detached links do not report a second, unexpected loss.
                     if result.is_ok() {
                         let _ = closed.send((conn_id, peer_id)).await;
                     }
+
                     tracing::debug!(conn = %conn_id, peer = %peer_id, "connection closed normally");
                 });
 

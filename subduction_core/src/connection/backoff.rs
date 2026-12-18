@@ -50,13 +50,16 @@ fn delay(
     if initial.is_zero() {
         return Duration::ZERO;
     }
+
     while exponent != 0 {
         if exponent & 1 != 0 {
             seconds *= factor;
         }
+
         exponent >>= 1;
         factor *= factor;
     }
+
     let seconds = seconds.min(max.as_secs_f64()) * jitter;
     Duration::try_from_secs_f64(seconds).unwrap_or(max).min(max)
 }

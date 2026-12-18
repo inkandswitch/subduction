@@ -305,6 +305,7 @@ async fn reported_again_after(how: Disconnect, doc: SedimentreeId) -> TestResult
         Disconnect::FromPeer => {
             a.disconnect_from_peer(&peer_id(6)).await?;
         }
+
         Disconnect::Connection => {
             a.disconnect(&a_side).await?;
         }

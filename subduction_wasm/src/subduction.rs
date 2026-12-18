@@ -61,6 +61,7 @@ use subduction_core::{
     spawn::Spawn,
     subduction::{
         StorageTasks, Subduction,
+        links::LinkRegistry,
         per_peer_sync::{PeerSyncEntry, PerPeerSync},
         request::FragmentRequested,
     },
@@ -161,7 +162,7 @@ impl Node {
 
         let runtime = Runtime::default();
         let spawner = runtime.spawner();
-        let connections = subduction_core::subduction::links::LinkRegistry::default();
+        let connections = LinkRegistry::default();
         let subscriptions = Arc::new(Mutex::new(Map::new()));
         let minimized_tree_store = WasmTreeStore::with_capacity(max_resident);
         let powerbox =
@@ -473,6 +474,7 @@ impl Node {
             }))
             .await
     }
+
     /// Disconnect all connections to a peer.
     pub async fn disconnect_from_peer(&self, peer: &PeerId) -> Result<bool, JsValue> {
         self.runtime

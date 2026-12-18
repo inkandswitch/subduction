@@ -3,6 +3,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use async_lock::{Mutex, MutexGuard};
 use core::{
+    fmt,
     future::Future,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -45,7 +46,7 @@ impl<C: Clone, F: FutureForm> Link<C, F> {
         &self.connection
     }
 
-    pub(super) async fn request_sync<Timer, WireMsg, Err>(
+    pub(super) async fn request_sync<Timer, WireMsg, Err: core::error::Error>(
         &self,
         timer: Timer,
         id: SedimentreeId,
@@ -54,7 +55,6 @@ impl<C: Clone, F: FutureForm> Link<C, F> {
         timeout: Option<Duration>,
     ) -> Result<BatchSyncResponse, CallError<Err>>
     where
-        Err: core::error::Error,
         ManagedConnection<C, F, Timer>: ManagedCall<F, WireMsg, SendError = Err>,
     {
         let managed = ManagedConnection::new(self.connection.clone(), self.mux.clone(), timer);
@@ -64,6 +64,7 @@ impl<C: Clone, F: FutureForm> Link<C, F> {
             fingerprint_summary,
             subscribe,
         };
+
         ManagedCall::<F, WireMsg>::call(&managed, req, timeout).await
     }
 }
@@ -115,6 +116,7 @@ impl<C: Clone, F: FutureForm> PendingAdmission<'_, C, F> {
         if self.sealed.load(Ordering::Acquire) {
             return Err(AddConnectionError::ShuttingDown);
         }
+
         Ok(self.registry.insert(self.conn.clone(), self.origin))
     }
 }
@@ -147,11 +149,13 @@ impl<C: Clone, F: FutureForm> Default for LinkRegistry<C, F> {
         }
     }
 }
+
 impl<C: Clone, F: FutureForm> LinkView<C, F> {
     /// All peers with at least one live link.
     pub async fn peer_ids(&self) -> Vec<PeerId> {
         self.inner.lock().await.by_peer.keys().copied().collect()
     }
+
     /// Current authenticated routes to the given peers, in registration order per peer.
     pub async fn routes(&self, peers: &[PeerId]) -> Vec<Authenticated<C, F>> {
         let links = self.inner.lock().await;
@@ -161,6 +165,7 @@ impl<C: Clone, F: FutureForm> LinkView<C, F> {
             .map(|link| link.connection.clone())
             .collect()
     }
+
     /// All currently registered routes.
     pub async fn all_routes(&self) -> Vec<Authenticated<C, F>> {
         self.inner
@@ -191,39 +196,17 @@ impl<C: Clone, F: FutureForm> LinkRegistry<C, F> {
         self.sealed.store(true, Ordering::Release);
     }
 
-    /// Return `None` for an exact duplicate. Otherwise, hold membership stable
-    /// until the caller commits the link or drops the guard.
-    pub(super) async fn begin_admission<'a, D>(
-        &'a self,
-        conn: &'a Authenticated<C, F>,
-        origin: Option<Arc<dial::Session>>,
-    ) -> Result<Option<PendingAdmission<'a, C, F>>, AddConnectionError<D>>
-    where
-        C: PartialEq,
-    {
-        let registry = self.inner.lock().await;
-        if self.sealed.load(Ordering::Acquire) {
-            return Err(AddConnectionError::ShuttingDown);
-        }
-        let current = registry.for_peer(&conn.peer_id());
-        if current.iter().any(|link| link.connection == *conn) {
-            return Ok(None);
-        }
-        Ok(Some(PendingAdmission {
-            first_for_peer: current.is_empty(),
-            registry,
-            conn,
-            origin,
-            sealed: &self.sealed,
-        }))
-    }
-
     /// Never clear a new session's subscriptions during an older session's teardown.
-    pub(super) async fn if_absent(&self, peer: &PeerId, cleanup: impl Future<Output = ()>) -> bool {
+    pub(super) async fn if_absent<Fut: Future<Output = ()>>(
+        &self,
+        peer: &PeerId,
+        cleanup: Fut,
+    ) -> bool {
         let registry = self.inner.lock().await;
         if registry.by_peer.contains_key(peer) {
             return false;
         }
+
         cleanup.await;
         true
     }
@@ -235,19 +218,6 @@ impl<C: Clone, F: FutureForm> LinkRegistry<C, F> {
             .for_peer(peer)
             .first()
             .map(|l| l.connection.clone())
-    }
-
-    pub(super) async fn current_link(&self, conn: &Authenticated<C, F>) -> Option<Arc<Link<C, F>>>
-    where
-        C: PartialEq,
-    {
-        self.inner
-            .lock()
-            .await
-            .for_peer(&conn.peer_id())
-            .iter()
-            .find(|l| l.connection == *conn)
-            .cloned()
     }
 
     pub(super) async fn contains(&self, peer: &PeerId, id: LinkId) -> bool {
@@ -366,10 +336,50 @@ impl<C: Clone, F: FutureForm> LinkRegistry<C, F> {
     pub async fn add_for_test(&self, conn: Authenticated<C, F>) {
         self.inner.lock().await.insert(conn, None);
     }
+
     /// Simulate removal in a handler fixture.
     #[cfg(feature = "test_utils")]
     pub async fn remove_peer_for_test(&self, peer: PeerId) {
         self.inner.lock().await.remove_peer(&peer);
+    }
+}
+
+// Duplicate detection, which needs transport equality.
+impl<C: Clone + PartialEq, F: FutureForm> LinkRegistry<C, F> {
+    /// Return `None` for an exact duplicate. Otherwise, hold membership stable
+    /// until the caller commits the link or drops the guard.
+    pub(super) async fn begin_admission<'a, D>(
+        &'a self,
+        conn: &'a Authenticated<C, F>,
+        origin: Option<Arc<dial::Session>>,
+    ) -> Result<Option<PendingAdmission<'a, C, F>>, AddConnectionError<D>> {
+        let registry = self.inner.lock().await;
+        if self.sealed.load(Ordering::Acquire) {
+            return Err(AddConnectionError::ShuttingDown);
+        }
+
+        let current = registry.for_peer(&conn.peer_id());
+        if current.iter().any(|link| link.connection == *conn) {
+            return Ok(None);
+        }
+
+        Ok(Some(PendingAdmission {
+            first_for_peer: current.is_empty(),
+            registry,
+            conn,
+            origin,
+            sealed: &self.sealed,
+        }))
+    }
+
+    pub(super) async fn current_link(&self, conn: &Authenticated<C, F>) -> Option<Arc<Link<C, F>>> {
+        self.inner
+            .lock()
+            .await
+            .for_peer(&conn.peer_id())
+            .iter()
+            .find(|l| l.connection == *conn)
+            .cloned()
     }
 }
 
@@ -379,6 +389,7 @@ struct Registry<C: Clone, F: FutureForm> {
     next: u64,
     changes: Arc<Event>,
 }
+
 impl<C: Clone, F: FutureForm> Registry<C, F> {
     fn count(&self) -> usize {
         self.by_peer.values().map(Vec::len).sum()
@@ -393,9 +404,11 @@ impl<C: Clone, F: FutureForm> Registry<C, F> {
     fn for_peer(&self, peer: &PeerId) -> &[Arc<Link<C, F>>] {
         self.by_peer.get(peer).map_or(&[], Vec::as_slice)
     }
+
     fn find(&self, peer: &PeerId, id: LinkId) -> Option<&Arc<Link<C, F>>> {
         self.for_peer(peer).iter().find(|link| link.id == id)
     }
+
     #[allow(
         clippy::expect_used,
         reason = "exhausting a node's u64 link IDs is not recoverable"
@@ -420,6 +433,7 @@ impl<C: Clone, F: FutureForm> Registry<C, F> {
         self.changed();
         (link, registration)
     }
+
     // Remove only the registration observed by the caller, never its replacement.
     fn remove(
         &mut self,
@@ -434,31 +448,39 @@ impl<C: Clone, F: FutureForm> Registry<C, F> {
         if last {
             self.by_peer.remove(peer);
         }
+
         if let Some(dial) = &link.origin {
             dial.detach(why);
         }
+
         link.reader.abort();
         self.changed();
         Some((last, DetachedLink(link)))
     }
+
     fn remove_peer(&mut self, peer: &PeerId) -> Vec<DetachedLink<C, F>> {
         let links = self.by_peer.remove(peer).unwrap_or_default();
         for link in &links {
             if let Some(dial) = &link.origin {
                 dial.detach(dial::Removal::Explicit);
             }
+
             link.reader.abort();
         }
+
         if !links.is_empty() {
             self.changed();
         }
+
         links.into_iter().map(DetachedLink).collect()
     }
+
     fn drain(&mut self) -> Map<PeerId, Vec<DetachedLink<C, F>>> {
         let links = core::mem::take(&mut self.by_peer);
         for link in links.values().flatten() {
             link.reader.abort();
         }
+
         self.changed();
         links
             .into_iter()
@@ -500,8 +522,8 @@ impl From<LinkId> for u64 {
     }
 }
 
-impl core::fmt::Display for LinkId {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Display for LinkId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "conn-{}", self.as_u64())
     }
 }
@@ -534,6 +556,7 @@ mod routing_tests {
                 .map(PendingAdmission::commit::<core::convert::Infallible>)
                 .transpose()
         };
+
         let (old, _) = admit().await?.ok_or("no link")?;
         let request = old.mux.next_request_id();
         let old_reply = old.mux.register_pending(request).await;
@@ -551,6 +574,7 @@ mod routing_tests {
             result: SyncResult::NotFound,
             responder_heads: crate::remote_heads::RemoteHeads::default(),
         };
+
         assert!(!links.resolve(peer, old.id, &response).await);
         assert!(links.resolve(peer, new.id, &response).await);
         assert_eq!(reply.await?.req_id, request);

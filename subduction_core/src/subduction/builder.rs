@@ -98,7 +98,7 @@ use crate::{
 use subduction_crypto::signer::Signer;
 
 use super::{
-    NodeTasks, Subduction, SubductionFutureForm, error::ListenError,
+    NodeTasks, Subduction, SubductionFutureForm, error::ListenError, links::LinkRegistry,
     listener_future::ListenerFuture,
 };
 
@@ -667,7 +667,7 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, HeadsObserver: RemoteH
     {
         let minimized_tree_store = self.minimized_tree_store;
 
-        let connections = super::links::LinkRegistry::default();
+        let connections = LinkRegistry::default();
         let subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>> =
             Arc::new(Mutex::new(Map::new()));
         let nonce_cache = self.nonce_cache.unwrap_or_default();
@@ -792,7 +792,7 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees>
     {
         let minimized_tree_store = self.minimized_tree_store;
 
-        let connections = super::links::LinkRegistry::default();
+        let connections = LinkRegistry::default();
         let subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>> =
             Arc::new(Mutex::new(Map::new()));
         let nonce_cache = self.nonce_cache.unwrap_or_default();
@@ -919,7 +919,7 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, HeadsObserver: RemoteH
     {
         let minimized_tree_store = self.minimized_tree_store;
 
-        let connections = super::links::LinkRegistry::default();
+        let connections = LinkRegistry::default();
         let subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>> =
             Arc::new(Mutex::new(Map::new()));
         let nonce_cache = self.nonce_cache.unwrap_or_default();

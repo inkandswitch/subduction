@@ -210,6 +210,7 @@ async fn entered(storage: &JsValue) {
         .await
         .unwrap();
 }
+
 // Both ends remain usable for a subsequent link.
 async fn unlink(a: &Node, b: &Node) {
     let [peer_b] = a

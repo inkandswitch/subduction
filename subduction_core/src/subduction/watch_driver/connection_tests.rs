@@ -207,6 +207,7 @@ async fn completion_cannot_certify_a_replacement_registered_during_the_round() {
                 if !replace {
                     return futures::future::pending().await;
                 }
+
                 *current.lock().expect("replace") = vec![(peer, false, 10usize)];
                 Ok(RoundOutcome::Synced(true))
             }

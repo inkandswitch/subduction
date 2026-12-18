@@ -2,11 +2,12 @@
 
 use super::{
     ListenError, ManagedCall, ManagedConnection, RemoteHeadsNotifier, Subduction, SyncMessage,
+    links::Link,
     startup::{SettlementWindow, Startup},
 };
 use crate::{
     clock::Clock,
-    connection::Connection,
+    connection::{Connection, backoff::exponential_delay},
     effects::{Effects, LocalEffects, SendableEffects},
     handler::Handler,
     handshake::{self, AuthenticateError, Handshake, audience::Audience},
@@ -63,7 +64,7 @@ impl BackoffPolicy {
     #[allow(clippy::cast_possible_truncation)] // Only a 16-bit sample is needed for jitter.
     fn delay(self, failures: u32) -> Duration {
         let sample = f64::from(Nonce::random().as_u128() as u16) / f64::from(u16::MAX);
-        crate::connection::backoff::exponential_delay(
+        exponential_delay(
             self.initial_delay,
             self.max_delay,
             failures,
@@ -96,17 +97,6 @@ impl Default for DialOptions {
             rediscover_on_reconnect: false,
         }
     }
-}
-
-/// Synchronous dial admission errors.
-#[derive(Debug, Clone, Copy, thiserror::Error)]
-pub enum DialError {
-    /// The node no longer admits dials.
-    #[error("Subduction is closing or closed")]
-    Closed,
-    /// Attempt timeout must be positive; backoff must have valid positive bounds.
-    #[error("invalid dial timeout or backoff policy")]
-    InvalidOptions,
 }
 
 /// The current state of the logical connection.
@@ -156,6 +146,7 @@ impl DialHandle {
             if status.revision != revision || status.state == DialState::Closed {
                 return status;
             }
+
             listener.await;
         }
     }
@@ -202,6 +193,7 @@ impl Registry {
         if registry.closed {
             return Err(DialError::Closed);
         }
+
         registry.sessions.retain(|dial| dial.strong_count() > 0);
         registry.sessions.push(Arc::downgrade(dial));
         Ok(())
@@ -231,9 +223,11 @@ impl Registry {
                 .filter_map(Weak::upgrade)
                 .collect::<Vec<_>>()
         };
+
         if peer.is_none() {
             self.startup.close();
         }
+
         for session in sessions {
             if peer.is_none_or(|peer| {
                 session.expected == Some(peer) || session.data.lock().peer_id == Some(peer)
@@ -283,6 +277,7 @@ impl Session {
         {
             return Err(DialError::InvalidOptions);
         }
+
         Ok(Arc::new(Self {
             expected: match audience {
                 Audience::Known(peer) => Some(peer),
@@ -313,6 +308,7 @@ impl Session {
             if s.stopping {
                 return false;
             }
+
             s.lost = false;
             s.state = DialState::Connecting;
             true
@@ -323,10 +319,12 @@ impl Session {
         if self.now() >= deadline {
             return Err(Failure::transient("connection attempt timed out"));
         }
+
         self.update(|s| {
             if s.lost || s.stopping {
                 return false;
             }
+
             s.peer_id = Some(peer);
             s.state = DialState::Connected;
             s.connected_at = Some(self.now());
@@ -341,7 +339,7 @@ impl Session {
         (self.now)()
     }
 
-    fn update(&self, modify: impl FnOnce(&mut Data) -> bool) -> bool {
+    fn update<U: FnOnce(&mut Data) -> bool>(&self, modify: U) -> bool {
         let notify = {
             let mut s = self.data.lock();
             if modify(&mut s) {
@@ -351,9 +349,11 @@ impl Session {
                 false
             }
         };
+
         if notify {
             self.changed.notify(usize::MAX);
         }
+
         notify
     }
 
@@ -381,6 +381,7 @@ impl Session {
             if s.stopping || s.state == DialState::Closed {
                 return false;
             }
+
             s.stopping = true;
             self.window.release();
             true
@@ -395,12 +396,13 @@ impl Session {
         });
     }
 
-    async fn wait_until(&self, check: impl Fn(&Data) -> bool) {
+    async fn wait_until<P: Fn(&Data) -> bool>(&self, check: P) {
         loop {
             let listener = self.changed.listen();
             if check(&self.data.lock()) {
                 return;
             }
+
             listener.await;
         }
     }
@@ -419,19 +421,23 @@ impl Session {
         if matches!(removal, Removal::Rollback) {
             return;
         }
+
         self.update(|s| {
             if s.lost {
                 return false;
             }
+
             s.lost = true;
             if matches!(removal, Removal::Explicit) {
                 s.stopping = true;
                 self.window.release();
                 return true;
             }
+
             if s.stopping {
                 return true;
             }
+
             if let Some(connected_at) = s.connected_at.take() {
                 let now = self.now();
                 if let Some(backoff) = self.backoff {
@@ -439,12 +445,15 @@ impl Session {
                         s.recovery_start = None;
                         s.failures = 0;
                     }
+
                     let start = *s.recovery_start.get_or_insert(now);
                     self.arm(start);
                 }
+
                 s.state = DialState::Connecting;
                 s.last_failure = Some("connection lost".into());
             }
+
             true
         });
     }
@@ -457,30 +466,27 @@ impl Drop for Finish {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-struct WireFailure(String);
-
 // Only the handshaker needs mutable access; the transport itself remains reusable
 // for disconnect if authentication or registration fails.
 struct WireHandshake<T>(T);
 macro_rules! impl_wire_handshake {
     ($form:ty, $boxed:ident $(, $bounds:tt)*) => {
-        impl<T> Handshake<$form> for WireHandshake<T>
-        where T: Transport<$form> $(+ $bounds)*,
-              T::SendError: $( $bounds + )* 'static,
+        impl<T: Transport<$form> $(+ $bounds)*> Handshake<$form> for WireHandshake<T>
+        where T::SendError: $( $bounds + )* 'static,
               T::RecvError: $( $bounds + )* 'static,
         {
             type Error = WireFailure;
             fn send(&mut self, bytes: Vec<u8>) -> <$form as FutureForm>::Future<'_, Result<(), Self::Error>> {
                 async move { self.0.send_bytes(&bytes).await.map_err(|e| WireFailure(e.to_string())) }.$boxed()
             }
+
             fn recv(&mut self) -> <$form as FutureForm>::Future<'_, Result<Vec<u8>, Self::Error>> {
                 async move { self.0.recv_bytes().await.map_err(|e| WireFailure(e.to_string())) }.$boxed()
             }
         }
     };
 }
+
 impl_wire_handshake!(Local, boxed_local);
 impl_wire_handshake!(Sendable, boxed, Send, Sync);
 
@@ -491,18 +497,20 @@ pub(super) struct Failure {
 }
 
 impl Failure {
-    pub(super) fn transient(message: impl Into<String>) -> Self {
+    pub(super) fn transient<S: Into<String>>(message: S) -> Self {
         Self {
             message: message.into(),
             retryable: true,
         }
     }
-    fn terminal(message: impl Into<String>) -> Self {
+
+    fn terminal<S: Into<String>>(message: S) -> Self {
         Self {
             message: message.into(),
             retryable: false,
         }
     }
+
     fn stopped() -> Self {
         Self::terminal("connection attempt cancelled")
     }
@@ -514,7 +522,7 @@ type DialNode<F, E, T, H, M> = Subduction<'static, F, E, MessageTransport<T>, H,
 enum Owned<F: FutureForm, T: Clone> {
     Nothing,
     Wire(T),
-    Registered(Arc<super::links::Link<MessageTransport<T>, F>>),
+    Registered(Arc<Link<MessageTransport<T>, F>>),
 }
 
 /// Runtime-form adapter for [`Subduction::dial`]. The `Sendable` task may run
@@ -578,6 +586,7 @@ where
                 session.arm(session.now());
             }
         }
+
         let node_ref = Arc::downgrade(node);
         let timer = node.timer.clone();
         // Capture the guard even if the spawner drops the task without polling it.
@@ -593,6 +602,7 @@ where
                 options,
                 session: session.clone(),
             };
+
             // Poll expiry independently of attempts and cleanup.
             let _ = select(
                 pin!(supervisor.run()),
@@ -645,6 +655,7 @@ where
                     self.session.wait_until(|s| s.stopping || s.lost).await;
                     Failure::transient("connection lost")
                 }
+
                 Err(failure) => failure,
             };
 
@@ -706,6 +717,7 @@ where
                 "dialer returned an already registered transport",
             ));
         };
+
         *owned = Owned::Registered(entry.clone());
         node.handoff(&entry, reader)
             .await
@@ -719,6 +731,7 @@ where
         if terminal {
             self.session.update(|_| self.session.window.release());
         }
+
         let wire = match owned {
             Owned::Nothing => return,
             Owned::Wire(wire) => wire,
@@ -727,9 +740,11 @@ where
                     node.release_registration(entry).await;
                     return;
                 }
+
                 entry.connection().inner().inner().clone()
             }
         };
+
         if let Err(error) = wire.disconnect().await {
             tracing::warn!(%error, "dial transport disconnect failed");
         }
@@ -742,16 +757,19 @@ where
             if s.stopping {
                 return false;
             }
+
             s.last_failure = Some(failure.message);
             if delay.is_some() {
                 s.state = DialState::Backoff;
                 s.failures = s.failures.saturating_add(1);
             }
+
             true
         });
         let Some(delay) = delay.filter(|_| scheduled) else {
             return false;
         };
+
         let _ = select(
             pin!(self.timer.sleep(delay)),
             pin!(session.wait_until(|s| s.stopping || s.state != DialState::Backoff)),
@@ -760,6 +778,22 @@ where
         true
     }
 }
+
+/// Synchronous dial admission errors.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+pub enum DialError {
+    /// The node no longer admits dials.
+    #[error("Subduction is closing or closed")]
+    Closed,
+    /// Attempt timeout must be positive; backoff must have valid positive bounds.
+    #[error("invalid dial timeout or backoff policy")]
+    InvalidOptions,
+}
+
+/// The wire failed during the handshake.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct WireFailure(String);
 
 #[cfg(all(test, feature = "std"))]
 mod tests;

@@ -4,7 +4,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use subduction_core::peer::id::PeerId;
+use subduction_core::{connection::backoff::exponential_delay, peer::id::PeerId};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -37,12 +37,7 @@ impl ReconnectPolicy {
         }
     }
     pub(crate) fn delay(&self, failures: u32) -> Duration {
-        subduction_core::connection::backoff::exponential_delay(
-            self.initial_delay,
-            self.max_delay,
-            failures,
-            rand::random(),
-        )
+        exponential_delay(self.initial_delay, self.max_delay, failures, rand::random())
     }
 }
 

@@ -26,7 +26,7 @@ use nonempty::NonEmpty;
 use sedimentree_core::collections::{Map, Set};
 use subduction_core::{
     authenticated::Authenticated, connection::Connection, handler::Handler, peer::id::PeerId,
-    spawn::Spawn,
+    spawn::Spawn, subduction::links::LinkView,
 };
 use thiserror::Error;
 use tracing::{debug, warn};
@@ -88,7 +88,7 @@ pub struct EphemeralHandler<
     ephemeral_subscriptions: Arc<Mutex<Map<Topic, Set<PeerId>>>>,
     /// Outbound subscriptions: sedimentree IDs we want to receive ephemeral messages for.
     outgoing_subscriptions: Arc<Mutex<Set<Topic>>>,
-    connections: subduction_core::subduction::links::LinkView<Conn, Async>,
+    connections: LinkView<Conn, Async>,
     policy: E,
     callback_tx: Sender<EphemeralEvent>,
     max_payload_size: usize,
@@ -152,7 +152,7 @@ impl<Async: FutureForm, Conn: Clone + 'static, E: EphemeralPolicy<Async>, Clk: C
     /// `spawner` runs relay fan-out sends detached from inbound dispatch.
     #[allow(clippy::type_complexity)]
     pub fn new(
-        connections: subduction_core::subduction::links::LinkView<Conn, Async>,
+        connections: LinkView<Conn, Async>,
         policy: E,
         config: EphemeralConfig,
         clock: Clk,
@@ -671,6 +671,7 @@ impl<
                 return None;
             }
         }
+
         // 5. Check publish authorization (using verified originator).
         if let Err(e) = self.policy.authorize_publish(sender, id).await {
             debug!(

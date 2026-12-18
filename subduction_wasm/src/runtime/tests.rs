@@ -100,6 +100,7 @@ async fn every_transport_is_disconnected_even_when_one_throws_or_rejects() {
     for t in [&a, &b, &c] {
         runtime.own(t.clone()).disarm_cleanup();
     }
+
     runtime.close(|| {}, Duration::from_secs(1));
     assert!(runtime.closed().await.is_err());
     assert!(runtime.0.transports.borrow().is_empty());

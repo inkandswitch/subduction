@@ -51,7 +51,7 @@ With no `retry` policy the node makes one attempt. With a policy, open errors, t
 
 `disconnect_from_peer` also stops dials bound to that identity, even in backoff; it leaves an unbound discovery dial alone. Node shutdown seals admission and stops all dials. The listener waits for admitted supervisors to finish during shutdown. The [lifecycle tests](../subduction_core/src/subduction/dial/tests.rs) exercise startup, loss, flapping, expiry, and shutdown with a scripted opener and a paused clock.
 
-## WASM binding
+## Wasm binding
 
 In [JavaScript](../subduction_wasm/README.md#managed-outbound-connections), `node.dial(dialer, options)` returns a handle synchronously. The application supplies `connect(signal: AbortSignal): Promise<Transport>`. That promise represents one open, not a successful handshake or a sequence of retries.
 

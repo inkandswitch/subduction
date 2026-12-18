@@ -1048,6 +1048,7 @@ async fn future_timestamp_is_dropped() -> TestResult {
 
     Ok(())
 }
+
 /// A message whose age is exactly `max_message_age` (30s) should be
 /// _accepted_ — the handler uses strict greater-than (`>`), not `>=`.
 #[tokio::test]
