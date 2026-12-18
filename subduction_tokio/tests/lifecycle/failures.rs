@@ -48,7 +48,10 @@ async fn decoding_failure_disconnects_and_reconnects_through_existing_async_oper
         .await
         .unwrap();
     // The byte transport succeeds; MessageTransport's decoding fails instead.
-    remote1.send_bytes(b"not a Subduction frame").await.unwrap();
+    // A single bad frame is skipped, so send a full run.
+    for _ in 0..MAX_CONSECUTIVE_UNDECODABLE {
+        remote1.send_bytes(b"not a Subduction frame").await.unwrap();
+    }
     let mut states = connection.watch();
     timeout(BUDGET, async {
         loop {
@@ -142,7 +145,10 @@ async fn decode_failure_cleanup_is_tracked_shared_and_reported_during_close() {
             .connect(transport.clone(), ExpectedPeer::Known(peer(2)))
             .await
             .unwrap();
-        remote.send_bytes(b"not a Subduction frame").await.unwrap();
+        // A single bad frame is skipped, so send a full run.
+        for _ in 0..MAX_CONSECUTIVE_UNDECODABLE {
+            remote.send_bytes(b"not a Subduction frame").await.unwrap();
+        }
         timeout(BUDGET, transport.started.notified()).await.unwrap();
         // The backend is still open: the decode failure, not byte I/O, must
         // have led core to poll its ordinary lazy disconnect operation.

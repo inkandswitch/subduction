@@ -362,7 +362,6 @@ async fn undecodable_frame_keeps_the_connection() -> TestResult {
 
     owner.finish();
     finished(&conn).await?;
-    node.core.disconnect_all().await?;
     Ok(())
 }
 #[tokio::test]

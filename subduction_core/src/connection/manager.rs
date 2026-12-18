@@ -315,7 +315,9 @@ impl<Async: FutureForm, Conn, WireMsg: Encode + Decode> RunManager<Conn, WireMsg
     }
 }
 
-#[tracing::instrument(name = "connection", skip_all, fields(peer = %peer_id))]
+// WARN, not the default INFO: the span names the peer on the reader's warnings
+// (such as a skipped frame), and a filter drops any span below its level.
+#[tracing::instrument(name = "connection", level = "warn", skip_all, fields(peer = %peer_id))]
 async fn connection_loop<
     Async: FutureForm,
     Conn: Connection<Async, WireMsg>,
