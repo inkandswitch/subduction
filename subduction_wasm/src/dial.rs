@@ -128,9 +128,7 @@ impl Dialer<Local> for JsDialer {
             opening.claim();
             abort.0.take();
             if !lease.is_fresh() {
-                return Err(OpenError(
-                    "dialer returned an already owned transport".into(),
-                ));
+                return Err(OpenError::AlreadyRegistered);
             }
 
             let transport = lease.transport();
@@ -138,6 +136,13 @@ impl Dialer<Local> for JsDialer {
             Ok(transport)
         }
         .boxed_local()
+    }
+
+    fn is_retryable(error: &OpenError) -> bool {
+        match error {
+            OpenError::AlreadyRegistered => false,
+            OpenError::Js(_) => true,
+        }
     }
 }
 
@@ -292,12 +297,19 @@ pub(crate) fn handle(dial: DialHandle) -> JsValue {
 
 /// Why a JS dialer could not open a transport.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub(crate) struct OpenError(String);
+pub(crate) enum OpenError {
+    /// `connect` handed back a transport that is already a live link.
+    #[error("dialer returned an already registered transport")]
+    AlreadyRegistered,
+
+    /// `connect` rejected, or returned something that is not a transport.
+    #[error("{0}")]
+    Js(String),
+}
 
 #[allow(clippy::needless_pass_by_value)] // Used as the owned error mapper for JS Results.
 fn open_error(error: JsValue) -> OpenError {
-    OpenError(
+    OpenError::Js(
         error
             .as_string()
             .or_else(|| {

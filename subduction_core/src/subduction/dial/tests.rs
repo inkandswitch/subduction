@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     connection::test_utils::{ChannelClosed, ChannelTransport, TokioTimeout},
     nonce_cache::NonceCache,
-    test_utils::{ChannelConn, TestNode, spawn_node},
+    test_utils::{ChannelConn, TestNode, make_peer_id, spawn_node},
     timestamp::TimestampSeconds,
 };
 use futures::future::BoxFuture;
@@ -263,6 +263,42 @@ async fn recovery_guard_is_atomic_with_removal_and_flapping_does_not_renew_it() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn dialer_returning_a_registered_wire_stops_before_handshake() -> TestResult {
+    let (local, local_peer) = spawn_node::<ChannelConn, _>(13, TokioTimeout);
+    let (remote, remote_peer) = spawn_node::<ChannelConn, _>(14, TokioTimeout);
+    let (first, open, attempts) = script();
+    let first = local.dial(first, Audience::known(remote_peer), options())?;
+    let wire = provide_wire(&open, &remote, remote_peer, local_peer, None).await?;
+    attempts.recv().await?;
+    state(&first, DialState::Connected).await?;
+
+    let (second, reused, _attempts) = script();
+    let second = local.dial(second, Audience::known(remote_peer), options())?;
+    let started = tokio::time::Instant::now();
+    reused.try_send(Ok(wire.clone()))?;
+    let closed = state(&second, DialState::Closed).await?;
+    assert_eq!(
+        closed.last_failure.as_deref(),
+        Some("dialer returned an already registered transport")
+    );
+    assert!(
+        started.elapsed() < options().attempt_timeout,
+        "no handshake waits on the live link's reader"
+    );
+
+    assert_eq!(first.status().state, DialState::Connected);
+    let routes = local.links.view().routes(&[remote_peer]).await;
+    assert_eq!(routes.len(), 1);
+    assert!(
+        routes.iter().any(|conn| conn.inner().inner() == &wire),
+        "the existing link keeps its wire"
+    );
+    local.shutdown();
+    first.close().await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn discovery_pins_its_first_peer_until_disconnected() -> TestResult {
     let (local, local_peer) = spawn_node::<ChannelConn, _>(17, TokioTimeout);
     let (remote, remote_peer) = spawn_node::<ChannelConn, _>(18, TokioTimeout);
@@ -289,6 +325,36 @@ async fn discovery_pins_its_first_peer_until_disconnected() -> TestResult {
         attempts.is_empty(),
         "an explicit disconnect does not redial"
     );
+    assert_eq!(local.pending_dial_windows(), 0);
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("refused for good")]
+struct Refused;
+
+/// Fails every open with an error that another attempt cannot fix.
+struct Refusing;
+
+impl Dialer<Sendable> for Refusing {
+    type Wire = ChannelTransport;
+    type Error = Refused;
+
+    fn connect(&self) -> BoxFuture<'_, Result<Self::Wire, Self::Error>> {
+        Box::pin(async { Err(Refused) })
+    }
+
+    fn is_retryable(_error: &Refused) -> bool {
+        false
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn non_retryable_open_error_closes_a_retrying_dial() -> TestResult {
+    let (local, _) = spawn_node::<ChannelConn, _>(21, TokioTimeout);
+    let dial = local.dial(Refusing, Audience::known(make_peer_id(22)), options())?;
+    let closed = state(&dial, DialState::Closed).await?;
+    assert_eq!(closed.last_failure.as_deref(), Some("refused for good"));
     assert_eq!(local.pending_dial_windows(), 0);
     Ok(())
 }

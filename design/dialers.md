@@ -21,7 +21,7 @@ let handle = node.dial(dialer, audience, DialOptions {
 })?;
 ```
 
-[`Dialer::connect`](../subduction_core/src/subduction/dial.rs) returns a future for one fresh byte transport or an open error. The wire type matches the node's `MessageTransport`. Callers with an already-authenticated connection use `add_connection` instead. Unlike [Tokio's `Connector`](../subduction_tokio/src/connector.rs), the core dialer does not perform the handshake.
+[`Dialer::connect`](../subduction_core/src/subduction/dial.rs) returns a future for one fresh byte transport or an open error. The wire type matches the node's `MessageTransport`. Two wires must be equal only if they are the same connection: the link registry deduplicates by equality, and a dial whose dialer returns an already registered wire stops before the handshake. A dialer that detects reuse itself, as the Wasm binding does, reports it through `Dialer::is_retryable`, which also lets any dialer mark an open error that another attempt cannot fix. Callers with an already-authenticated connection use `add_connection` instead. Unlike [Tokio's `Connector`](../subduction_tokio/src/connector.rs), the core dialer does not perform the handshake.
 
 `dial` validates the options, admits the dial, and records any startup window **before returning**. Its return value means the node has scheduled the supervisor, not that the peer is connected. Invalid options or a closed node leave no pending work. `Local` and `Sendable` nodes use the same lifecycle with their own spawners and [clocks](../subduction_core/src/clock.rs).
 
@@ -65,6 +65,6 @@ const handle = node.dial({ connect: signal => openTransport(url, signal) }, {
 })
 ```
 
-The [binding](../subduction_wasm/src/dial.rs) aborts the signal if the pending open is cancelled or times out. If the promise still resolves with a transport after cancellation, the binding disconnects it instead of registering it. Callers with an already-open wire use `connectTransport()` or `acceptTransport()`.
+The [binding](../subduction_wasm/src/dial.rs) aborts the signal if the pending open is cancelled or times out. If the promise still resolves with a transport after cancellation, the binding disconnects it instead of registering it. A transport the node already holds closes the dial. Callers with an already-open wire use `connectTransport()` or `acceptTransport()`.
 
 `handle.status` exposes the current snapshot. `handle.subscribe(listener)` delivers it immediately and returns an unsubscribe function. After window expiry, for example, `state` can be `"backoff"` while `blocksLookupSettlement` is `false`. `retryNow()` shortens that backoff without reopening the window; `close()` returns a promise for dial cleanup. The [browser test](../subduction_wasm/e2e/dialer.spec.ts) verifies that after socket loss a nudge establishes a fresh authenticated link on the same dial.

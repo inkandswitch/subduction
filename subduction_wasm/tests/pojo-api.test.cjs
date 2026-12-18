@@ -603,3 +603,21 @@ test('disconnectFromPeer clears the filter, so a re-linked peer is reported agai
     await deadline(b.n.syncWithPeer(a.peer, id(5)));
     assert.equal(b.seen.length, before + 1);
 });
+
+test('a dial handed a transport the node already holds closes, even with retry', async t => {
+    const a = node(t), b = node(t);
+    const { port1, port2 } = new MessageChannel();
+    const held = wasm.makeMessagePortTransport(port1);
+    await deadline(Promise.all([
+        a.connectTransport(held, { serviceName: 'reuse' }),
+        b.acceptTransport(wasm.makeMessagePortTransport(port2), { serviceName: 'reuse' }),
+    ]));
+    let opens = 0;
+    const dial = a.dial({ async connect() { opens++; return held; } }, {
+        audience: { serviceName: 'reuse' }, retry: { initialDelayMilliseconds: 10, maxDelayMilliseconds: 10 },
+    });
+    const closed = await dialStatus(dial, s => s.state === 'closed');
+    assert.equal(closed.lastFailure, 'dialer returned an already registered transport');
+    assert.equal(opens, 1);
+    assert.equal((await a.getConnectedPeerIds()).length, 1, 'the existing link survives');
+});

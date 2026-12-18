@@ -59,7 +59,10 @@ export interface DialBackoff {
     healthyAfterMilliseconds?: number;
 }
 export interface Dialer {
-    /** Open a fresh transport for this attempt, without authenticating or retrying. */
+    /**
+     * Open a fresh transport for this attempt, without authenticating or retrying.
+     * Never return a cached transport: one this node already holds closes the dial.
+     */
     connect(signal: AbortSignal): Promise<Transport>;
 }
 export interface DialOptions {

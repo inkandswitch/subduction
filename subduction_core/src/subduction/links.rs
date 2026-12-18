@@ -381,6 +381,18 @@ impl<C: Clone + PartialEq, F: FutureForm> LinkRegistry<C, F> {
             .find(|l| l.connection == *conn)
             .cloned()
     }
+
+    /// Whether any peer's link uses this transport. Unlike `current_link`,
+    /// this works before a handshake has identified the peer.
+    pub(super) async fn holds(&self, conn: &C) -> bool {
+        self.inner
+            .lock()
+            .await
+            .by_peer
+            .values()
+            .flatten()
+            .any(|link| link.connection.inner() == conn)
+    }
 }
 
 #[derive(Debug)]

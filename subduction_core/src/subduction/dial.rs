@@ -30,13 +30,25 @@ use subduction_crypto::nonce::Nonce;
 /// An opener for one outbound attempt. Dropping the attempt future cancels it;
 /// the opener must clean up any resources it has not handed to the node.
 pub trait Dialer<F: FutureForm> {
-    /// The node authenticates this fresh wire before registering it.
+    /// A newly opened wire, which the node authenticates before registering.
+    ///
+    /// Two wires must be equal only if they are the same connection. The link
+    /// registry deduplicates by equality, so a wire that compares by value
+    /// (such as address and peer) would make a second socket to the same
+    /// endpoint look like the existing link. A dial whose dialer returns an
+    /// already registered wire stops.
     type Wire: Transport<F>;
-    /// Failure to open the wire. Open failures are retryable if backoff is configured.
+    /// Failure to open the wire.
     type Error: core::error::Error;
 
     /// Open a wire, without authenticating or retrying it.
     fn connect(&self) -> F::Future<'_, Result<Self::Wire, Self::Error>>;
+
+    /// Whether a dial with backoff should try again after `error`. A `false`
+    /// closes the dial, for errors that another attempt cannot fix.
+    fn is_retryable(_error: &Self::Error) -> bool {
+        true
+    }
 }
 
 /// Exponential retry with jitter (between half and all of each nominal delay).
@@ -511,6 +523,10 @@ impl Failure {
     fn stopped() -> Self {
         Self::terminal("connection attempt cancelled")
     }
+
+    fn already_registered() -> Self {
+        Self::terminal("dialer returned an already registered transport")
+    }
 }
 
 type DialNode<F, E, T, H, M> = Subduction<'static, F, E, MessageTransport<T>, H, M>;
@@ -680,13 +696,23 @@ where
         owned: &mut Owned<F, T>,
         deadline: Duration,
     ) -> Result<PeerId, Failure> {
-        let wire = self
-            .dialer
-            .connect()
-            .await
-            .map_err(|error| Failure::transient(error.to_string()))?;
+        let wire = self.dialer.connect().await.map_err(|error| Failure {
+            retryable: D::is_retryable(&error),
+            message: error.to_string(),
+        })?;
+        let Some(node) = self.node.upgrade() else {
+            *owned = Owned::Wire(wire);
+            return Err(Failure::stopped());
+        };
+
+        // A registered wire's reader is consuming its frames, so a handshake
+        // over it would stall until the attempt timeout. Take ownership only
+        // after this check: cancelling it must not disconnect another link's wire.
+        if node.links.holds(&MessageTransport::new(wire.clone())).await {
+            return Err(Failure::already_registered());
+        }
+
         *owned = Owned::Wire(wire.clone());
-        let node = self.node.upgrade().ok_or_else(Failure::stopped)?;
         let (auth, ()) = handshake::initiate::<F, _, _, _, _>(
             WireHandshake(wire),
             |WireHandshake(wire), _| (MessageTransport::new(wire), ()),
@@ -708,10 +734,9 @@ where
             .await
             .map_err(|error| Failure::terminal(error.to_string()))?;
         let Some((entry, reader)) = entry else {
-            *owned = Owned::Nothing; // This wire belongs to its existing owner.
-            return Err(Failure::terminal(
-                "dialer returned an already registered transport",
-            ));
+            // Lost a race with another registration of the same wire.
+            *owned = Owned::Nothing;
+            return Err(Failure::already_registered());
         };
 
         *owned = Owned::Registered(entry.clone());

@@ -77,6 +77,9 @@ abandon transport cleanup. A custom transport must finish disconnecting.
 If you already have an open transport, use `connectTransport()` or
 `acceptTransport()` instead.
 
+Return a new transport from each `connect` call; returning one the node
+already holds closes the dial.
+
 A discovery dial (`audience: { serviceName }`) pins the first peer it
 authenticates. If the service later presents a different key, the dial closes
 with `handshake rejected: InvalidAudience`; close it and dial again to accept
