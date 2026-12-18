@@ -12,7 +12,6 @@
 use alloc::vec::Vec;
 use async_lock::Mutex;
 use future_form::{FutureForm, Local, Sendable, future_form};
-use nonempty::NonEmpty;
 use sedimentree_core::{
     collections::{Map, Set},
     id::SedimentreeId,
@@ -28,7 +27,7 @@ use crate::{
     storage::{powerbox::StoragePowerbox, traits::Storage},
 };
 
-use super::ingest::Ingested;
+use super::{ingest::Ingested, links::LinkView};
 use sedimentree_core::codec::{decode::Decode, encode::Encode};
 
 /// Record that `peer_id` is subscribed to `sedimentree_id`.
@@ -70,7 +69,7 @@ pub(crate) async fn get_authorized_subscriber_conns<
 >(
     subscriptions: &Mutex<Map<SedimentreeId, Set<PeerId>>>,
     storage: &StoragePowerbox<Store, Auth, Async>,
-    connections: &Mutex<Map<PeerId, NonEmpty<Authenticated<Conn, Async>>>>,
+    connections: &LinkView<Conn, Async>,
     sedimentree_id: SedimentreeId,
     exclude_peer: &PeerId,
 ) -> Vec<Authenticated<Conn, Async>> {
@@ -100,16 +99,7 @@ pub(crate) async fn get_authorized_subscriber_conns<
         }
     }
 
-    let guard = connections.lock().await;
-    authorized_peers
-        .into_iter()
-        .flat_map(|pid| {
-            guard
-                .get(&pid)
-                .map(|conns| conns.iter().cloned().collect::<Vec<_>>())
-                .unwrap_or_default()
-        })
-        .collect()
+    connections.routes(&authorized_peers).await
 }
 
 /// Build one push frame per ingested item per connection, stamping each

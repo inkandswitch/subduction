@@ -40,6 +40,54 @@ freezing is optional. Shared-memory payloads are rejected. Outputs own independe
 JS memory and remain usable after shutdown. Services (storage, signers, policies,
 transports, callbacks, and cancellation signals) remain live interfaces.
 
+### Managed outbound connections
+
+Use `node.dial(dialer, options)` when the node should own connecting and
+reconnecting. Supply a `connect(signal)` function that opens a fresh
+structural `Transport` for one attempt. The node runs the handshake, registers
+the authenticated peer, and optionally calls the dialer again using `retry`.
+The dialer should honour cancellation and reject if it could not open the wire.
+
+```javascript
+const server = node.dial({
+  // openTransport is supplied by the application, not by Subduction.
+  connect: signal => openTransport(url, signal),
+}, {
+  audience: { serviceName: new URL(url).host },
+  retry: { initialDelayMilliseconds: 250, maxDelayMilliseconds: 5_000 },
+  attemptTimeoutMilliseconds: 10_000,
+  settleAfterMilliseconds: 15_000,
+});
+
+const unsubscribe = server.subscribe(status => console.log(status));
+// On a browser `online` event, for example:
+server.retryNow();
+// When the connection is no longer wanted:
+unsubscribe();
+await server.close();
+```
+
+`dial()` admits the attempt before returning. Submit any startup dials before
+performing discovery-sensitive work. `settleAfterMilliseconds` caps how long this logical
+connection counts as pending during startup or recovery, including
+backoff; expiry does not stop retries. The status flag
+`blocksLookupSettlement` reports whether the window is open.
+A handle's `close()` waits for disconnects it owns; its attempt timeout does not
+abandon transport cleanup. A custom transport must finish disconnecting.
+If you already have an open transport, use `connectTransport()` or
+`acceptTransport()` instead.
+
+The node notices a dead wire when `recvBytes()` rejects or when the transport
+calls the node's `onDisconnect` listener, so a custom transport must do at least
+one. `onDisconnect` adds a listener: keep every listener, call each once, and
+call one added after the loss right away. Return a new transport from each
+`connect` call; returning one the node already holds closes the dial.
+
+A discovery dial (`audience: { serviceName }`) pins the first peer it
+authenticates. If the service later presents a different key, the dial closes
+with `handshake rejected: InvalidAudience`; close it and dial again to accept
+the new peer. The `rediscoverOnReconnect` option has been removed.
+
 ### Watching document synchronization
 
 `loadAndWatch(id, { signal })` replays local data, emits `storageChecked`, and
@@ -80,6 +128,12 @@ state or completion of upstream forwarding. An empty peer list makes both
 predicates true; it does not establish document absence. There is no built-in
 peer deadline: timeouts/cancellation and interpreting the document contents are
 consumer responsibilities.
+
+### Connection teardown
+
+Use `await node.close()` to shut down. It stops admission and waits for teardown;
+no preliminary `disconnectAll()` call is needed or supported. To remove links
+to one peer while keeping the node usable, call `await node.disconnectFromPeer(peerId)`.
 
 ### Migration from wrapper classes
 

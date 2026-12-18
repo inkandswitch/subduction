@@ -53,6 +53,43 @@ export type PeerResults = Record<PeerId, PeerSyncResult>;
 export interface SedimentreeHeads { id: SedimentreeId; heads: CommitId[] }
 export type TransportAudience = { expectedPeerId: PeerId; serviceName?: never } | { serviceName: string; expectedPeerId?: never };
 
+/** `initialDelayMilliseconds` must be positive, and `maxDelayMilliseconds` at least `initialDelayMilliseconds`. */
+export interface DialBackoff {
+    /** Default: 250. */
+    initialDelayMilliseconds?: number;
+    /** Default: 30000. */
+    maxDelayMilliseconds?: number;
+    /** How long a link must last to reset backoff and renew the recovery window. 0 counts every link. Default: 5000. */
+    healthyAfterMilliseconds?: number;
+}
+export interface Dialer {
+    /**
+     * Open a fresh transport for this attempt, without authenticating or retrying.
+     * Never return a cached transport: one this node already holds closes the dial.
+     */
+    connect(signal: AbortSignal): Promise<Transport>;
+}
+export interface DialOptions {
+    /** Omit to disable automatic retries. */
+    retry?: DialBackoff;
+    audience: TransportAudience;
+    attemptTimeoutMilliseconds?: number;
+    /** Maximum settlement wait per startup or recovery window. Omit to never block. */
+    settleAfterMilliseconds?: number;
+}
+export interface DialStatus {
+    state: "connecting" | "connected" | "backoff" | "closed";
+    peerId?: PeerId;
+    lastFailure?: string;
+    blocksLookupSettlement: boolean;
+}
+export interface DialHandle {
+    readonly status: DialStatus;
+    subscribe(listener: (status: DialStatus) => void): () => void;
+    retryNow(): void;
+    close(): Promise<void>;
+}
+
 /** Data arguments are converted synchronously into owned Rust values before the
  * returned promise is scheduled. No input is consumed or detached. Outputs need
  * no disposal. Services are retained interfaces, not snapshots. */
@@ -95,10 +132,10 @@ export class Subduction {
     connectDiscover(address: string | URL, serviceName?: string): Promise<PeerId>;
     connectLongPoll(address: string, expectedPeerId: PeerId): Promise<PeerId>;
     connectDiscoverLongPoll(address: string, serviceName?: string): Promise<PeerId>;
+    dial(dialer: Dialer, options: DialOptions): DialHandle;
     connectTransport(transport: Transport, audience: TransportAudience): Promise<PeerId>;
     acceptTransport(transport: Transport, audience: TransportAudience): Promise<PeerId>;
     static link(a: Subduction, b: Subduction): Promise<void>;
-    disconnectAll(): Promise<void>;
     disconnectFromPeer(peer: PeerId): Promise<boolean>;
     publishEphemeral(topic: Topic, payload: Uint8Array): Promise<void>;
     subscribeEphemeral(topics: readonly Topic[]): Promise<void>;

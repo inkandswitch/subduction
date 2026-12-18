@@ -273,7 +273,7 @@ mod id {
 
         // ConnectionId operations
         group.bench_function("connection_id/new", |b| {
-            b.iter(|| ConnectionId::new(black_box(42usize)));
+            b.iter(|| ConnectionId::new(black_box(42)));
         });
 
         group.bench_function("connection_id/compare", |b| {
@@ -739,7 +739,7 @@ mod collections {
                     b.iter(|| {
                         let mut map: BTreeMap<ConnectionId, usize> = BTreeMap::new();
                         for i in 0..size {
-                            map.insert(ConnectionId::new(i), i);
+                            map.insert(ConnectionId::new(i as u64), i);
                         }
                         map
                     });
@@ -750,9 +750,10 @@ mod collections {
                 BenchmarkId::new("btreemap_connection_id/lookup", size),
                 &size,
                 |b, &size| {
-                    let map: BTreeMap<ConnectionId, usize> =
-                        (0..size).map(|i| (ConnectionId::new(i), i)).collect();
-                    let lookup_key = ConnectionId::new(size / 2);
+                    let map: BTreeMap<ConnectionId, usize> = (0..size)
+                        .map(|i| (ConnectionId::new(i as u64), i))
+                        .collect();
+                    let lookup_key = ConnectionId::new((size / 2) as u64);
                     b.iter(|| map.get(black_box(&lookup_key)));
                 },
             );

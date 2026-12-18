@@ -11,13 +11,13 @@
 
 use alloc::{sync::Arc, vec::Vec};
 
+#[cfg(test)]
 use async_lock::Mutex;
 use dupe::Dupe;
 use future_form::{FutureForm, Local, Sendable, future_form};
-use nonempty::NonEmpty;
-use sedimentree_core::collections::Map;
 use subduction_core::{
     authenticated::Authenticated, connection::Connection, handler::Handler, peer::id::PeerId,
+    subduction::links::LinkView,
 };
 
 use crate::{
@@ -27,7 +27,7 @@ use crate::{
 };
 
 /// Subduction's connections, by peer.
-pub type Connections<Conn, Async> = Arc<Mutex<Map<PeerId, NonEmpty<Authenticated<Conn, Async>>>>>;
+pub type Connections<Conn, Async> = LinkView<Conn, Async>;
 
 /// Receives the [`MessageOutcome`] of each keyhive frame a [`KeyhiveHandler`]
 /// handles without error.
@@ -96,13 +96,8 @@ impl<Async: FutureForm, Conn> KeyhiveConnection<Async> for PeerConnections<Conn,
     fn send(&self, message: SignedMessage) -> Async::Future<'_, Result<(), Self::SendError>> {
         Async::from_future(async move {
             let frame = KeyhiveMessage::from_signed(&message);
-            let conns: Vec<Authenticated<Conn, Async>> = self
-                .connections
-                .lock()
-                .await
-                .get(&self.peer)
-                .map(|conns| conns.iter().cloned().collect())
-                .unwrap_or_default();
+            let conns: Vec<Authenticated<Conn, Async>> =
+                self.connections.routes(&[self.peer]).await;
             let mut error = PeerSendError::NotConnected;
             for conn in conns {
                 match conn.send(&frame).await {
@@ -226,12 +221,12 @@ where
     /// removal, so the check runs again after it and registers the peer
     /// back if so.
     pub async fn remove_peer(&self, peer: PeerId) {
-        if self.connections.lock().await.contains_key(&peer) {
+        if !self.connections.routes(&[peer]).await.is_empty() {
             return;
         }
 
         self.protocol.remove_peer(&keyhive_peer(peer)).await;
-        if self.connections.lock().await.contains_key(&peer) {
+        if !self.connections.routes(&[peer]).await.is_empty() {
             self.add_peer(peer).await;
         }
     }
@@ -304,8 +299,9 @@ impl<Async: FutureForm, K, Store, Conn, Obs> Handler<Async, Conn>
 mod tests {
     use alloc::vec;
 
-    use subduction_core::connection::test_utils::{
-        ChannelMockConnection, ChannelMockConnectionHandle,
+    use subduction_core::{
+        connection::test_utils::{ChannelMockConnection, ChannelMockConnectionHandle},
+        subduction::links::LinkRegistry,
     };
 
     use super::*;
@@ -319,7 +315,9 @@ mod tests {
 
     const PEER: PeerId = PeerId::new([7; 32]);
 
-    async fn make_handler() -> TestHandler {
+    type TestRegistry = LinkRegistry<MockConn, Local>;
+
+    async fn make_handler() -> (TestHandler, TestRegistry) {
         let keyhive = make_keyhive().await;
         let peer_id = keyhive_peer_id(&keyhive);
         let card = keyhive.generate_contact_card().await.unwrap();
@@ -329,43 +327,39 @@ mod tests {
             peer_id,
             card.to_bytes(),
         );
-        KeyhiveHandler::new(Arc::new(protocol), Arc::default(), ())
+        let links = TestRegistry::default();
+        (
+            KeyhiveHandler::new(Arc::new(protocol), links.view(), ()),
+            links,
+        )
     }
 
-    async fn connect(handler: &TestHandler) -> ChannelMockConnectionHandle<KeyhiveMessage> {
+    async fn connect(links: &TestRegistry) -> ChannelMockConnectionHandle<KeyhiveMessage> {
         let (conn, handle) = MockConn::new_with_handle(PEER);
         let conn = conn.authenticated();
-        let mut connections = handler.connections.lock().await;
-        match connections.get_mut(&PEER) {
-            Some(conns) => conns.push(conn),
-            None => {
-                connections.insert(PEER, NonEmpty::new(conn));
-            }
-        }
+        links.add_for_test(conn).await;
         handle
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn remove_peer_keeps_a_peer_that_has_a_connection_again() {
-        let handler = make_handler().await;
-        let _handle = connect(&handler).await;
+        let (handler, links) = make_handler().await;
+        let _handle = connect(&links).await;
         handler.add_peer(PEER).await;
 
         handler.remove_peer(PEER).await;
         assert!(handler.protocol.has_peer(&keyhive_peer(PEER)).await);
-
-        handler.connections.lock().await.clear();
+        links.remove_peer_for_test(PEER).await;
         handler.remove_peer(PEER).await;
         assert!(!handler.protocol.has_peer(&keyhive_peer(PEER)).await);
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_frame_is_sent_on_the_first_connection_that_accepts_it() {
-        let handler = make_handler().await;
-        drop(connect(&handler).await);
-        let open = connect(&handler).await;
+        let (handler, links) = make_handler().await;
+        drop(connect(&links).await);
+        let open = connect(&links).await;
         let message = SignedMessage::new(vec![1, 2, 3]);
-
         handler
             .peer_connections(PEER)
             .send(message.clone())

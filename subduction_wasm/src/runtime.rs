@@ -13,15 +13,16 @@ use alloc::{
 use core::{
     cell::{Cell, RefCell},
     future::Future,
+    pin::pin,
     time::Duration,
 };
 use future_form::Local;
 use futures::{
     FutureExt,
-    future::{AbortHandle, Abortable, LocalBoxFuture, Shared},
+    future::{AbortHandle, Abortable, Either, LocalBoxFuture, Shared, select},
 };
-use subduction_core::{spawn::Spawn, timeout::Timeout, transport::Transport};
-use wasm_bindgen::JsValue;
+use subduction_core::{clock::Clock, spawn::Spawn, timeout::Timeout, transport::Transport};
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 
 #[cfg(all(test, target_arch = "wasm32"))]
 mod tests;
@@ -214,11 +215,14 @@ impl Runtime {
             };
         }
         let id = self.0.id();
+        let lost = Lost::default();
+        lost.listen(&inner);
         let transport = ManagedTransport(Rc::new(TransportState {
             inner,
             id,
             owner: Rc::downgrade(&self.0),
             disconnect: RefCell::new(None),
+            lost,
         }));
         self.0.transports.borrow_mut().insert(id, transport.clone());
         TransportLease {
@@ -227,12 +231,7 @@ impl Runtime {
         }
     }
     /// Starts shutdown synchronously; the supervisor outlives every waiter.
-    pub(crate) fn close(
-        &self,
-        shutdown: impl FnOnce() + 'static,
-        cleanup: LocalBoxFuture<'static, ()>,
-        timeout: Duration,
-    ) {
+    pub(crate) fn close<S: FnOnce()>(&self, shutdown: S, timeout: Duration) {
         if self.0.closing.replace(true) {
             return;
         }
@@ -245,7 +244,7 @@ impl Runtime {
         for transport in transports {
             drop(transport.start_disconnect());
         }
-        self.0.spawner.spawn(cleanup);
+
         let runtime = self.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let timed_out = JsTimeout
@@ -300,7 +299,8 @@ impl Runtime {
             .unwrap_or_else(|| Err(closed_error()))
     }
 }
-fn closed_error() -> JsValue {
+
+pub(crate) fn closed_error() -> JsValue {
     let error = js_sys::Error::new("Subduction is closing or closed");
     error.set_name("SubductionClosedError");
     error.into()
@@ -312,6 +312,69 @@ struct TransportState {
     id: u64,
     owner: Weak<State>,
     disconnect: RefCell<Option<Disconnect>>,
+    lost: Lost,
+}
+
+/// Closed once the transport calls the node's `onDisconnect` listener.
+///
+/// A transport whose pending `recvBytes()` never settles after the wire dies
+/// would otherwise leave its link registered, and a dial would never redial.
+#[derive(Debug, Clone)]
+struct Lost {
+    signal: async_channel::Sender<()>,
+    closed: async_channel::Receiver<()>,
+}
+
+impl Default for Lost {
+    fn default() -> Self {
+        let (signal, closed) = async_channel::bounded(1);
+        Self { signal, closed }
+    }
+}
+
+impl Lost {
+    /// Register with the transport. The listener becomes a JS-owned function,
+    /// so a transport that calls it late or twice never reaches freed memory.
+    fn listen(&self, transport: &JsTransport) {
+        let lost = self.signal.clone();
+        let listener = Closure::<dyn Fn()>::new(move || {
+            lost.close();
+        })
+        .into_js_value();
+        if let Err(error) = transport.js_on_disconnect(listener.unchecked_ref()) {
+            tracing::warn!(
+                ?error,
+                "transport onDisconnect threw; relying on recvBytes to report loss"
+            );
+        }
+    }
+
+    async fn wait(&self) {
+        // Nothing is ever sent, so this returns only once the channel closes.
+        let _ = self.closed.recv().await;
+    }
+
+    /// Run `io`, but end it with `Disconnected` once the transport reports
+    /// loss and `io` still has not finished one event-loop turn later.
+    ///
+    /// A JS promise settles in a later microtask even when its data is ready,
+    /// so frames that arrived before the loss are still read in that turn,
+    /// while a read that would never settle ends.
+    async fn guard<T, Io: Future<Output = Result<T, JsTransportError>>>(
+        &self,
+        io: Io,
+    ) -> Result<T, JsTransportError> {
+        let mut io = pin!(io);
+        if let Either::Left((result, _)) = select(io.as_mut(), pin!(self.wait())).await {
+            return result;
+        }
+
+        let timer = JsTimeout;
+        match select(io, timer.sleep(Duration::ZERO)).await {
+            Either::Left((result, _)) => result,
+            Either::Right(((), _)) => Err(JsTransportError::Disconnected),
+        }
+    }
 }
 /// A node-owned transport with idempotent, tracked cleanup.
 #[derive(Debug, Clone)]
@@ -363,10 +426,11 @@ impl Transport<Local> for ManagedTransport {
     type RecvError = JsTransportError;
     type DisconnectionError = JsTransportError;
     fn send_bytes(&self, bytes: &[u8]) -> LocalBoxFuture<'_, Result<(), Self::SendError>> {
-        self.0.inner.send_bytes(bytes)
+        let send = self.0.inner.send_bytes(bytes);
+        self.0.lost.guard(send).boxed_local()
     }
     fn recv_bytes(&self) -> LocalBoxFuture<'_, Result<Vec<u8>, Self::RecvError>> {
-        self.0.inner.recv_bytes()
+        self.0.lost.guard(self.0.inner.recv_bytes()).boxed_local()
     }
     fn disconnect(&self) -> LocalBoxFuture<'_, Result<(), Self::DisconnectionError>> {
         // Explicit calls and core's spawned failure cleanup share the same
@@ -385,6 +449,10 @@ pub(crate) struct TransportLease {
     disconnect_on_drop: bool,
 }
 impl TransportLease {
+    pub(crate) fn is_fresh(&self) -> bool {
+        self.disconnect_on_drop
+    }
+
     pub(crate) fn transport(&self) -> ManagedTransport {
         self.transport.clone()
     }

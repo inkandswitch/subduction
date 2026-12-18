@@ -22,10 +22,21 @@ pub const DEFAULT_LOCAL_SERVICE_NAME: &str = "subduction:local";
 
 #[wasm_bindgen(typescript_custom_section)]
 const TS: &str = r#"
+/**
+ * A byte transport the node authenticates and owns. A node reads with
+ * `recvBytes` and learns of a dead wire from either signal below, so a
+ * transport must give at least one.
+ */
 export interface Transport {
     sendBytes(bytes: Uint8Array): Promise<void>;
+    /** Reject pending and later calls once the wire is closed. */
     recvBytes(): Promise<Uint8Array>;
     disconnect(): Promise<void>;
+    /**
+     * Add a listener for loss of the wire. Keep every listener, since the
+     * application and the node may both register; call each once; call one
+     * added after the loss right away. The node treats a call as a lost link.
+     */
     onDisconnect(callback: () => void): void;
 }
 "#;
@@ -40,9 +51,10 @@ extern "C" {
     fn js_recv_bytes(this: &JsTransport) -> Result<Promise, JsValue>;
     #[wasm_bindgen(method, catch, js_name = disconnect)]
     fn js_disconnect(this: &JsTransport) -> Result<Promise, JsValue>;
-    /// Install the node's disconnect observer.
-    #[wasm_bindgen(method, js_name = onDisconnect)]
-    pub fn js_on_disconnect(this: &JsTransport, callback: &js_sys::Function);
+    /// Add a disconnect listener. The node treats its call as loss of the wire.
+    #[wasm_bindgen(method, catch, js_name = onDisconnect)]
+    pub fn js_on_disconnect(this: &JsTransport, callback: &js_sys::Function)
+    -> Result<(), JsValue>;
 }
 impl core::fmt::Debug for JsTransport {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -135,6 +147,10 @@ pub enum JsTransportError {
     /// Receive failed.
     #[error("Recv error")]
     Recv(JsValue),
+
+    /// The transport reported through `onDisconnect` that its wire is gone.
+    #[error("transport disconnected")]
+    Disconnected,
 }
 impl From<JsTransportError> for JsValue {
     fn from(err: JsTransportError) -> Self {

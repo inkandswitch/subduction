@@ -58,9 +58,9 @@ struct RemoveSubscriptions {
 
 When a peer disconnects (all connections closed), the server automatically removes them from all subscription sets.
 
-### Reconnection Restoration
+### After a Redial
 
-Subduction tracks outgoing subscriptions per peer. After a successful reconnection, the client can automatically restore subscriptions by re-sending `BatchSyncRequest { subscribe: true }` for each tracked sedimentree. See [reconnection.md](./reconnection.md) for details.
+Subscriptions are not replayed when a dial replaces a lost link. Watches re-subscribe on the new link by themselves; a subscription made with `sync_with_peer` must be requested again. See [dialers](../dialers.md#after-a-redial).
 
 ## Subscription State
 

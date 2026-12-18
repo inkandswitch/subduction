@@ -1,6 +1,7 @@
 //! Tokio implementations for [`WebSocket`][crate::websocket::WebSocket]s.
 
 use core::time::Duration;
+use std::sync::OnceLock;
 
 use future_form::Sendable;
 use futures::{
@@ -8,10 +9,15 @@ use futures::{
     future::BoxFuture,
     stream::{AbortHandle, Abortable},
 };
-use subduction_core::spawn::Spawn;
-use tokio_util::task::TaskTracker;
 
-use subduction_core::timeout::{TimedOut, Timeout};
+use subduction_core::{
+    clock::Clock,
+    spawn::Spawn,
+    timeout::{TimedOut, Timeout},
+    timestamp::TimestampSeconds,
+};
+use tokio::time::Instant;
+use tokio_util::task::TaskTracker;
 
 #[cfg(feature = "tokio_client_any")]
 pub mod client;
@@ -73,6 +79,21 @@ impl Spawn<Sendable> for TrackedTokioSpawn {
 /// Tokio-backed timeout wrapper.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TimeoutTokio;
+
+impl Clock<Sendable> for TimeoutTokio {
+    fn monotonic() -> Duration {
+        static ORIGIN: OnceLock<Instant> = OnceLock::new();
+        ORIGIN.get_or_init(tokio::time::Instant::now).elapsed()
+    }
+
+    fn wall_time() -> TimestampSeconds {
+        TimestampSeconds::now()
+    }
+
+    fn sleep(&self, duration: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(tokio::time::sleep(duration))
+    }
+}
 
 impl Timeout<Sendable> for TimeoutTokio {
     fn timeout<'a, T: 'a>(

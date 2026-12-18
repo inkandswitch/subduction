@@ -7,16 +7,18 @@ use future_form::Local;
 use futures::FutureExt;
 use subduction_core::{
     authenticated::Authenticated,
+    clock::Clock,
     peer::id::PeerId,
     spawn::Spawn,
     timeout::{TimedOut, Timeout},
+    timestamp::TimestampSeconds,
     transport::Transport,
 };
 use subduction_http_longpoll::{
     client::HttpLongPollClient, session::SessionId, transport::HttpLongPollTransport,
 };
 use thiserror::Error;
-use wasm_bindgen::{closure::Closure, prelude::*};
+use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
 /// Timeout backed by the host's setTimeout, also usable outside browsers.
@@ -49,6 +51,46 @@ impl Timeout<Local> for JsTimeout {
         .boxed_local()
     }
 }
+
+#[wasm_bindgen(inline_js = r#"
+// Capture the clock at module load; connection removal reads it under the
+// core registry lock and must not look up an application callback there.
+const performance = globalThis.performance;
+const readClock = typeof performance?.now === 'function'
+    ? performance.now.bind(performance) : Date.now.bind(Date);
+let last = 0;
+export function monotonicMilliseconds() {
+    const elapsed = readClock();
+    if (Number.isFinite(elapsed) && elapsed > last) last = elapsed;
+    return last;
+}
+
+"#)]
+extern "C" {
+    #[wasm_bindgen(js_name = monotonicMilliseconds)]
+    fn monotonic_milliseconds() -> f64;
+}
+
+impl Clock<Local> for JsTimeout {
+    fn monotonic() -> Duration {
+        Duration::from_secs_f64(monotonic_milliseconds().max(0.0) / 1000.0)
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn wall_time() -> TimestampSeconds {
+        TimestampSeconds::new((js_sys::Date::now() / 1000.0) as u64)
+    }
+
+    fn sleep(&self, duration: Duration) -> futures::future::LocalBoxFuture<'_, ()> {
+        async move {
+            let _ = self
+                .timeout(duration, core::future::pending::<()>().boxed_local())
+                .await;
+        }
+        .boxed_local()
+    }
+}
+
 struct ClearTimer(JsValue);
 impl Drop for ClearTimer {
     fn drop(&mut self) {
@@ -118,17 +160,14 @@ impl WasmHttpLongPoll {
     /// Propagates disconnect failures.
     pub async fn disconnect(&self) -> Result<(), WasmHttpLongPollError> {
         Transport::<Local>::disconnect(&self.inner).await?;
-        self.on_disconnect.take_and_fire();
+        self.on_disconnect.fire();
         Ok(())
     }
-    /// Install the disconnect observer.
+
+    /// Add a listener for this transport's disconnect. Each listener fires once.
     #[wasm_bindgen(js_name = onDisconnect)]
     pub fn on_disconnect(&self, callback: js_sys::Function) {
-        self.on_disconnect.set(Closure::<dyn Fn()>::new(move || {
-            if let Err(e) = callback.call0(&JsValue::NULL) {
-                tracing::error!("onDisconnect callback threw: {e:?}");
-            }
-        }));
+        self.on_disconnect.add(callback);
     }
 }
 fn make_client(url: &str) -> HttpLongPollClient<FetchHttpClient> {
@@ -142,8 +181,8 @@ fn host_from_url(url: &str) -> String {
         .into()
 }
 #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-fn js_now() -> subduction_core::timestamp::TimestampSeconds {
-    subduction_core::timestamp::TimestampSeconds::new((js_sys::Date::now() / 1000.0) as u64)
+fn js_now() -> TimestampSeconds {
+    TimestampSeconds::new((js_sys::Date::now() / 1000.0) as u64)
 }
 pub(crate) async fn connect_authenticated(
     url: &str,

@@ -23,6 +23,8 @@ use core::cell::RefCell;
 use js_sys::{Function, Promise, Uint8Array};
 use wasm_bindgen::prelude::*;
 
+use super::OnDisconnect;
+
 // ---------------------------------------------------------------------------
 // MessagePort bindings
 // ---------------------------------------------------------------------------
@@ -79,7 +81,7 @@ pub struct WasmMessagePortTransport {
     port: Rc<Port>,
     queue: SharedQueue,
     _onmessage: Closure<dyn FnMut(JsValue)>,
-    on_disconnect: RefCell<Option<Function>>,
+    on_disconnect: OnDisconnect,
 }
 
 impl core::fmt::Debug for WasmMessagePortTransport {
@@ -127,7 +129,7 @@ impl WasmMessagePortTransport {
             port: Rc::new(port),
             queue,
             _onmessage: onmessage,
-            on_disconnect: RefCell::new(None),
+            on_disconnect: OnDisconnect::default(),
         }
     }
 
@@ -182,20 +184,16 @@ impl WasmMessagePortTransport {
         for (_, reject) in waiters {
             drop(reject.call1(&JsValue::NULL, &error));
         }
-        let cb_opt = self.on_disconnect.borrow_mut().take();
-        if let Some(cb) = cb_opt
-            && let Err(e) = cb.call0(&JsValue::NULL)
-        {
-            tracing::error!("onDisconnect callback threw: {e:?}");
-        }
+
+        self.on_disconnect.fire();
         resolved_void()
     }
 
-    /// Register a callback to be invoked when the transport disconnects.
+    /// Add a listener for this transport's disconnect. Each listener fires once.
     /// Part of the [`Transport`](super::JsTransport) interface contract.
     #[wasm_bindgen(js_name = onDisconnect)]
     pub fn on_disconnect(&self, callback: &js_sys::Function) {
-        *self.on_disconnect.borrow_mut() = Some(callback.clone());
+        self.on_disconnect.add(callback.clone());
     }
 }
 

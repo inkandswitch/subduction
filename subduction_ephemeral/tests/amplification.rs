@@ -15,10 +15,8 @@
 
 use std::{sync::Arc, time::Duration};
 
-use async_lock::Mutex;
 use future_form::Sendable;
 use nonempty::NonEmpty;
-use sedimentree_core::collections::Map;
 use subduction_core::{
     authenticated::{Authenticated, Direction},
     connection::test_utils::{ChannelMockConnection, TokioSpawn},
@@ -44,7 +42,8 @@ type EphConn = ChannelMockConnection<EphemeralMessage>;
 type EphAuth = Authenticated<EphConn, Sendable>;
 type EphHandle =
     subduction_core::connection::test_utils::ChannelMockConnectionHandle<EphemeralMessage>;
-type Connections = Arc<Mutex<Map<PeerId, NonEmpty<EphAuth>>>>;
+type Connections = subduction_core::subduction::links::LinkRegistry<EphConn, Sendable>;
+type Routes = subduction_core::subduction::links::LinkView<EphConn, Sendable>;
 
 const TEST_CLOCK_SECS: TimestampSeconds = TimestampSeconds::new(1_000);
 
@@ -56,7 +55,7 @@ type OpenHandler =
     Arc<EphemeralHandler<Sendable, EphConn, OpenEphemeralPolicy, FakeClock, TokioSpawn>>;
 
 fn make_open_handler(
-    connections: Connections,
+    connections: Routes,
 ) -> (OpenHandler, async_channel::Receiver<EphemeralEvent>) {
     let (handler, rx) = EphemeralHandler::new(
         connections,
@@ -71,10 +70,7 @@ fn make_open_handler(
 async fn register_peer(connections: &Connections, peer_id: PeerId) -> (EphAuth, EphHandle) {
     let (conn, handle) = ChannelMockConnection::new_with_handle(peer_id);
     let auth = Authenticated::new_for_test(conn, peer_id, Direction::Dialed);
-    connections
-        .lock()
-        .await
-        .insert(peer_id, NonEmpty::new(auth.clone()));
+    connections.add_for_test(auth.clone()).await;
     (auth, handle)
 }
 
@@ -168,8 +164,8 @@ async fn setup_publishing_server() -> (
     EphHandle,
     EphemeralMessage,
 ) {
-    let connections: Connections = Arc::new(Mutex::new(Map::new()));
-    let (handler, event_rx) = make_open_handler(connections.clone());
+    let connections: Connections = Connections::default();
+    let (handler, event_rx) = make_open_handler(connections.view());
 
     let topic = Topic::new([0x42; 32]);
     let server_signer = MemorySigner::generate();
@@ -270,8 +266,8 @@ async fn publish_bounce_back_triggers_re_fanout_to_other_subscribers() -> TestRe
 /// regardless of which relay is the latest hop.
 #[tokio::test]
 async fn server_dedupes_same_message_arriving_via_two_relays() -> TestResult {
-    let connections: Connections = Arc::new(Mutex::new(Map::new()));
-    let (handler, event_rx) = make_open_handler(connections.clone());
+    let connections: Connections = Connections::default();
+    let (handler, event_rx) = make_open_handler(connections.view());
 
     let topic = Topic::new([0x77; 32]);
     let originator_signer = MemorySigner::generate();
@@ -339,18 +335,17 @@ async fn server_dedupes_same_message_arriving_via_two_relays() -> TestResult {
 #[tokio::test]
 async fn triangle_topology_does_not_exponentially_amplify() -> TestResult {
     // Each server has its own connections map + handler.
-    let conns1: Connections = Arc::new(Mutex::new(Map::new()));
-    let conns2: Connections = Arc::new(Mutex::new(Map::new()));
-    let conns3: Connections = Arc::new(Mutex::new(Map::new()));
+    let conns1: Connections = Connections::default();
+    let conns2: Connections = Connections::default();
+    let conns3: Connections = Connections::default();
 
-    let (h1, _rx1) = make_open_handler(conns1.clone());
-    let (h2, rx2) = make_open_handler(conns2.clone());
-    let (h3, rx3) = make_open_handler(conns3.clone());
+    let (h1, _rx1) = make_open_handler(conns1.view());
+    let (h2, rx2) = make_open_handler(conns2.view());
+    let (h3, rx3) = make_open_handler(conns3.view());
 
     let topic = Topic::new([0x88; 32]);
     let orig_signer = MemorySigner::generate();
     let orig_peer = PeerId::from(Signer::<Sendable>::verifying_key(&orig_signer));
-
     let p1 = peer(1);
     let p2 = peer(2);
     let p3 = peer(3);
@@ -488,8 +483,8 @@ async fn triangle_topology_does_not_exponentially_amplify() -> TestResult {
 /// the cache regardless of which peer it arrives through.
 #[tokio::test]
 async fn relay_does_not_refanout_after_seeing_its_own_outbound_come_back() -> TestResult {
-    let connections: Connections = Arc::new(Mutex::new(Map::new()));
-    let (handler, _rx) = make_open_handler(connections.clone());
+    let connections: Connections = Connections::default();
+    let (handler, _rx) = make_open_handler(connections.view());
 
     let topic = Topic::new([0x99; 32]);
     let originator_signer = MemorySigner::generate();
@@ -578,8 +573,8 @@ fn first_ephemeral(msgs: Vec<EphemeralMessage>) -> Option<EphemeralMessage> {
 /// No callback re-fire, no fan-out, no panic on the bad signature.
 #[tokio::test]
 async fn cross_edge_duplicate_with_corrupted_signature_is_dropped_silently() -> TestResult {
-    let connections: Connections = Arc::new(Mutex::new(Map::new()));
-    let (handler, event_rx) = make_open_handler(connections.clone());
+    let connections: Connections = Connections::default();
+    let (handler, event_rx) = make_open_handler(connections.view());
 
     let topic = Topic::new([0xAB; 32]);
     let signer = MemorySigner::generate();
