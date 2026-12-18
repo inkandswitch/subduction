@@ -39,7 +39,6 @@ pub enum ClientConnectError {
 /// construct a fresh client and drive its returned tasks.
 #[derive(Debug, Clone)]
 pub struct TokioWebSocketClient {
-    address: Uri,
     socket: WebSocket<ConnectStream, Sendable>,
 }
 
@@ -191,7 +190,7 @@ impl TokioWebSocketClient {
         let listener_socket = authenticated.inner().clone();
         let listener = ListenerTask::new(async move { listener_socket.listen().await }.boxed());
         let sender = SenderTask::new(sender_fut);
-        let authenticated_client = authenticated.map(|socket| Self { address, socket });
+        let authenticated_client = authenticated.map(|socket| Self { socket });
 
         Ok((authenticated_client, listener, sender, keepalive_task))
     }
@@ -267,8 +266,10 @@ impl Connection<Sendable, SyncMessage> for TokioWebSocketClient {
     }
 }
 
+/// Identity, not address: the link registry deduplicates by equality, and two
+/// sessions to the same server are separate connections.
 impl PartialEq for TokioWebSocketClient {
     fn eq(&self, other: &Self) -> bool {
-        self.address == other.address && self.socket.peer_id() == other.socket.peer_id()
+        self.socket == other.socket
     }
 }

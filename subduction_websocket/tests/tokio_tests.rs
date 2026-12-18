@@ -7,6 +7,7 @@ use sedimentree_core::{
 };
 use std::{
     collections::BTreeSet,
+    future::IntoFuture,
     net::SocketAddr,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -837,5 +838,62 @@ async fn bidirectional_sync_multiple_commits() -> TestResult {
         client_commits.len()
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_sessions_to_one_server_are_distinct_links() -> TestResult {
+    init_tracing();
+
+    let server_signer = test_signer(0);
+    let client_signer = test_signer(1);
+    let server_peer_id = PeerId::from(server_signer.verifying_key());
+
+    let (server_subduction, listener_fut, manager_fut) = {
+        let (sub, _handler, lfut, mfut) = setup_server_subduction(server_signer);
+        (sub, lfut, mfut)
+    };
+
+    tokio::spawn(listener_fut);
+    tokio::spawn(manager_fut);
+    let server = TokioWebSocketServer::new(
+        "127.0.0.1:0".parse()?,
+        HANDSHAKE_MAX_DRIFT,
+        DEFAULT_MAX_MESSAGE_SIZE,
+        server_subduction,
+    )
+    .await?;
+    let bound = server.address();
+
+    let (client, _, listener_fut, actor_fut) = setup_client_subduction(client_signer.clone());
+    tokio::spawn(actor_fut);
+    tokio::spawn(listener_fut);
+
+    let uri: Uri = format!("ws://{}:{}", bound.ip(), bound.port()).parse()?;
+    let open = || {
+        let uri = uri.clone();
+        let signer = client_signer.clone();
+        async move {
+            let (session, listener, sender, _keepalive) =
+                TokioWebSocketClient::new(uri, signer, Audience::known(server_peer_id)).await?;
+            tokio::spawn(listener.into_future());
+            tokio::spawn(sender.into_future());
+            TestResult::Ok(session)
+        }
+    };
+
+    let first = open().await?;
+    let second = open().await?;
+
+    // Two sockets to the same server and peer are still two connections.
+    assert_ne!(first, second);
+    for session in [first, second] {
+        assert!(
+            client.add_connection(session).await?,
+            "a fresh session registers as its own link"
+        );
+    }
+
+    assert_eq!(client.connection_count(&server_peer_id).await, 2);
     Ok(())
 }
