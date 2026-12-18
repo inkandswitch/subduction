@@ -8,6 +8,9 @@ use crate::entropy::OsEntropy;
 ///
 /// 128 bits provides sufficient collision resistance for replay protection
 /// within a ~5 minute window, especially when combined with timestamps.
+///
+/// Draw one with [`from_entropy`](Self::from_entropy).
+/// `random`, from the platform's RNG, needs the `getrandom` feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[cfg_attr(feature = "bolero", derive(bolero::generator::TypeGenerator))]
@@ -37,7 +40,7 @@ impl Nonce {
     /// Create a nonce from a raw `u128` value.
     ///
     /// This is intended for testing and deserialization. Production code should
-    /// use [`Nonce::random()`] to ensure cryptographic uniqueness.
+    /// use [`Nonce::from_entropy`] to ensure cryptographic uniqueness.
     #[must_use]
     pub const fn from_u128(value: u128) -> Self {
         Self(value.to_le_bytes())
@@ -52,7 +55,7 @@ impl Nonce {
     /// Create a nonce from raw bytes.
     ///
     /// This is intended for deserialization. Production code should use
-    /// [`Nonce::random()`] to ensure cryptographic uniqueness.
+    /// [`Nonce::from_entropy`] to ensure cryptographic uniqueness.
     #[must_use]
     pub const fn from_bytes(bytes: [u8; 16]) -> Self {
         Self(bytes)

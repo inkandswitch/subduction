@@ -10,7 +10,7 @@
 //! | Source                   | Use                                              |
 //! |--------------------------|--------------------------------------------------|
 //! | [`OsEntropy`]            | The platform's RNG, with the `getrandom` feature |
-//! | [`DeterministicEntropy`] | Reproducible bytes from a seed, for tests only   |
+//! | `DeterministicEntropy`   | Reproducible bytes from a seed (`test_utils`)    |
 //! | Your own type            | A hardware RNG, or any other secure source       |
 //!
 //! ```
@@ -22,8 +22,7 @@
 //! # }
 //! ```
 
-#[cfg(any(test, feature = "test_utils"))]
-use alloc::sync::Arc;
+use alloc::{boxed::Box, sync::Arc};
 #[cfg(any(test, feature = "test_utils"))]
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -33,6 +32,28 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// `crypto.getRandomValues` in a browser, and hardware RNGs. A source that
 /// can fail should panic, as [`OsEntropy`] does; the node has no way to
 /// carry on without randomness.
+///
+/// # Trust
+///
+/// Nothing checks the bytes an implementation returns. Handshake nonces,
+/// generated signing keys, and the node's other random values are only as
+/// unpredictable as the source: one that returns zeros gives every nonce the
+/// same value and [`MemorySigner::generate_with`] the all-zero key. Use a
+/// cryptographically secure source outside tests. (The Wasm bindings do probe
+/// an `entropy` function passed from JS, since a JS callback is easier to get
+/// wrong, such as by returning a promise.)
+///
+/// [`MemorySigner::generate_with`]: crate::signer::memory::MemorySigner::generate_with
+///
+/// # Sharing
+///
+/// `&E`, [`Arc<E>`] and [`Box<E>`] are sources too, so one hardware RNG can
+/// serve several nodes: `builder.entropy(Arc::clone(&rng))`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not an entropy source",
+    label = "needs a source of random bytes",
+    note = "`OsEntropy` is a source only with the `getrandom` feature; without it, pass your own to `.entropy(…)`"
+)]
 pub trait Entropy {
     /// Fill `buf` with random bytes.
     fn fill(&self, buf: &mut [u8]);
@@ -42,6 +63,24 @@ pub trait Entropy {
         let mut buf = [0; N];
         self.fill(&mut buf);
         buf
+    }
+}
+
+impl<E: Entropy> Entropy for &E {
+    fn fill(&self, buf: &mut [u8]) {
+        (**self).fill(buf);
+    }
+}
+
+impl<E: Entropy> Entropy for Arc<E> {
+    fn fill(&self, buf: &mut [u8]) {
+        (**self).fill(buf);
+    }
+}
+
+impl<E: Entropy> Entropy for Box<E> {
+    fn fill(&self, buf: &mut [u8]) {
+        (**self).fill(buf);
     }
 }
 
@@ -135,6 +174,18 @@ mod tests {
                     assert_eq!(x, y);
                 }
             });
+    }
+
+    /// `&E`, `Arc<E>` and `Box<E>` draw from the wrapped source itself, so
+    /// nodes sharing one source continue its stream rather than copy it.
+    #[test]
+    fn wrappers_draw_from_the_wrapped_source() {
+        let expected = DeterministicEntropy::new([8; 32]);
+        let source = DeterministicEntropy::new([8; 32]);
+        let shared = Arc::new(source.clone());
+        assert_eq!((&source).bytes::<32>(), expected.bytes::<32>());
+        assert_eq!(shared.bytes::<32>(), expected.bytes::<32>());
+        assert_eq!(Box::new(source).bytes::<32>(), expected.bytes::<32>());
     }
 
     /// Clones continue one stream: no block comes out twice.

@@ -9,6 +9,10 @@ use crate::entropy::Entropy;
 use crate::entropy::OsEntropy;
 
 /// An in-memory signer that holds an ed25519 signing key.
+///
+/// Make a key with [`generate_with`](Self::generate_with), or load one with
+/// [`from_bytes`](Self::from_bytes). `generate`, from the platform's RNG,
+/// needs the `getrandom` feature.
 #[derive(Clone)]
 pub struct MemorySigner {
     signing_key: SigningKey,

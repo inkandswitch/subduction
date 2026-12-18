@@ -17,11 +17,17 @@ use crate::collections::bounded_sharded_map::{BoundedShardedMap, Checkout};
 ///
 /// Trees are spread over `SHARDS` independently locked shards, so reads of
 /// different trees rarely contend. The store is unbounded by default; bound it
-/// with [`with_capacity`](Self::with_capacity) to evict least-recently-used
-/// trees.
+/// (with `with_capacity`, or a bounded map passed to
+/// [`from_map`](Self::from_map)) to evict least-recently-used trees.
 ///
 /// Only this node sees the store, so its generation is `()`: the node's own
 /// coordination orders populates against writes. Clones share the same map.
+///
+/// Its shard key should be unpredictable: build it with
+/// [`from_entropy`](Self::from_entropy), or with [`from_map`](Self::from_map)
+/// for a bounded store keyed from your own entropy. `new` and
+/// `with_capacity`, keyed from the platform's RNG, need the `getrandom`
+/// feature.
 #[derive(Debug)]
 pub struct MemoryMinimizedTreeStore<const SHARDS: usize = 256> {
     trees: Arc<BoundedShardedMap<SedimentreeId, MinimizedSedimentree, SHARDS>>,
