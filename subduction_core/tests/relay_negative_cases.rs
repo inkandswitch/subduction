@@ -108,6 +108,7 @@ async fn close_after_sync_preserves_local_state() -> TestResult {
             },
             subduction_core::subduction::batch::AddOptions {
                 sync: subduction_core::subduction::batch::WriteSync::Forward,
+                ..Default::default()
             },
         )
         .await?;
@@ -168,6 +169,7 @@ async fn mid_flight_close_leaves_peers_consistent() -> TestResult {
                 },
                 subduction_core::subduction::batch::AddOptions {
                     sync: subduction_core::subduction::batch::WriteSync::Forward,
+                    ..Default::default()
                 },
             )
             .await

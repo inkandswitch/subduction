@@ -1,6 +1,8 @@
 mod connection_watch;
 mod finite_fetch;
+mod lookup;
 mod peer_states;
+mod shared_storage;
 
 use future_form::Sendable;
 use futures::StreamExt;
@@ -28,6 +30,7 @@ use subduction_crypto::signer::memory::MemorySigner;
 
 const FORWARD: AddOptions = AddOptions {
     sync: WriteSync::Forward,
+    if_absent: false,
 };
 
 type Conn = MessageTransport<PausableChannelTransport>;
@@ -110,6 +113,7 @@ async fn first_available_peer_finishes_before_wedged_peer_and_keeps_streaming() 
             // An empty peer may complete while another response is arriving;
             // it must not cancel the supplier's unfinished round.
             WatchEvent::PeerStates { .. } => {}
+            WatchEvent::Lookup(_) => unreachable!("not requested"),
             event @ (WatchEvent::StorageChecked | WatchEvent::RescanRequired) => {
                 panic!("unexpected {event:?}")
             }
@@ -139,6 +143,7 @@ async fn first_available_peer_finishes_before_wedged_peer_and_keeps_streaming() 
             // The empty peer's round can finish after the supplier's synced snapshot,
             // too. Completion ordering across peers is not guaranteed.
             WatchEvent::PeerStates { .. } => {}
+            WatchEvent::Lookup(_) => unreachable!("not requested"),
             event @ (WatchEvent::Item(_)
             | WatchEvent::StorageChecked
             | WatchEvent::RescanRequired) => panic!("unexpected {event:?}"),
@@ -239,6 +244,7 @@ async fn overflowing_peer_response_recovers_before_synced_snapshot() {
                 assert_eq!(count, 260);
                 checked = true;
             }
+            WatchEvent::Lookup(_) => unreachable!("not requested"),
             WatchEvent::PeerStates { peers } => {
                 assert!(crate::is_synced(&peers, b.peer_id()));
                 assert!(recovered && checked);
@@ -332,24 +338,20 @@ async fn configured_timeout_does_not_interrupt_recovery_delivery() {
         super::next(&mut stream).await,
         WatchEvent::StorageChecked
     ));
-    // Deletion invalidates observation; recreate with enough items that the
-    // one-slot delivery queue cannot hold the entire recovery snapshot.
-    a.remove_sedimentree(id).await.expect("invalidate");
-    for n in 2..5 {
-        a.add(
+    // Force the existing watch to recover without deleting its epoch.
+    a.add(
+        id,
+        subduction_core::test_utils::commit_record(
             id,
-            subduction_core::test_utils::commit_record(
-                id,
-                CommitId::new([n; 32]),
-                BTreeSet::new(),
-                Blob::new(vec![n]),
-            )
-            .expect("valid record fixture"),
-            AddOptions::default(),
+            CommitId::new([2; 32]),
+            BTreeSet::new(),
+            Blob::new(vec![2; 5 * 1024 * 1024]),
         )
-        .await
-        .expect("recreate");
-    }
+        .expect("valid record fixture"),
+        AddOptions::default(),
+    )
+    .await
+    .expect("store oversized update");
     assert!(matches!(
         super::next(&mut stream).await,
         WatchEvent::RescanRequired
@@ -365,12 +367,14 @@ async fn configured_timeout_does_not_interrupt_recovery_delivery() {
         match super::next(&mut stream).await {
             WatchEvent::Item(_) => count += 1,
             WatchEvent::StorageChecked => break,
-            event @ (WatchEvent::PeerStates { .. } | WatchEvent::RescanRequired) => {
+            event @ (WatchEvent::PeerStates { .. }
+            | WatchEvent::RescanRequired
+            | WatchEvent::Lookup(_)) => {
                 panic!("unexpected recovery event: {event:?}")
             }
         }
     }
-    assert_eq!(count, 3);
+    assert_eq!(count, 2);
     a.shutdown();
     b.shutdown();
 }

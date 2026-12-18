@@ -593,6 +593,7 @@ impl TestNodeExt for TestNode {
                 )?,
                 AddOptions {
                     sync: WriteSync::Forward,
+                    ..Default::default()
                 },
             )
             .await?;
@@ -685,7 +686,6 @@ async fn a_relay_sends_no_keyhive_frames_to_a_client_without_keyhive() -> TestRe
     // changed-peer rounds `refresh_loop` starts after an ingest.
     let relay = server.keyhive_handler.protocol();
     server.sync_keyhive().await?;
-    relay.rebuild_cache().await?;
     relay.sync_changed_peers().await;
 
     let keyhive_frames = std::iter::from_fn(|| {
@@ -758,6 +758,7 @@ async fn outsider_syncs(
             )?,
             AddOptions {
                 sync: WriteSync::Forward,
+                ..Default::default()
             },
         )
         .await?;

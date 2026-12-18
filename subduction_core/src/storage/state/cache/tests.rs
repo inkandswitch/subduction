@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     minimized_tree_store::memory::MemoryMinimizedTreeStore, storage::state::StorageState,
-    watch::WatchEvent,
+    watch::Delivery,
 };
 use alloc::{boxed::Box, sync::Arc};
 use core::{
@@ -25,9 +25,7 @@ async fn populating_checks_revision_after_acquiring_the_store_lock() {
     let state = Arc::new(StorageState::default());
     let tree = state.tree(ID);
     let cache = Cache::<1>::new();
-    let read = tree
-        .prepare_cache_read::<Sendable, _>(&cache, Some(()))
-        .await;
+    let read = CacheRead::<Sendable, _>::new(tree.prepare_read().await, &cache, Some(()));
     let mut inspect = |_: &mut MinimizedSedimentree| ();
     let populate = read.populate(Some(MinimizedSedimentree::default()), &mut inspect);
     futures::pin_mut!(populate);
@@ -52,14 +50,10 @@ async fn read_handle_populates_only_its_own_tree_key() {
     let state = Arc::new(StorageState::default());
     let other = SedimentreeId::new([72; 32]);
     let cache = Cache::<1>::new();
-    let first = state
-        .tree(ID)
-        .prepare_cache_read::<Sendable, _>(&cache, Some(()))
-        .await;
-    let second = state
-        .tree(other)
-        .prepare_cache_read::<Sendable, _>(&cache, Some(()))
-        .await;
+    let first =
+        CacheRead::<Sendable, _>::new(state.tree(ID).prepare_read().await, &cache, Some(()));
+    let second =
+        CacheRead::<Sendable, _>::new(state.tree(other).prepare_read().await, &cache, Some(()));
     assert_eq!(second.populate(None, &mut |_| ()).await, Some(None));
     assert_eq!(
         first
@@ -168,7 +162,7 @@ async fn completion_waits_for_the_store_and_notifies_only_after_its_locks_are_re
         assert!(notified.now_or_never().is_some());
         assert_eq!(cache.get_cloned(ID).await.is_none(), fail);
         if fail {
-            assert!(matches!(watch.take(), Some(WatchEvent::RescanRequired)));
+            assert!(matches!(watch.take(), Some(Delivery::NeedSnapshot)));
         } else {
             assert!(watch.take().is_none());
         }
@@ -198,6 +192,6 @@ async fn losing_completion_before_poll_or_while_waiting_for_the_store_closes_obs
         assert!(state.closed());
         assert_eq!(tree.state.inner.lock().active_mutations, 0);
         assert!(cache.get_cloned(ID).await.is_none());
-        assert!(matches!(watch.take(), Some(WatchEvent::RescanRequired)));
+        assert!(matches!(watch.take(), Some(Delivery::NeedSnapshot)));
     }
 }

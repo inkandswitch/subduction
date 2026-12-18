@@ -28,7 +28,7 @@ use keyhive_crypto::{
 use keyline::contract::Keyline;
 
 use crate::{
-    access::{AgentEventIndex, ArchiveBytes, KeyhiveAccess, NotIngested, Undecodable},
+    access::{ArchiveBytes, KeyhiveAccess, NotIngested, Undecodable},
     message::{EventBytes, EventHash},
 };
 
@@ -125,17 +125,24 @@ where
         within: Option<&'a BTreeSet<EventHash>>,
     ) -> F::Future<'a, Result<BTreeMap<EventHash, EventBytes>, NativeKeyhiveError<K::Error>>> {
         F::from_future(async move {
-            Ok(Keyhive::static_events_for_agent(self, id)
-                .await
-                .map_err(NativeKeyhiveError::from)?
-                .into_iter()
-                .filter_map(|(digest, event)| {
-                    let hash = digest_to_bytes(&digest);
-                    within
-                        .is_none_or(|within| within.contains(&hash))
-                        .then(|| (hash, encode_value(&event)))
-                })
-                .collect())
+            let all = Keyhive::all_agent_events(self).await?;
+            let reachable = all.reachable(id);
+            let encode = |digest: &Digest<Event<T>>| {
+                let event = all.events.get(digest)?;
+                Some((
+                    digest_to_bytes(digest),
+                    encode_value(&StaticEvent::from(event.clone())),
+                ))
+            };
+            Ok(match within {
+                Some(within) => within
+                    .iter()
+                    .map(|hash| Digest::from(*hash))
+                    .filter(|digest| reachable.contains(digest))
+                    .filter_map(|digest| encode(&digest))
+                    .collect(),
+                None => reachable.iter().filter_map(encode).collect(),
+            })
         })
     }
 
@@ -144,47 +151,23 @@ where
         id: Identifier,
     ) -> F::Future<'_, Result<BTreeSet<EventHash>, NativeKeyhiveError<K::Error>>> {
         F::from_future(async move {
-            Ok(Keyhive::static_events_for_agent(self, id)
-                .await
-                .map_err(NativeKeyhiveError::from)?
-                .keys()
-                .map(digest_to_bytes)
-                .collect())
+            let all = Keyhive::all_agent_events(self).await?;
+            Ok(all.reachable(id).iter().map(digest_to_bytes).collect())
         })
     }
 
-    fn all_agent_events<'a>(
-        &'a self,
-        skip: &'a BTreeSet<EventHash>,
-    ) -> F::Future<'a, Result<AgentEventIndex, NativeKeyhiveError<K::Error>>> {
+    fn shared_event_hashes(
+        &self,
+        a: Identifier,
+        b: Identifier,
+    ) -> F::Future<'_, Result<BTreeSet<EventHash>, NativeKeyhiveError<K::Error>>> {
         F::from_future(async move {
-            let all = Keyhive::all_agent_events(self)
-                .await
-                .map_err(NativeKeyhiveError::from)?;
-
-            let events = all
-                .events
+            let all = Keyhive::all_agent_events(self).await?;
+            Ok(all
+                .shared_digests(a, b)
                 .iter()
-                .filter_map(|(digest, event)| {
-                    let h = digest_to_bytes(digest);
-                    (!skip.contains(&h))
-                        .then(|| (h, encode_value(&StaticEvent::from(event.clone()))))
-                })
-                .collect();
-
-            let agent_hashes = all
-                .agents()
-                .into_iter()
-                .map(|agent| {
-                    let hashes = all.digests_for(agent).iter().map(digest_to_bytes).collect();
-                    (agent.to_bytes(), hashes)
-                })
-                .collect();
-
-            Ok(AgentEventIndex {
-                events,
-                agent_hashes,
-            })
+                .map(digest_to_bytes)
+                .collect())
         })
     }
 
@@ -256,10 +239,9 @@ where
 
     fn is_current_archive(&self, archive: &[u8]) -> Result<bool, NativeKeyhiveError<K::Error>> {
         Ok(archive
-            .split_first_chunk::<4>()
-            .is_some_and(|(magic, rest)| {
-                *magic == Archive::<T>::MAGIC && rest.first() == Some(&Archive::<T>::FORMAT)
-            }))
+            .strip_prefix(Archive::<T>::MAGIC.as_slice())
+            .and_then(<[u8]>::first)
+            == Some(&Archive::<T>::VERSION))
     }
 
     fn ingest_archive<'a>(

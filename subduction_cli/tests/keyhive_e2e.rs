@@ -527,6 +527,7 @@ async fn commit(node: &LpNode, id: SedimentreeId, seed: u8) -> TestResult {
             )?,
             AddOptions {
                 sync: WriteSync::Forward,
+                ..Default::default()
             },
         )
         .await?;
@@ -566,6 +567,7 @@ async fn open_push(
             )?,
             AddOptions {
                 sync: WriteSync::Forward,
+                ..Default::default()
             },
         )
         .await?;

@@ -42,6 +42,7 @@ use testresult::TestResult;
 
 const FORWARD: AddOptions = AddOptions {
     sync: WriteSync::Forward,
+    if_absent: false,
 };
 
 /// Pauses one resident-tree read, armed by the test, after the tree has been read.

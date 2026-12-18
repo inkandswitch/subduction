@@ -9,9 +9,9 @@ use sedimentree_core::{
     sedimentree::Sedimentree,
 };
 
-use subduction_crypto::verified_meta::BlobMismatch;
-
+use super::forwarding::{Record, Records};
 use crate::storage::mutation::MutationError;
+use subduction_crypto::verified_meta::BlobMismatch;
 
 /// A set of records and their blobs to write to one tree.
 #[derive(Debug, Default)]
@@ -65,6 +65,19 @@ impl Batch {
             .map(|(fragment, blob)| matched(fragment, blob))
             .collect::<Result<_, _>>()?;
         Ok((commits, fragments))
+    }
+
+    pub(super) fn forwarding_records(&self) -> Option<Records> {
+        Records::new(
+            self.commits
+                .iter()
+                .map(|(commit, _)| Record::Commit(commit.head()))
+                .chain(
+                    self.fragments
+                        .iter()
+                        .map(|(fragment, _)| Record::Fragment(fragment.head())),
+                ),
+        )
     }
 
     /// Match the records of a whole tree to their blobs by metadata.
@@ -128,6 +141,8 @@ impl From<Vec<(Fragment, Blob)>> for Batch {
 pub struct AddOptions {
     /// Whether to push to existing subscribers after persistence.
     pub sync: WriteSync,
+    /// Reject a locally registered ID.
+    pub if_absent: bool,
 }
 
 /// Network work to start after a local write.
@@ -136,9 +151,7 @@ pub enum WriteSync {
     /// Persist without initiating network work.
     #[default]
     LocalOnly,
-
-    /// Push to existing authorized subscribers. This does not start a sync
-    /// round or wait for peer delivery.
+    /// Schedule best-effort background forwarding without waiting for peers.
     Forward,
 }
 
@@ -158,6 +171,14 @@ impl MissingBlob {
 /// Why a local write could not be acknowledged.
 #[derive(Debug, thiserror::Error)]
 pub enum AddError<E> {
+    /// The local ID is already registered.
+    #[error("tree already exists")]
+    AlreadyExists,
+
+    /// A conditional add requires at least one record.
+    #[error("conditional creation requires a nonempty batch")]
+    EmptyBatch,
+
     /// At least one record belongs to a tree other than the target.
     #[error("record belongs to a different sedimentree")]
     WrongTree,

@@ -29,6 +29,7 @@ use testresult::TestResult;
 
 const FORWARD: AddOptions = AddOptions {
     sync: WriteSync::Forward,
+    if_absent: false,
 };
 
 fn make_unique_blob(seed: u8) -> Blob {

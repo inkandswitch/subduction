@@ -55,7 +55,7 @@ pub(crate) type CliKeyhiveProtocol = subduction_keyhive::handler::HandlerProtoco
 
 /// The concrete keyhive handler type for the CLI server.
 ///
-/// Its observer wakes the keyhive cache refresh whenever a frame changes
+/// Its observer wakes the keyhive refresh task whenever a frame changes
 /// keyhive.
 pub(crate) type CliKeyhiveHandler =
     KeyhiveHandler<Sendable, SendableRuntimeKeyhive, FsKeyhiveStorage, CliConn, RefreshOnIngest>;
@@ -229,6 +229,13 @@ impl Handler<Sendable, CliConn> for CliHandler {
             Handler::<Sendable, CliConn>::on_peer_connect(&self.core, peer).await;
             Handler::<Sendable, CliConn>::on_peer_connect(&self.keyhive, peer).await;
         })
+    }
+
+    fn on_connection_ready<'a>(
+        &'a self,
+        conn: &'a Authenticated<CliConn, Sendable>,
+    ) -> Option<BoxFuture<'a, ()>> {
+        Handler::<Sendable, CliConn>::on_connection_ready(&self.keyhive, conn)
     }
 
     fn on_peer_disconnect(&self, peer: PeerId) -> BoxFuture<'_, ()> {

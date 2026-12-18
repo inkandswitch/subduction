@@ -215,16 +215,6 @@ impl KeyhiveSync {
             .map_err(KeyhiveError::from_display)
     }
 
-    /// Rebuild the event cache if keyhive's op count has changed.
-    pub(crate) async fn refresh_cache(&self) -> Result<(), KeyhiveError> {
-        self.handler()
-            .await?
-            .protocol()
-            .refresh_cache()
-            .await
-            .map_err(KeyhiveError::from_display)
-    }
-
     /// Forget a disconnected peer, unless it has connected again since.
     pub(crate) async fn remove_peer(&self, peer: PeerId) {
         if let Some(handler) = self.handler.get() {

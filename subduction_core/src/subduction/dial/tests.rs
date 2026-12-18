@@ -619,9 +619,12 @@ impl Handler<Sendable, ChannelConn> for Stall {
         }
     }
 
-    fn on_connection_ready(&self, peer: PeerId) -> Option<BoxFuture<'_, ()>> {
+    fn on_connection_ready<'a>(
+        &'a self,
+        conn: &'a Authenticated<ChannelConn, Sendable>,
+    ) -> Option<BoxFuture<'a, ()>> {
         match self.hook {
-            Hook::PeerConnect => self.inner.on_connection_ready(peer),
+            Hook::PeerConnect => self.inner.on_connection_ready(conn),
             Hook::ConnectionReady => Some(Box::pin(tokio::time::sleep(ONBOARDING))),
         }
     }

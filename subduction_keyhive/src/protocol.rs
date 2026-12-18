@@ -65,9 +65,7 @@ use sedimentree_core::codec::encode::Encode;
 
 use crate::{
     access::KeyhiveAccess,
-    all_agent_events::AllAgentEvents,
     awaiting_confirmation::AwaitingConfirmation,
-    cache::PeriodicEventCache,
     collections::{Map, Set},
     connected_peers::ConnectedPeers,
     connection::KeyhiveConnection,
@@ -93,9 +91,9 @@ const PAIR_SET_DIGEST_CONTEXT: &str = "subduction_keyhive 2026-12 pair set diges
 /// Digest a peer pair's event set.
 ///
 /// BLAKE3 over the count and the hashes in ascending order, as
-/// `keyline::contract::set_digest` digests a certificate set. Taking the
-/// [`AgentHashMap`] itself keeps the hashes sorted and distinct, so the
-/// digest depends only on the set.
+/// `keyline::contract::set_digest` digests a certificate set. Taking a
+/// [`BTreeSet`] keeps the hashes sorted and distinct, so the digest depends
+/// only on the set.
 ///
 /// Not an XOR of the hashes: XOR is linear, so anyone who can mint a
 /// few hundred events two peers both see can solve for subsets that make
@@ -104,13 +102,13 @@ const PAIR_SET_DIGEST_CONTEXT: &str = "subduction_keyhive 2026-12 pair set diges
 ///
 /// Hashes are fed to BLAKE3 in batches of up to 16 KiB: one 32-byte `update`
 /// per hash leaves out its SIMD path and costs about three times as much.
-fn pair_set_digest(pair: &AgentHashMap) -> PairDigest {
+fn pair_set_digest(pair: &BTreeSet<EventHash>) -> PairDigest {
     const BATCH_BYTES: usize = 16 * 1024;
 
     let mut hasher = blake3::Hasher::new_derive_key(PAIR_SET_DIGEST_CONTEXT);
     hasher.update(&(pair.len() as u64).to_be_bytes());
     let mut batch = Vec::with_capacity(BATCH_BYTES.min(pair.len() * 32));
-    for hash in pair.keys() {
+    for hash in pair {
         batch.extend_from_slice(hash);
         if batch.len() >= BATCH_BYTES {
             hasher.update(&batch);
@@ -124,17 +122,12 @@ fn pair_set_digest(pair: &AgentHashMap) -> PairDigest {
 /// Which peers [`KeyhiveProtocol::changed_peers`] compares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Candidates {
-    /// Every connected peer: needed after the cache changed.
+    /// Every connected peer: needed after keyhive changed.
     All,
 
-    /// Only the peers owed a round: enough while the cache is unchanged.
+    /// Only the peers owed a round: enough while keyhive is unchanged.
     Owed,
 }
-
-/// A version of the event cache, as [`KeyhiveProtocol::cache_version`]
-/// reports it. Equal versions mean no rebuild was swapped in between.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CacheVersion(u64);
 
 /// How [`KeyhiveProtocol::sync_with_peer`] starts a round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,17 +206,13 @@ where
     attempt_storage_recovery: bool,
     syncpoints: Mutex<SyncpointMap>,
     awaiting_confirmation: Mutex<AwaitingConfirmation>,
-    cache: Mutex<PeriodicEventCache>,
-    /// Held for a whole refresh, so refreshes run one at a time while the
-    /// cache lock stays free for sync rounds.
-    refreshing: Mutex<()>,
     /// Each connected peer's pair digest when this side last started a round
-    /// over it, so a rebuild starts rounds only with the peers whose pair set
-    /// changed.
+    /// over it, so a change starts rounds only with the peers whose pair set
+    /// it changed.
     synced_digests: Mutex<Map<KeyhivePeerId, PairDigest>>,
     /// Connected peers that may be owed a round: added since, or reported by
     /// [`Self::changed_peers`] and not yet seen with a matching recorded
-    /// digest. Comparing only these is enough while the cache is unchanged.
+    /// digest. Comparing only these is enough while keyhive is unchanged.
     owed: Mutex<Set<KeyhivePeerId>>,
     _marker: core::marker::PhantomData<Async>,
 }
@@ -269,8 +258,6 @@ where
             attempt_storage_recovery: false,
             syncpoints: Mutex::new(SyncpointMap::new()),
             awaiting_confirmation: Mutex::new(AwaitingConfirmation::new()),
-            cache: Mutex::new(PeriodicEventCache::new()),
-            refreshing: Mutex::new(()),
             synced_digests: Mutex::new(Map::new()),
             owed: Mutex::new(Set::new()),
             _marker: core::marker::PhantomData,
@@ -417,55 +404,12 @@ where
                 .map_err(ProtocolError::Keyhive)?
         };
 
-        // Shared, so the periodic cache and every served response reference one
-        // copy of each event's bytes.
         Ok(Some(
             events
                 .into_iter()
                 .map(|(h, bytes)| (h, Arc::from(bytes)))
                 .collect(),
         ))
-    }
-
-    /// Bulk snapshot of every agent's reachable events, deduplicated.
-    ///
-    /// Hashes in `skip_serialization` are still recorded in the per-agent
-    /// hash sets but their bytes are not serialized (the caller already
-    /// has them cached).
-    ///
-    /// # Errors
-    /// Returns [`ProtocolError::Keyhive`] if keyhive cannot list its events.
-    #[allow(clippy::too_many_lines)]
-    pub async fn all_agent_events(
-        &self,
-        skip_serialization: &BTreeSet<EventHash>,
-    ) -> Result<AllAgentEvents, KeyhiveProtocolError<K, Conn, Async>> {
-        let keyhive = { self.keyhive.lock().await.dupe() };
-
-        // Keyhive computes the per-agent event sets itself, including the
-        // explanations a revoked member is sent. It leaves out the events
-        // whose hashes the caller already has cached.
-        let all = keyhive
-            .all_agent_events(skip_serialization)
-            .await
-            .map_err(ProtocolError::Keyhive)?;
-
-        let event_data: BTreeMap<EventHash, Arc<[u8]>> = all
-            .events
-            .into_iter()
-            .map(|(h, bytes)| (h, Arc::from(bytes)))
-            .collect();
-
-        let agent_hashes: BTreeMap<KeyhivePeerId, BTreeSet<EventHash>> = all
-            .agent_hashes
-            .into_iter()
-            .map(|(agent, hashes)| (KeyhivePeerId::from_bytes(agent), hashes))
-            .collect();
-
-        Ok(AllAgentEvents {
-            agent_hashes,
-            event_data,
-        })
     }
 
     /// Initiate a keyhive sync with connected peers.
@@ -494,28 +438,19 @@ where
                 continue;
             }
 
-            let cached = self.cached_events_for_pair_with_peer(target_id).await;
-            let computed;
-            let pair = if let Some(c) = cached.as_deref() {
-                Some(c)
-            } else {
-                match self.get_events_for_peer_pair(target_id).await {
-                    Ok(p) => {
-                        computed = p;
-                        computed.as_ref()
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            target = %target_id,
-                            error = %e,
-                            "failed to get hashes for peer pair, skipping"
-                        );
-                        continue;
-                    }
+            let pair = match self.get_event_hashes_for_peer_pair(target_id).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    tracing::warn!(
+                        target = %target_id,
+                        error = %e,
+                        "failed to get hashes for peer pair, skipping"
+                    );
+                    continue;
                 }
             };
             if let Some(hashes) = pair {
-                let found: Vec<EventHash> = hashes.keys().copied().collect();
+                let found: Vec<EventHash> = hashes.into_iter().collect();
                 let pending = self.get_pending_hashes().await?;
 
                 let message = Message::SyncRequest {
@@ -635,7 +570,6 @@ where
         signed_msg: SignedMessage,
         conn: Option<Conn>,
     ) -> Result<MessageOutcome, KeyhiveProtocolError<K, Conn, Async>> {
-        let cached_sender_pair = self.cached_events_for_pair_with_peer(from).await;
         let verified = signed_msg.verify(from)?;
 
         if let Some(contact_card) = &verified.contact_card {
@@ -659,13 +593,10 @@ where
 
         match &message {
             Message::SyncRequest { .. } => self
-                .handle_sync_request(message, cached_sender_pair.as_deref())
+                .handle_sync_request(message)
                 .await
                 .map(|()| MessageOutcome::default()),
-            Message::SyncResponse { .. } => {
-                self.handle_sync_response(message, cached_sender_pair.as_deref())
-                    .await
-            }
+            Message::SyncResponse { .. } => self.handle_sync_response(message).await,
             Message::SyncOps { .. } => self.handle_sync_ops(message).await,
             Message::RequestContactCard { .. } => self
                 .handle_request_contact_card(message)
@@ -722,7 +653,6 @@ where
     async fn handle_sync_request(
         &self,
         message: Message,
-        cached_sender_pair: Option<&AgentHashMap>,
     ) -> Result<(), KeyhiveProtocolError<K, Conn, Async>> {
         let Message::SyncRequest {
             sender_id,
@@ -744,28 +674,21 @@ where
             "handling sync request"
         );
 
-        let computed;
-        let local_events = if let Some(c) = cached_sender_pair {
-            c
-        } else {
-            let Some(c) = self.get_events_for_peer_pair(&sender_id).await? else {
-                // We don't know this peer. Request their contact card.
-                tracing::debug!(from = %sender_id, "no agent found, requesting contact card");
-                let msg = Message::RequestContactCard {
-                    sender_id: self.peer_id.clone(),
-                    target_id: sender_id.clone(),
-                };
-                self.sign_and_send(&sender_id, msg, true).await?;
-                return Ok(());
+        let Some(local) = self.get_event_hashes_for_peer_pair(&sender_id).await? else {
+            // We don't know this peer. Request their contact card.
+            tracing::debug!(from = %sender_id, "no agent found, requesting contact card");
+            let msg = Message::RequestContactCard {
+                sender_id: self.peer_id.clone(),
+                target_id: sender_id.clone(),
             };
-            computed = c;
-            &computed
+            self.sign_and_send(&sender_id, msg, true).await?;
+            return Ok(());
         };
 
         let our_pending_hashes = self.get_pending_hashes().await?;
 
         // Compute totals from the original collections before building sets.
-        let sync_responder_total = (local_events.len() + our_pending_hashes.len()) as u64;
+        let sync_responder_total = (local.len() + our_pending_hashes.len()) as u64;
         let sync_requester_total = (peer_found.len() + peer_pending.len()) as u64;
 
         // Build sets for comparison.
@@ -774,17 +697,21 @@ where
         let our_pending_set: Set<EventHash> = our_pending_hashes.iter().copied().collect();
 
         // Ops to send = local - (peer_found U peer_pending)
-        let mut found_ops: Vec<Arc<[u8]>> = Vec::new();
-        for (h, event_bytes) in local_events {
-            if !peer_found_set.contains(h) && !peer_pending_set.contains(h) {
-                found_ops.push(event_bytes.dupe());
-            }
-        }
+        let to_send: BTreeSet<EventHash> = local
+            .iter()
+            .filter(|h| !peer_found_set.contains(*h) && !peer_pending_set.contains(*h))
+            .copied()
+            .collect();
+        let found_ops: Vec<Arc<[u8]>> = self
+            .our_event_bytes(&to_send)
+            .await?
+            .into_values()
+            .collect();
 
         // Ops to request = peer_found - (local U our_pending)
         let requested: Vec<EventHash> = peer_found
             .into_iter()
-            .filter(|h| !local_events.contains_key(h) && !our_pending_set.contains(h))
+            .filter(|h| !local.contains(h) && !our_pending_set.contains(h))
             .collect();
 
         tracing::debug!(
@@ -835,7 +762,6 @@ where
     async fn handle_sync_response(
         &self,
         message: Message,
-        cached_sender_pair: Option<&AgentHashMap>,
     ) -> Result<MessageOutcome, KeyhiveProtocolError<K, Conn, Async>> {
         let Message::SyncResponse {
             sender_id,
@@ -868,7 +794,7 @@ where
         // Send requested ops.
         if !requested_hashes.is_empty() {
             let ops = self
-                .get_event_bytes_for_requested(&sender_id, &requested_hashes, cached_sender_pair)
+                .get_event_bytes_for_requested(&sender_id, &requested_hashes)
                 .await?;
 
             if !ops.is_empty() {
@@ -1070,11 +996,11 @@ where
 
     /// Get the intersection of event hashes accessible to both us and a peer.
     ///
-    /// Returns `None` if the peer is unknown (no agent found in keyhive).
-    async fn get_events_for_peer_pair(
+    /// Returns `None` if either agent is unknown to keyhive.
+    async fn get_event_hashes_for_peer_pair(
         &self,
         peer_id: &KeyhivePeerId,
-    ) -> Result<Option<AgentHashMap>, KeyhiveProtocolError<K, Conn, Async>> {
+    ) -> Result<Option<BTreeSet<EventHash>>, KeyhiveProtocolError<K, Conn, Async>> {
         let our_id = self
             .peer_id
             .to_identifier()
@@ -1083,39 +1009,46 @@ where
             .to_identifier()
             .map_err(ProtocolError::InvalidIdentifier)?;
 
-        let shared = {
-            let keyhive = { self.keyhive.lock().await.dupe() };
-
-            if !keyhive
-                .is_known_agent(our_id)
+        let keyhive = { self.keyhive.lock().await.dupe() };
+        if !keyhive
+            .is_known_agent(our_id)
+            .await
+            .map_err(ProtocolError::Keyhive)?
+            || !keyhive
+                .is_known_agent(their_id)
                 .await
                 .map_err(ProtocolError::Keyhive)?
-                || !keyhive
-                    .is_known_agent(their_id)
-                    .await
-                    .map_err(ProtocolError::Keyhive)?
-            {
-                return Ok(None);
-            }
+        {
+            return Ok(None);
+        }
 
-            // Only the events both are sent are returned, so an implementation
-            // need not encode or copy the rest.
-            let their_hashes = keyhive
-                .event_hashes_for_agent(their_id)
-                .await
-                .map_err(ProtocolError::Keyhive)?;
-            keyhive
-                .events_for_agent(our_id, Some(&their_hashes))
-                .await
-                .map_err(ProtocolError::Keyhive)?
-        };
+        keyhive
+            .shared_event_hashes(our_id, their_id)
+            .await
+            .map(Some)
+            .map_err(ProtocolError::Keyhive)
+    }
 
-        Ok(Some(
-            shared
-                .into_iter()
-                .map(|(h, bytes)| (h, Arc::from(bytes)))
-                .collect(),
-        ))
+    /// The bytes of the events in `hashes` that this side is sent.
+    async fn our_event_bytes(
+        &self,
+        hashes: &BTreeSet<EventHash>,
+    ) -> Result<BTreeMap<EventHash, Arc<[u8]>>, KeyhiveProtocolError<K, Conn, Async>> {
+        if hashes.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let our_id = self
+            .peer_id
+            .to_identifier()
+            .map_err(ProtocolError::InvalidIdentifier)?;
+        let keyhive = { self.keyhive.lock().await.dupe() };
+        Ok(keyhive
+            .events_for_agent(our_id, Some(hashes))
+            .await
+            .map_err(ProtocolError::Keyhive)?
+            .into_iter()
+            .map(|(h, bytes)| (h, Arc::from(bytes)))
+            .collect())
     }
 
     /// Get pending event hashes as `Vec<EventHash>`.
@@ -1138,26 +1071,20 @@ where
         &self,
         sender_id: &KeyhivePeerId,
         requested: &[EventHash],
-        cached_pair: Option<&AgentHashMap>,
     ) -> Result<Vec<Arc<[u8]>>, KeyhiveProtocolError<K, Conn, Async>> {
-        let computed;
-        let pair = if let Some(c) = cached_pair {
-            c
-        } else {
-            let Some(c) = self.get_events_for_peer_pair(sender_id).await? else {
-                return Ok(Vec::new());
-            };
-            computed = c;
-            &computed
+        let Some(pair) = self.get_event_hashes_for_peer_pair(sender_id).await? else {
+            return Ok(Vec::new());
         };
-
-        let mut result = Vec::with_capacity(requested.len().min(pair.len()));
-        for h in requested {
-            if let Some(bytes) = pair.get(h) {
-                result.push(bytes.dupe());
-            }
-        }
-        Ok(result)
+        let requested_for_pair: BTreeSet<EventHash> = requested
+            .iter()
+            .filter(|h| pair.contains(*h))
+            .copied()
+            .collect();
+        let bytes = self.our_event_bytes(&requested_for_pair).await?;
+        Ok(requested
+            .iter()
+            .filter_map(|h| bytes.get(h).map(Dupe::dupe))
+            .collect())
     }
 
     /// Ingest `events`, returning whether keyhive's op count changed.
@@ -1372,17 +1299,6 @@ where
         Ok(())
     }
 
-    /// Look up cached events for us paired with the provided peer
-    async fn cached_events_for_pair_with_peer(
-        &self,
-        peer: &KeyhivePeerId,
-    ) -> Option<Arc<AgentHashMap>> {
-        let cache = self.cache.lock().await;
-        let local = self.peer_id();
-        let map = cache.events_for_peer_pair(&local, peer);
-        (!map.is_empty()).then_some(map)
-    }
-
     /// Compute the per-pair total op count and a digest of the pair's op-hash
     /// set, or `None` if keyhive does not know `peer`.
     ///
@@ -1396,14 +1312,10 @@ where
         &self,
         peer: &KeyhivePeerId,
     ) -> Result<Option<(u64, PairDigest)>, KeyhiveProtocolError<K, Conn, Async>> {
-        let (hash_count, digest) =
-            if let Some(cached) = self.cached_events_for_pair_with_peer(peer).await {
-                (cached.len(), pair_set_digest(&cached))
-            } else if let Some(pair) = self.get_events_for_peer_pair(peer).await? {
-                (pair.len(), pair_set_digest(&pair))
-            } else {
-                return Ok(None);
-            };
+        let Some(pair) = self.get_event_hashes_for_peer_pair(peer).await? else {
+            return Ok(None);
+        };
+        let (hash_count, digest) = (pair.len(), pair_set_digest(&pair));
         let pending_count = self.get_pending_hashes().await?.len();
         Ok(Some(((hash_count + pending_count) as u64, digest)))
     }
@@ -1467,54 +1379,14 @@ where
         self.sync_with_peer(peer, SyncMode::Check).await.map(|_| ())
     }
 
-    /// Refresh the periodic event cache from the underlying keyhive.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProtocolError`] if any per-agent walk fails.
-    pub async fn refresh_cache(&self) -> Result<(), KeyhiveProtocolError<K, Conn, Async>> {
-        let refreshing = self.refreshing.lock().await;
-        PeriodicEventCache::refresh(&self.cache, &refreshing, self)
-            .await
-            .map(|_| ())
-    }
-
-    /// Refresh the event cache, then start a round with each connected peer
-    /// whose pair set the refresh changed.
+    /// Start a round with each connected peer whose pair set changed since
+    /// this side last started one over it, one peer after another.
     ///
     /// A peer that only answers rounds (a relay's clients, which poll it)
     /// otherwise hears of a change only when its own timer next starts one.
     /// The round opens with a [`Message::SyncCheck`], so a peer already in
     /// sync answers nothing and one behind continues the round at once. Its
     /// frames may be lost like any; the peer's own rounds still catch it up.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProtocolError`] if the refresh fails. A round that cannot
-    /// be started is logged, not returned.
-    pub async fn refresh_cache_and_sync(&self) -> Result<(), KeyhiveProtocolError<K, Conn, Async>> {
-        if self.rebuild_cache().await? {
-            self.sync_changed_peers().await;
-        }
-        Ok(())
-    }
-
-    /// Refresh the event cache, returning whether it was rebuilt.
-    ///
-    /// The CPU-heavy half of [`Self::refresh_cache_and_sync`], for a caller
-    /// that runs it off its async workers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProtocolError`] if any per-agent walk fails.
-    pub async fn rebuild_cache(&self) -> Result<bool, KeyhiveProtocolError<K, Conn, Async>> {
-        let refreshing = self.refreshing.lock().await;
-        PeriodicEventCache::refresh(&self.cache, &refreshing, self).await
-    }
-
-    /// Start a round with each connected peer whose pair set changed since
-    /// this side last started one over it, one peer after another. The half
-    /// of [`Self::refresh_cache_and_sync`] that follows a rebuild.
     ///
     /// A peer whose connection does not take the frame holds up the peers
     /// after it; `refresh_loop` starts each round in its own task instead.
@@ -1524,12 +1396,6 @@ where
                 tracing::debug!(%peer, %error, "keyhive round with a changed peer failed to start");
             }
         }
-    }
-
-    /// The cache's version: it changes with every rebuild swapped in, by any
-    /// caller.
-    pub async fn cache_version(&self) -> CacheVersion {
-        CacheVersion(self.cache.lock().await.rebuilds())
     }
 
     /// The `candidates` whose pair digest differs from the one recorded when
@@ -1556,9 +1422,17 @@ where
                 continue;
             }
 
-            // One peer per lock, and hashing after it, so frames are served
-            // in between.
-            let pair = self.cache.lock().await.events_for_peer_pair(&local, &peer);
+            // Keyhive does not know a peer before its contact card, so the
+            // pair is empty until then. A pair that cannot be read leaves the
+            // peer owed, to be compared again on the next pass.
+            let pair = match self.get_event_hashes_for_peer_pair(&peer).await {
+                Ok(pair) => pair.unwrap_or_default(),
+                Err(error) => {
+                    tracing::debug!(%peer, %error, "keyhive pair for a changed-peer check failed");
+                    self.owed.lock().await.insert(peer);
+                    continue;
+                }
+            };
             let digest = pair_set_digest(&pair);
             let differs = self.synced_digests.lock().await.get(&peer) != Some(&digest);
             let mut owed = self.owed.lock().await;
@@ -1639,7 +1513,6 @@ mod tests {
     use sedimentree_core::codec::encode::Encode as _;
 
     use crate::{
-        message::EventBytes,
         storage::MemoryKeyhiveStorage,
         test_utils::{
             SimpleKeyhive, TestProtocol, TwoPeerHarness, create_channel_pair,
@@ -2682,102 +2555,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn handle_sync_response_serves_requested_from_cached_pair() {
-        // Regression test for the byte-fetch divergence between ARK and
-        // Subduction (see
-        // `~/dev/prg/sync-server/keyhive-sync-protocol-ts-vs-rust-comparison.md`).
-        //
-        // Pre-fix, `handle_sync_response` ignored the protocol's
-        // cached pair entirely and walked our own active agent's
-        // reachable set via `sync_events_for_agent`. That silently
-        // dropped any hash advertised via public-agent reachability,
-        // any hash whose direct reachability had since narrowed
-        // (revocation/expansion), and any hash present in the cached
-        // bytes store but not in the live walk, leaving the requesting
-        // peer stuck on dependent pending events.
-        //
-        // We exercise the cache-hit path directly by handing the
-        // handler a cached pair containing a synthetic hash → bytes
-        // mapping that is *not* in Alice's keyhive at all. Pre-fix,
-        // Alice would walk her own agent, find nothing, and send a
-        // confirmation (no SyncOps). Post-fix, Alice serves the bytes
-        // straight from the cached pair and replies with SyncOps.
-        let TwoPeerHarness {
-            alice_proto,
-            alice_id,
-            bob_id,
-            alice_conn,
-            bob_conn,
-            ..
-        } = exchange_contact_cards_and_setup().await;
-
-        let synthetic_hash: EventHash = [0xAB; 32];
-        let synthetic_bytes: EventBytes = vec![0xDE, 0xAD, 0xBE, 0xEF];
-
-        let mut cached_pair = AgentHashMap::new();
-        cached_pair.insert(synthetic_hash, synthetic_bytes.clone().into());
-
-        // SyncResponse from Bob asking Alice for the synthetic hash.
-        // Bob's `requested` always lists hashes Alice advertised, so
-        // they're in Alice's pair set with Bob, exactly the case the
-        // fix targets.
-        let msg = Message::SyncResponse {
-            sender_id: bob_id.clone(),
-            target_id: alice_id.clone(),
-            requested: vec![synthetic_hash],
-            found: vec![],
-            sync_responder_total: 0,
-            sync_requester_total: 0,
-        };
-
-        alice_proto
-            .handle_sync_response(msg, Some(&cached_pair))
-            .await
-            .expect("alice handle_sync_response with cached pair");
-
-        // Drain Bob's inbound channel and verify Alice sent SyncOps
-        // carrying the cached bytes.
-        let signed = bob_conn
-            .inbound_rx
-            .try_recv()
-            .expect("bob should have received a SyncOps from alice");
-        let verified = signed
-            .verify(&alice_id)
-            .expect("alice's signature verifies");
-        let outbound: Message =
-            Message::try_decode(&verified.payload).expect("decode alice's outbound payload");
-
-        let Message::SyncOps { ops, .. } = outbound else {
-            panic!(
-                "expected SyncOps from alice (carrying cached bytes), got: {:?}",
-                outbound.variant_name()
-            );
-        };
-        assert_eq!(
-            ops.len(),
-            1,
-            "alice should have served exactly one op (the synthetic one)"
-        );
-        assert_eq!(
-            ops[0].as_ref(),
-            synthetic_bytes.as_slice(),
-            "served bytes should match the cached pair entry, \
-             not anything from a live keyhive walk"
-        );
-
-        // And Bob shouldn't have received anything else.
-        assert!(
-            bob_conn.inbound_rx.try_recv().is_err(),
-            "no further messages expected from alice"
-        );
-        // Symmetric: alice didn't loop a message to herself.
-        assert!(
-            alice_conn.inbound_rx.try_recv().is_err(),
-            "no inbound message expected on alice's side"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn handle_message_rejects_unsigned_junk() {
         let (protocol, _keyhive) = make_protocol().await;
 
@@ -3489,6 +3266,50 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn requested_events_outside_the_pair_are_not_sent() {
+        let TwoPeerHarness {
+            alice_proto,
+            alice_kh,
+            alice_id,
+            bob_id,
+            ..
+        } = exchange_contact_cards_and_setup().await;
+        {
+            let kh = alice_kh.lock().await;
+            create_group_with_read_members(&kh, &[&bob_id]).await;
+            kh.generate_doc(vec![], nonempty![[9u8; 32]])
+                .await
+                .expect("generate_doc");
+        }
+
+        let pair = alice_proto
+            .get_event_hashes_for_peer_pair(&bob_id)
+            .await
+            .expect("pair")
+            .expect("bob is known");
+        let alice_only = alice_kh
+            .lock()
+            .await
+            .event_hashes_for_agent(alice_id.to_identifier().expect("alice"))
+            .await
+            .expect("alice's hashes")
+            .into_iter()
+            .find(|h| !pair.contains(h))
+            .expect("alice reaches an event bob does not");
+        let shared = *pair.first().expect("they share an event");
+
+        let sent = alice_proto
+            .get_event_bytes_for_requested(&bob_id, &[alice_only, shared])
+            .await
+            .expect("bytes");
+        let expected = alice_proto
+            .our_event_bytes(&BTreeSet::from([shared]))
+            .await
+            .expect("shared bytes");
+        assert_eq!(sent, expected.into_values().collect::<Vec<_>>());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn total_ops_increases_after_local_mutation() {
         let (protocol, _) = make_protocol().await;
         let before = protocol.total_ops().await.unwrap();
@@ -3682,8 +3503,8 @@ mod tests {
             .expect("alice failed to handle fallback message");
     }
 
-    fn pair_of(hashes: &[EventHash]) -> AgentHashMap {
-        hashes.iter().map(|h| (*h, Arc::from(&[][..]))).collect()
+    fn pair_of(hashes: &[EventHash]) -> BTreeSet<EventHash> {
+        hashes.iter().copied().collect()
     }
 
     /// Sets of the same size whose XORs agree must still digest differently:
@@ -3717,10 +3538,7 @@ mod tests {
         bolero::check!()
             .with_type::<(BTreeSet<EventHash>, BTreeSet<EventHash>)>()
             .for_each(|(a, b)| {
-                let digest = |set: &BTreeSet<EventHash>| {
-                    pair_set_digest(&set.iter().map(|h| (*h, Arc::from(&[][..]))).collect())
-                };
-                assert_eq!(digest(a) == digest(b), a == b);
+                assert_eq!(pair_set_digest(a) == pair_set_digest(b), a == b);
             });
     }
 
@@ -3734,10 +3552,7 @@ mod tests {
             .for_each(|(set, extra)| {
                 let mut bigger = set.clone();
                 if bigger.insert(*extra) {
-                    let digest = |s: &BTreeSet<EventHash>| {
-                        pair_set_digest(&s.iter().map(|h| (*h, Arc::from(&[][..]))).collect())
-                    };
-                    assert_ne!(digest(set), digest(&bigger));
+                    assert_ne!(pair_set_digest(set), pair_set_digest(&bigger));
                 }
             });
     }
@@ -3777,7 +3592,6 @@ mod tests {
         } = exchange_contact_cards_and_setup().await;
         while bob_conn.inbound_rx.try_recv().is_ok() {}
 
-        alice_proto.rebuild_cache().await.expect("rebuild");
         alice_proto.sync_changed_peers().await;
         assert!(
             bob_conn.inbound_rx.try_recv().is_err(),
@@ -3800,8 +3614,8 @@ mod tests {
         );
     }
 
-    /// After a rebuild, rounds start only with the peers whose pair set it
-    /// changed, and not again while it stays the same.
+    /// Rounds start only with the peers whose pair set changed, and not
+    /// again while it stays the same.
     #[tokio::test(flavor = "current_thread")]
     async fn sync_changed_peers_starts_rounds_only_on_change() {
         let TwoPeerHarness {
@@ -3815,7 +3629,6 @@ mod tests {
         alice_proto.mark_speaking(&bob_id).await;
         while bob_conn.inbound_rx.try_recv().is_ok() {}
 
-        alice_proto.rebuild_cache().await.expect("rebuild");
         alice_proto.sync_changed_peers().await;
         assert!(
             bob_conn.inbound_rx.try_recv().is_ok(),
@@ -3833,7 +3646,6 @@ mod tests {
             let kh = alice_kh.lock().await;
             create_group_with_read_members(&kh, &[&bob_id]).await;
         }
-        assert!(alice_proto.rebuild_cache().await.expect("rebuild"));
         alice_proto.sync_changed_peers().await;
         assert!(
             bob_conn.inbound_rx.try_recv().is_ok(),
@@ -3842,7 +3654,7 @@ mod tests {
     }
 
     /// A round that fails to start leaves the peer's digest unrecorded, so
-    /// the next rebuild starts one again over its new connection.
+    /// the next comparison starts one again over its new connection.
     #[tokio::test(flavor = "current_thread")]
     async fn a_round_that_fails_to_start_is_started_again() {
         let TwoPeerHarness {
@@ -3856,7 +3668,6 @@ mod tests {
         let (closed, bob_end) = create_channel_pair(alice_id.clone(), &bob_id);
         drop(bob_end);
         alice_proto.add_peer(bob_id.clone(), closed).await;
-        alice_proto.rebuild_cache().await.expect("rebuild");
 
         alice_proto.sync_changed_peers().await;
         assert_eq!(
@@ -3873,7 +3684,7 @@ mod tests {
     }
 
     /// A new connection may have missed rounds over the old one, so it gets
-    /// a round on the next rebuild even though its pair is unchanged.
+    /// a round on the next comparison even though its pair is unchanged.
     #[tokio::test(flavor = "current_thread")]
     async fn a_reconnected_peer_gets_a_round_though_its_pair_is_unchanged() {
         let TwoPeerHarness {
@@ -3885,7 +3696,6 @@ mod tests {
         } = exchange_contact_cards_and_setup().await;
         // Rounds this side starts only reach a peer that speaks Keyhive.
         alice_proto.mark_speaking(&bob_id).await;
-        alice_proto.rebuild_cache().await.expect("rebuild");
         alice_proto.sync_changed_peers().await;
         assert!(alice_proto.changed_peers(Candidates::All).await.is_empty());
 
@@ -3908,7 +3718,6 @@ mod tests {
         } = exchange_contact_cards_and_setup().await;
         // Rounds this side starts only reach a peer that speaks Keyhive.
         alice_proto.mark_speaking(&bob_id).await;
-        alice_proto.rebuild_cache().await.expect("rebuild");
 
         // A connection whose queue is full, so the next send waits.
         let (full_tx, full_rx) = async_channel::bounded(1);
@@ -3943,7 +3752,7 @@ mod tests {
     }
 
     /// Once a peer's round has landed, comparing the owed peers finds no
-    /// one, so a pass with an unchanged cache hashes nothing.
+    /// one, so a pass while keyhive is unchanged hashes nothing.
     #[tokio::test(flavor = "current_thread")]
     async fn an_idle_comparison_of_owed_peers_looks_at_no_one() {
         let TwoPeerHarness {
@@ -3951,7 +3760,6 @@ mod tests {
             bob_conn: _bob_end,
             ..
         } = exchange_contact_cards_and_setup().await;
-        alice_proto.rebuild_cache().await.expect("rebuild");
         alice_proto.sync_changed_peers().await;
 
         assert!(alice_proto.changed_peers(Candidates::Owed).await.is_empty());
@@ -3971,7 +3779,6 @@ mod tests {
         } = exchange_contact_cards_and_setup().await;
         // Rounds this side starts only reach a peer that speaks Keyhive.
         alice_proto.mark_speaking(&bob_id).await;
-        alice_proto.rebuild_cache().await.expect("rebuild");
         let (_, before) = alice_proto
             .changed_peers(Candidates::All)
             .await
@@ -3982,7 +3789,6 @@ mod tests {
             let kh = alice_kh.lock().await;
             create_group_with_read_members(&kh, &[&bob_id]).await;
         }
-        assert!(alice_proto.rebuild_cache().await.expect("rebuild"));
         alice_proto
             .sync_changed_peer(&bob_id, before)
             .await
@@ -4004,7 +3810,6 @@ mod tests {
         } = exchange_contact_cards_and_setup().await;
         // Rounds this side starts only reach a peer that speaks Keyhive.
         alice_proto.mark_speaking(&bob_id).await;
-        alice_proto.rebuild_cache().await.expect("rebuild");
         alice_proto.sync_changed_peers().await;
         assert!(
             alice_proto
@@ -4925,57 +4730,6 @@ mod protocol_behavioural {
         assert!(
             alice_proto.has_peer(&bob_id).await,
             "auto-register should have added bob to the protocol's peer registry"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn cache_refresh_populates_then_early_returns_on_unchanged() {
-        let TwoPeerHarness {
-            alice_proto,
-            bob_proto,
-            alice_kh,
-            alice_id,
-            bob_id,
-            alice_conn,
-            bob_conn,
-            ..
-        } = exchange_contact_cards_and_setup().await;
-
-        {
-            let kh = alice_kh.lock().await;
-            create_group_with_read_members(&kh, &[&bob_id]).await;
-        }
-        run_sync_round(
-            &alice_proto,
-            &bob_proto,
-            &alice_id,
-            &bob_id,
-            &alice_conn,
-            &bob_conn,
-        )
-        .await;
-
-        let alice_proto = Arc::new(alice_proto);
-
-        alice_proto.refresh_cache().await.expect("first refresh");
-        let (total_after_first, agent_count_after_first) = {
-            let cache = alice_proto.cache.lock().await;
-            assert!(!cache.is_empty(), "cache populated after first refresh");
-            let agent_count = cache.agent_count();
-            assert!(agent_count >= 1, "at least the local agent is tracked");
-            let total = cache
-                .last_total_ops()
-                .expect("last_total_ops should be Some after refresh");
-            (total, agent_count)
-        };
-
-        alice_proto.refresh_cache().await.expect("second refresh");
-        let cache = alice_proto.cache.lock().await;
-        assert_eq!(cache.last_total_ops(), Some(total_after_first));
-        assert_eq!(
-            cache.agent_count(),
-            agent_count_after_first,
-            "agent count unchanged"
         );
     }
 

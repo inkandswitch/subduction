@@ -233,6 +233,7 @@ async fn repeated_sync_of_converged_trees_stops_notifying() -> TestResult {
         )?,
         AddOptions {
             sync: WriteSync::Forward,
+            ..Default::default()
         },
     )
     .await?;
@@ -278,6 +279,7 @@ async fn changed_heads_still_notify() -> TestResult {
             )?,
             AddOptions {
                 sync: WriteSync::Forward,
+                ..Default::default()
             },
         )
         .await?;
@@ -316,6 +318,7 @@ async fn reported_again_after(how: Disconnect, doc: SedimentreeId) -> TestResult
         )?,
         AddOptions {
             sync: WriteSync::Forward,
+            ..Default::default()
         },
     )
     .await?;

@@ -10,6 +10,19 @@ use subduction_crypto::verified_author::VerifiedAuthor;
 
 use crate::peer::id::PeerId;
 
+/// Override the connection-direction default for automatic sync initiation.
+/// This never grants storage access or changes who can receive subscribed pushes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Upstream {
+    /// A peer is upstream if we dialed any of its live connections.
+    #[default]
+    ByDirection,
+    /// Treat this peer as upstream for this tree regardless of direction.
+    Include,
+    /// Do not initiate upstream sync for this tree with this peer.
+    Exclude,
+}
+
 /// A policy for allowing or disallowing storage operations.
 ///
 /// This trait performs authorization checks. To get a capability that bundles
@@ -26,6 +39,17 @@ pub trait StoragePolicy<Async: FutureForm> {
 
     /// Error type returned when put is disallowed.
     type PutDisallowed: Error;
+
+    /// Optional per-tree initiation policy for relay and background publication.
+    /// `None` is equivalent to [`Upstream::ByDirection`]. Explicit sync and
+    /// ordinary lookup do not use this preference.
+    fn upstream(
+        &self,
+        _peer: PeerId,
+        _sedimentree_id: SedimentreeId,
+    ) -> Option<Async::Future<'_, Upstream>> {
+        None
+    }
 
     /// Authorize fetching data for the given sedimentree.
     ///

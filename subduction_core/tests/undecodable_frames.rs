@@ -199,6 +199,7 @@ async fn sync_through_stale_frames() -> TestResult<Outcome> {
         commit(id, COMMITS)?,
         AddOptions {
             sync: WriteSync::Forward,
+            ..Default::default()
         },
     )
     .await?;

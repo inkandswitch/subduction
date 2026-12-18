@@ -235,7 +235,7 @@ pub(crate) struct ServerArgs {
     /// - `keyhive` (default): keyhive-based access control and sync. The full
     ///   keyhive stack is initialized (storage, identity, protocol, on-disk
     ///   ingest), inbound keyhive (SUK) wire messages are delegated, peers are
-    ///   registered with keyhive, and the keyhive cache refresh runs (subject
+    ///   registered with keyhive, and the keyhive refresh task runs (subject
     ///   to `--keyhive-cache-refresh`).
     /// - `open`: allow-all storage policy with keyhive entirely absent. No
     ///   keyhive storage, identity, protocol, ingest, refresh, or peer
@@ -244,15 +244,13 @@ pub(crate) struct ServerArgs {
     #[arg(long, value_enum, default_value_t = AuthMode::Keyhive)]
     pub(crate) auth: AuthMode,
 
-    /// Run the keyhive cache refresh task.
+    /// Run the keyhive refresh task.
     ///
-    /// It rebuilds the keyhive event cache when a peer's frame changes
-    /// keyhive (and every 5 min as a safety net), and then starts a sync round
-    /// with each connected peer that speaks Keyhive and whose shared events
-    /// changed, so clients get grants and
-    /// revocations without waiting for their own timers. With it off, each
-    /// round is answered from keyhive directly, which costs more per round,
-    /// and clients only hear of changes when their own rounds ask.
+    /// When a peer's frame changes keyhive (and every 5 min as a safety net),
+    /// it starts a sync round with each connected peer that speaks Keyhive
+    /// and whose shared events changed, so clients get grants and revocations
+    /// without waiting for their own timers. With it off, clients only hear
+    /// of changes when their own rounds ask.
     ///
     /// Only takes effect under `--auth keyhive`; in `open` mode keyhive is
     /// absent so no refresh task exists regardless of this flag.
@@ -273,7 +271,7 @@ pub(crate) enum AuthMode {
 impl AuthMode {
     /// Whether `--auth` selected keyhive: the full keyhive stack is
     /// initialized and inbound SUK messages are delegated. (The periodic
-    /// cache refresh additionally depends on `--keyhive-cache-refresh`.)
+    /// refresh task additionally depends on `--keyhive-cache-refresh`.)
     pub(crate) const fn keyhive_enabled(self) -> bool {
         matches!(self, AuthMode::Keyhive)
     }
@@ -295,9 +293,9 @@ impl ServerArgs {
 /// Default interval for refreshing storage metrics (1 minute).
 const DEFAULT_METRICS_REFRESH_SECS: u64 = 60;
 
-/// Keyhive event cache refreshes: on ingest, pausing after each at least
-/// 50 ms or as long as it took, so a stream of ingests can't keep a core
-/// rebuilding. The 5 min period is only a safety net that retries peers whose
+/// Keyhive refresh passes: on ingest, pausing after each at least 50 ms or
+/// as long as it took, so a stream of ingests can't keep a core comparing
+/// peers. The 5 min period is only a safety net that retries peers whose
 /// round did not land; ingests drive propagation.
 const KEYHIVE_REFRESH: RefreshSchedule =
     RefreshSchedule::new(Duration::from_secs(5 * 60), Duration::from_millis(50))
@@ -341,17 +339,22 @@ async fn run_with_keyhive(args: ServerArgs, token: CancellationToken) -> Result<
             contact_card.to_bytes(),
         ));
 
+    let ingest_started = Instant::now();
     if let Err(e) = keyhive_protocol.ingest_from_storage().await {
         tracing::warn!(error = %e, "keyhive ingest_from_storage failed");
     }
+    tracing::info!(
+        took = ?ingest_started.elapsed(),
+        total_ops = keyhive_protocol.total_ops().await.ok(),
+        "keyhive store replayed"
+    );
 
     // Keyhive-backed authorization.
     let storage_policy = Arc::new(CliKeyhivePolicyHandle::new(Arc::clone(&shared_keyhive)));
 
-    // Keyhive cache refresh: whenever a frame changes keyhive, and every 5 min.
-    // After each rebuild it starts a round with each peer the rebuild changed
-    // something for, so clients hear of grants without waiting for their own
-    // timers.
+    // Keyhive refresh: whenever a frame changes keyhive, and every 5 min as a
+    // safety net, start a round with each peer whose shared events changed, so
+    // clients hear of grants without waiting for their own timers.
     let refresh_on_ingest = RefreshOnIngest::new();
     if args.keyhive_cache_refresh {
         let refresh = refresh_loop(
@@ -366,7 +369,7 @@ async fn run_with_keyhive(args: ServerArgs, token: CancellationToken) -> Result<
                 () = refresh_cancel.cancelled() => {}
                 () = refresh => {}
             }
-            tracing::debug!("keyhive cache refresh task shutting down");
+            tracing::debug!("keyhive refresh task shutting down");
         });
     }
 
@@ -739,7 +742,6 @@ where
                 &args,
                 &subduction,
                 &ephemeral,
-                keyhive.as_ref(),
                 &signer,
                 &service_name,
                 server_peer_id,
@@ -767,7 +769,6 @@ where
             uri,
             subduction.clone(),
             ephemeral.clone(),
-            keyhive.clone(),
             signer.clone(),
             service_name.clone(),
             token.clone(),
@@ -941,7 +942,6 @@ async fn start_iroh<H: CliWireHandler>(
     args: &ServerArgs,
     subduction: &CliSubduction<H>,
     ephemeral: &CliEphemeralHandler,
-    keyhive_handler: Option<&CliKeyhiveHandler>,
     signer: &MemorySigner,
     service_name: &str,
     server_peer_id: PeerId,
@@ -975,7 +975,6 @@ async fn start_iroh<H: CliWireHandler>(
         endpoint.clone(),
         subduction.clone(),
         ephemeral.clone(),
-        keyhive_handler.cloned(),
         signer.clone(),
         server_peer_id,
         discovery_audience,
@@ -1005,7 +1004,6 @@ async fn start_iroh<H: CliWireHandler>(
             peer_addr,
             subduction.clone(),
             ephemeral.clone(),
-            keyhive_handler.cloned(),
             signer.clone(),
             service_name.to_owned(),
             token.clone(),
@@ -1026,7 +1024,6 @@ async fn iroh_accept_loop<H: CliWireHandler>(
     endpoint: iroh::Endpoint,
     subduction: CliSubduction<H>,
     ephemeral: CliEphemeralHandler,
-    keyhive_handler: Option<CliKeyhiveHandler>,
     signer: MemorySigner,
     server_peer_id: PeerId,
     discovery_audience: Option<Audience>,
@@ -1050,7 +1047,7 @@ async fn iroh_accept_loop<H: CliWireHandler>(
             ) => {
                 match result {
                     Ok(accepted) => {
-                        register_iroh_peer(accepted, &subduction, &ephemeral, keyhive_handler.as_ref()).await;
+                        register_iroh_peer(accepted, &subduction, &ephemeral).await;
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "iroh accept error");
@@ -1065,7 +1062,6 @@ async fn register_iroh_peer<H: CliWireHandler>(
     accepted: subduction_iroh::server::AcceptResult,
     subduction: &CliSubduction<H>,
     ephemeral: &CliEphemeralHandler,
-    keyhive_handler: Option<&CliKeyhiveHandler>,
 ) {
     let remote = accepted.authenticated.peer_id();
     tokio::spawn(accepted.listener_task);
@@ -1077,7 +1073,6 @@ async fn register_iroh_peer<H: CliWireHandler>(
     match subduction.add_connection(auth).await {
         Ok(_) => {
             ephemeral.subscribe_peer(remote).await;
-            notify_peer_connect(keyhive_handler, remote).await;
             subduction
                 .full_sync_with_peer(&remote, true, CallTimeout::Default)
                 .await;
@@ -1096,7 +1091,6 @@ async fn dial_iroh_peer<H: CliWireHandler>(
     addr: EndpointAddr,
     subduction: CliSubduction<H>,
     ephemeral: CliEphemeralHandler,
-    keyhive_handler: Option<CliKeyhiveHandler>,
     signer: MemorySigner,
     service_name: String,
     cancel: CancellationToken,
@@ -1106,7 +1100,6 @@ async fn dial_iroh_peer<H: CliWireHandler>(
         addr,
         &subduction,
         &ephemeral,
-        keyhive_handler.as_ref(),
         &signer,
         &service_name,
         cancel,
@@ -1127,7 +1120,6 @@ async fn dial_ws_peer<H: CliWireHandler>(
     uri: Uri,
     subduction: CliSubduction<H>,
     ephemeral: CliEphemeralHandler,
-    keyhive_handler: Option<CliKeyhiveHandler>,
     signer: MemorySigner,
     service_name: String,
     cancel: CancellationToken,
@@ -1138,7 +1130,6 @@ async fn dial_ws_peer<H: CliWireHandler>(
         uri.clone(),
         &subduction,
         &ephemeral,
-        keyhive_handler.as_ref(),
         &signer,
         &service_name,
         cancel,
@@ -1239,7 +1230,6 @@ async fn accept_loop<H: CliWireHandler>(
                                         addr,
                                         task_subduction,
                                         task_ephemeral.clone(),
-                                        task_keyhive,
                                         handshake_max_drift,
                                         max_message_size,
                                         max_frame_size,
@@ -1256,7 +1246,6 @@ async fn accept_loop<H: CliWireHandler>(
                                         task_subduction,
                                         task_ephemeral,
                                         task_handler,
-                                        task_keyhive,
                                     )
                                     .await;
                                 }
@@ -1336,7 +1325,6 @@ async fn handle_websocket<H: CliWireHandler>(
     addr: SocketAddr,
     subduction: CliSubduction<H>,
     ephemeral: CliEphemeralHandler,
-    keyhive_handler: Option<CliKeyhiveHandler>,
     handshake_max_drift: Duration,
     max_message_size: usize,
     max_frame_size: usize,
@@ -1466,7 +1454,6 @@ async fn handle_websocket<H: CliWireHandler>(
         tracing::error!(error = %e, "Failed to add WebSocket connection");
     } else {
         ephemeral.subscribe_peer(peer_id).await;
-        notify_peer_connect(keyhive_handler.as_ref(), peer_id).await;
     }
 }
 
@@ -1477,7 +1464,6 @@ async fn handle_http_longpoll<H: CliWireHandler>(
     subduction: CliSubduction<H>,
     ephemeral: CliEphemeralHandler,
     handler: LongPollHandler<MemorySigner, FuturesTimerTimeout>,
-    keyhive_handler: Option<CliKeyhiveHandler>,
 ) {
     let io = TokioIo::new(tcp);
 
@@ -1485,7 +1471,6 @@ async fn handle_http_longpoll<H: CliWireHandler>(
         let handler = handler.clone();
         let subduction = subduction.clone();
         let ephemeral = ephemeral.clone();
-        let keyhive_handler = keyhive_handler.clone();
         async move {
             // Handle CORS preflight
             if req.method() == hyper::Method::OPTIONS {
@@ -1534,7 +1519,6 @@ async fn handle_http_longpoll<H: CliWireHandler>(
                     tracing::error!(error = %e, "Failed to add HTTP long-poll connection");
                 } else {
                     ephemeral.subscribe_peer(peer_id).await;
-                    notify_peer_connect(keyhive_handler.as_ref(), peer_id).await;
                 }
             }
 
@@ -1570,22 +1554,12 @@ async fn handle_http_longpoll<H: CliWireHandler>(
     }
 }
 
-/// Register a newly connected peer with keyhive.
-///
-/// No-op when keyhive is disabled (`keyhive_handler` is `None`).
-async fn notify_peer_connect(keyhive_handler: Option<&CliKeyhiveHandler>, peer: PeerId) {
-    if let Some(keyhive_handler) = keyhive_handler {
-        keyhive_handler.add_peer(peer).await;
-    }
-}
-
 /// Connect to a peer via WebSocket (outbound).
 #[allow(clippy::too_many_arguments)]
 async fn try_connect_ws<H: CliWireHandler>(
     uri: Uri,
     subduction: &CliSubduction<H>,
     ephemeral: &CliEphemeralHandler,
-    keyhive_handler: Option<&CliKeyhiveHandler>,
     signer: &MemorySigner,
     service_name: &str,
     cancel: CancellationToken,
@@ -1681,7 +1655,6 @@ async fn try_connect_ws<H: CliWireHandler>(
 
     subduction.add_connection(authenticated).await?;
     ephemeral.subscribe_peer(remote_id).await;
-    notify_peer_connect(keyhive_handler, remote_id).await;
     tracing::info!(uri = %uri_str, "Connected to peer");
 
     Ok(remote_id)
@@ -1694,7 +1667,6 @@ async fn try_connect_iroh<H: CliWireHandler>(
     addr: EndpointAddr,
     subduction: &CliSubduction<H>,
     ephemeral: &CliEphemeralHandler,
-    keyhive_handler: Option<&CliKeyhiveHandler>,
     signer: &MemorySigner,
     service_name: &str,
     cancel: CancellationToken,
@@ -1743,7 +1715,6 @@ async fn try_connect_iroh<H: CliWireHandler>(
     let auth = authenticated.map(|c| MessageTransport::new(UnifiedTransport::Iroh(c)));
     subduction.add_connection(auth).await?;
     ephemeral.subscribe_peer(remote_id).await;
-    notify_peer_connect(keyhive_handler, remote_id).await;
     subduction
         .full_sync_with_peer(&remote_id, true, CallTimeout::Default)
         .await;
@@ -1770,7 +1741,7 @@ mod tests {
         let args = parse(&[]);
         assert_eq!(args.auth, AuthMode::Keyhive);
         assert!(args.auth.keyhive_enabled());
-        // Cache refresh defaults on, and is eligible to run in keyhive mode.
+        // The refresh task defaults on, and is eligible to run in keyhive mode.
         assert!(args.keyhive_cache_refresh);
     }
 

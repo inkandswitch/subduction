@@ -216,6 +216,7 @@ async fn local_add_commit_bypasses_put_policy() -> TestResult {
             commit_record(id, head, parents, blob)?,
             subduction_core::subduction::batch::AddOptions {
                 sync: subduction_core::subduction::batch::WriteSync::Forward,
+                ..Default::default()
             },
         )
         .await;

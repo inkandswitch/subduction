@@ -149,11 +149,13 @@ async fn cold_minimization_adopts_and_minimizes_a_newer_resident_entry() {
             .expect("mutation must not wait on the cache lock")
             .expect("write");
             // Another reader populates the newer full history, still dirty.
-            let newer = ingest::load_tree(&fetcher)
+            let (metadata, _read) = fetcher
+                .scan_metadata()
                 .now_or_never()
                 .expect("in-memory scan is ready")
                 .expect("scan")
-                .expect("exists");
+                .for_cache::<Sendable, _>(&cache, Some(()));
+            let newer = ingest::build_tree(metadata).expect("exists");
             assert!(newer.is_dirty());
             cache
                 .insert_if_absent(ID, newer)

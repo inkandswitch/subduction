@@ -56,6 +56,7 @@ async fn push(node: &Node, stream: &mut WatchStream, id: SedimentreeId, value: u
         .expect("valid record fixture"),
         subduction_core::subduction::batch::AddOptions {
             sync: subduction_core::subduction::batch::WriteSync::Forward,
+            ..Default::default()
         },
     )
     .await
