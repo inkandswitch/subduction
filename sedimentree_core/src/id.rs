@@ -33,9 +33,9 @@ impl SedimentreeId {
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
-    
+
     /// Generates a random [`SedimentreeId`].
-    /// 
+    ///
     /// # Panics
     ///
     /// Panics if the OS random number generator is unavailable.
