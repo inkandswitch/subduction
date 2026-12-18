@@ -13,6 +13,7 @@ steps are single commands; the logic lives in `scripts/js-release.py` (npm) and
 | `@automerge/sedimentree` (`sedimentree_wasm/`) | `sedimentree-js-v<version>` | [Publish JS package](.github/workflows/publish-js.yml) | `npm` |
 | `@automerge/automerge-subduction` (`automerge_subduction_wasm/`) | `automerge-subduction-js-v<version>` | [Publish JS package](.github/workflows/publish-js.yml) | `npm` |
 | Each publishable crate, e.g. `subduction_core` | `<crate>-v<version>`, e.g. `subduction_core-v0.19.0` | [Publish crates](.github/workflows/publish-crates.yml) | `crates-io` |
+| Container image `ghcr.io/inkandswitch/subduction` (`nix/docker.nix`) | `subduction_cli-v<version>` (the crate's tag) | [Container image](.github/workflows/docker.yml) | `ghcr` |
 
 The tag's version must match the package's manifest at the tagged commit.
 
@@ -177,6 +178,19 @@ who can push a tag can start a release, but only a reviewer can let it publish.
 Publishing many crates is not atomic. If a run fails partway, re-run it: crates
 already on crates.io are skipped. If a re-run fails because a version already
 exists, wait a few minutes for the crates.io index to catch up and run it again.
+
+## Container image
+
+The `subduction_cli-v<version>` tag that releases the CLI crate also publishes
+the container image. The run builds the image for amd64 and arm64 with Nix,
+smoke-tests each (`scripts/docker-smoke-test.sh`), checks that the tag matches
+the image version, and waits for approval of the `ghcr` environment. It then
+pushes `:<version>-amd64` and `:<version>-arm64`, and joins them into
+`:<version>`. A version without a prerelease suffix also moves `:latest`.
+
+The image publishes with the workflow's `GITHUB_TOKEN`, so it needs no stored
+secret. GHCR makes a new package private: after the first publish, make
+`ghcr.io/inkandswitch/subduction` public in the package settings.
 
 ## Adding a package
 

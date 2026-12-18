@@ -29,7 +29,6 @@ use sedimentree_core::{id::SedimentreeId, loose_commit::id::CommitId};
 use subduction_redb_storage::{
     HeadKind, HeadLocation, RedbStorage, StoreStats, TreeHeads, TreeStats,
 };
-use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 /// Start the localhost admin server, spawning a task that serves inspection
@@ -39,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 /// # Errors
 ///
 /// Returns an error if the listener cannot bind to `addr`.
-pub(crate) async fn start_admin_server(
+pub(crate) fn start_admin_server(
     addr: SocketAddr,
     storage: RedbStorage,
     token: CancellationToken,
@@ -52,7 +51,7 @@ pub(crate) async fn start_admin_server(
         );
     }
 
-    let listener = TcpListener::bind(addr).await?;
+    let listener = crate::listen::bind(addr)?;
     let bound = listener.local_addr()?;
     tracing::info!(addr = %bound, "Admin (inspect) server listening");
 
@@ -410,7 +409,6 @@ mod tests {
         let storage = RedbStorage::new(dir.path()).expect("open storage");
         let token = CancellationToken::new();
         let addr = start_admin_server("127.0.0.1:0".parse().expect("addr"), storage, token.clone())
-            .await
             .expect("start admin server");
         let base = format!("http://{addr}");
 

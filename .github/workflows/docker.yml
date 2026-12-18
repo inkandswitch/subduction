@@ -1,0 +1,140 @@
+name: Container image
+
+# Builds `ghcr.io/inkandswitch/subduction` with Nix (nix/docker.nix) for amd64
+# and arm64 on native runners, and smoke-tests each (scripts/docker-smoke-test.sh).
+#
+# Pull requests that touch the image or the CLI build and test. Pushing
+# `subduction_cli-v<version>` (the same tag that releases the crate) also
+# publishes `:<version>`, plus `:latest` for versions without a prerelease
+# suffix. Each arch is pushed as `:<version>-<arch>`, then joined into one
+# multi-arch manifest, after approval of the `ghcr` environment.
+#
+# Nix builds use the `inkandswitch` Cachix cache, like build.yml. Unlike the
+# GitHub Actions cache, other workflows can't poison it: Nix checks Cachix's
+# signatures, and only runs with CACHIX_AUTH_TOKEN (not fork PRs) push to it.
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/docker.yml
+      - Cargo.lock
+      - Cargo.toml
+      - flake.lock
+      - flake.nix
+      - nix/docker.nix
+      - scripts/docker-smoke-test.sh
+      - subduction_cli/**
+  push:
+    tags:
+      - 'subduction_cli-v[0-9]*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/inkandswitch/subduction
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    outputs:
+      version: ${{ steps.load.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@c5a866b6ab867e88becbed4467b93592bce69f8a # v21
+
+      - name: Set up Cachix
+        uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
+        with:
+          name: inkandswitch
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - name: Build image
+        run: nix build .#docker-image --no-update-lock-file --print-build-logs
+
+      - name: Load image
+        id: load
+        run: |
+          ref=$(docker load < result | sed -n 's/^Loaded image: //p')
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "version=${ref##*:}" >> "$GITHUB_OUTPUT"
+
+      - name: Check the release tag matches the image version
+        if: github.event_name == 'push'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.load.outputs.version }}
+        run: test "${RELEASE_TAG#subduction_cli-v}" = "$VERSION"
+
+      - name: Smoke test
+        env:
+          REF: ${{ steps.load.outputs.ref }}
+        run: scripts/docker-smoke-test.sh "$REF"
+
+      # `result` is a symlink into the Nix store.
+      - name: Stage image archive
+        if: github.event_name == 'push'
+        run: cp -L result image.tar.gz
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.event_name == 'push'
+        with:
+          name: image-${{ matrix.arch }}
+          path: image.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: github.event_name == 'push' && github.repository == 'inkandswitch/subduction'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Required reviewers on this environment gate publishing, as `crates-io`
+    # and `npm` do for the other release workflows.
+    environment: ghcr
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: image-*
+
+      - name: Log in to GHCR
+        env:
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: docker login ghcr.io --username "$ACTOR" --password-stdin <<<"$TOKEN"
+
+      - name: Push per-arch images
+        run: |
+          for arch in amd64 arm64; do
+            ref=$(docker load < "image-$arch/image.tar.gz" | sed -n 's/^Loaded image: //p')
+            docker tag "$ref" "$IMAGE:$VERSION-$arch"
+            docker push "$IMAGE:$VERSION-$arch"
+          done
+
+      - name: Publish multi-arch manifest
+        run: |
+          tags=(--tag "$IMAGE:$VERSION")
+          [[ "$VERSION" == *-* ]] || tags+=(--tag "$IMAGE:latest")
+          docker buildx imagetools create "${tags[@]}" \
+            "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
