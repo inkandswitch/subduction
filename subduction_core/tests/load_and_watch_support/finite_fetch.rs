@@ -16,7 +16,7 @@ use subduction_core::{
     policy::open::OpenPolicy,
     remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, builder::SubductionBuilder, error::IoError},
+    subduction::{batch::AddOptions, builder::SubductionBuilder, error::IoError},
     timeout::call::CallTimeout,
     watch::LoadError,
 };
@@ -148,7 +148,8 @@ async fn unrelated_write_after_local_miss_does_not_turn_an_empty_round_into_a_su
             CommitId::new([1; 32]),
             BTreeSet::new(),
             Blob::new(vec![1]),
-        ),
+        )
+        .expect("valid record fixture"),
         AddOptions::default(),
     )
     .await

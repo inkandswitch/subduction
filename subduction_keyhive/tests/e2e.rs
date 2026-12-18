@@ -33,7 +33,10 @@ use subduction_core::{
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
     subduction::{
-        AddOptions, Subduction, WriteSync, builder::SubductionBuilder, error::AddConnectionError,
+        Subduction,
+        batch::{AddOptions, WriteSync},
+        builder::SubductionBuilder,
+        error::AddConnectionError,
     },
     test_utils::commit_record,
     timeout::call::CallTimeout,
@@ -586,7 +589,7 @@ impl TestNodeExt for TestNode {
                     CommitId::new([seed; 32]),
                     BTreeSet::new(),
                     Blob::new(vec![seed; 8]),
-                ),
+                )?,
                 AddOptions {
                     sync: WriteSync::Forward,
                 },
@@ -655,7 +658,7 @@ async fn outsider_syncs(
                 CommitId::new([seed; 32]),
                 BTreeSet::new(),
                 Blob::new(vec![seed; 8]),
-            ),
+            )?,
             AddOptions {
                 sync: WriteSync::Forward,
             },

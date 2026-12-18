@@ -16,7 +16,7 @@ use std::{collections::BTreeSet, time::Duration};
 use sedimentree_core::id::SedimentreeId;
 use subduction_core::{
     connection::test_utils::TokioTimeout,
-    subduction::AddOptions,
+    subduction::batch::AddOptions,
     test_utils::{commit_record, dial_pausable, make_blob, make_head, spawn_node},
     timeout::call::CallTimeout,
 };
@@ -49,7 +49,7 @@ async fn wedged_subscriber_does_not_block_relay_sync() -> TestResult {
     // that push must not hold R's sync round open.
     b.add(
         x,
-        commit_record(x, make_head(1), BTreeSet::new(), make_blob(1)),
+        commit_record(x, make_head(1), BTreeSet::new(), make_blob(1))?,
         AddOptions::default(),
     )
     .await?;
@@ -83,7 +83,7 @@ async fn wedged_subscriber_does_not_block_sync_with_all_peers() -> TestResult {
 
     b.add(
         x,
-        commit_record(x, make_head(1), BTreeSet::new(), make_blob(1)),
+        commit_record(x, make_head(1), BTreeSet::new(), make_blob(1))?,
         AddOptions::default(),
     )
     .await?;

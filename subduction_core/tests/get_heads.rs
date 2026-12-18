@@ -31,7 +31,7 @@ use subduction_core::{
     handler::sync::SyncHandler,
     policy::open::OpenPolicy,
     storage::traits::Storage,
-    subduction::{AddOptions, Subduction, builder::SubductionBuilder},
+    subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
     test_utils::{
         commit_record, fragment_record,
         probe_storage::{ProbeError, ProbeStorage},
@@ -103,7 +103,7 @@ enum Item {
 /// Store `items` in a shuffled order on a fresh node, then read the heads
 /// back three ways: resident, cold from a second node, and through
 /// `get_all_heads` on a third.
-async fn store_and_read(items: &[Item], seed: u64) -> [Option<BTreeSet<CommitId>>; 3] {
+async fn store_and_read(items: &[Item], seed: u64) -> TestResult<[Option<BTreeSet<CommitId>>; 3]> {
     let storage = ProbeStorage::default();
     let writer = node_over(storage.clone());
 
@@ -115,39 +115,36 @@ async fn store_and_read(items: &[Item], seed: u64) -> [Option<BTreeSet<CommitId>
                 writer
                     .add(
                         TREE,
-                        commit_record(TREE, *head, parents.clone(), blob(n)),
+                        commit_record(TREE, *head, parents.clone(), blob(n))?,
                         AddOptions::default(),
                     )
-                    .await
-                    .expect("store commit");
+                    .await?;
             }
             Item::Fragment {
                 head,
                 boundary,
                 checkpoints,
-            } => writer
-                .add(
-                    TREE,
-                    fragment_record(TREE, *head, boundary.clone(), checkpoints, blob(n)),
-                    AddOptions::default(),
-                )
-                .await
-                .expect("store fragment"),
+            } => {
+                writer
+                    .add(
+                        TREE,
+                        fragment_record(TREE, *head, boundary.clone(), checkpoints, blob(n))?,
+                        AddOptions::default(),
+                    )
+                    .await?;
+            }
         }
     }
 
-    let warm = writer.get_heads(TREE).await.expect("resident read");
-    let cold = node_over(storage.clone())
-        .get_heads(TREE)
-        .await
-        .expect("cold read");
+    let warm = writer.get_heads(TREE).await?;
+    let cold = node_over(storage.clone()).get_heads(TREE).await?;
     let all = node_over(storage)
         .get_all_heads()
         .await
         .into_iter()
         .find_map(|(id, heads)| (id == TREE).then_some(heads));
 
-    [warm.map(as_set), cold.map(as_set), all.map(as_set)]
+    Ok([warm.map(as_set), cold.map(as_set), all.map(as_set)])
 }
 
 fn assert_all_eq(got: [Option<BTreeSet<CommitId>>; 3], expected: Option<&BTreeSet<CommitId>>) {
@@ -203,7 +200,8 @@ fn prop_loose_dag_heads_are_unreferenced_commits() {
             });
 
             assert_all_eq(
-                rt.block_on(store_and_read(&items, *seed)),
+                rt.block_on(store_and_read(&items, *seed))
+                    .expect("store and read"),
                 expected.as_ref(),
             );
         });
@@ -272,7 +270,8 @@ fn prop_heads_with_fragments_match_sedimentree_heads() {
                 .then(|| as_set(Sedimentree::new(frags, commits).heads(&CountLeadingZeroBytes)));
 
             assert_all_eq(
-                rt.block_on(store_and_read(&items, *seed)),
+                rt.block_on(store_and_read(&items, *seed))
+                    .expect("store and read"),
                 expected.as_ref(),
             );
         });
@@ -331,14 +330,14 @@ async fn cold_reads_load_no_blobs() -> TestResult {
     writer
         .add(
             TREE,
-            fragment_record(TREE, commit_id(0), BTreeSet::new(), &[], blob(0)),
+            fragment_record(TREE, commit_id(0), BTreeSet::new(), &[], blob(0))?,
             AddOptions::default(),
         )
         .await?;
     writer
         .add(
             TREE,
-            commit_record(TREE, commit_id(1), BTreeSet::from([commit_id(0)]), blob(1)),
+            commit_record(TREE, commit_id(1), BTreeSet::from([commit_id(0)]), blob(1))?,
             AddOptions::default(),
         )
         .await?;

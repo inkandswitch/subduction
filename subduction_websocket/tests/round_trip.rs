@@ -22,7 +22,9 @@ use subduction_core::{
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
     subduction::{
-        AddOptions, Subduction, WriteSync, builder::SubductionBuilder,
+        Subduction,
+        batch::{AddOptions, WriteSync},
+        builder::SubductionBuilder,
         listener_future::ListenerFuture,
     },
     test_utils::commit_record,
@@ -165,7 +167,7 @@ async fn batch_sync() -> TestResult {
     server_subduction
         .add(
             sed_id,
-            commit_record(sed_id, random_commit_id(), BTreeSet::new(), blob1),
+            commit_record(sed_id, random_commit_id(), BTreeSet::new(), blob1)?,
             FORWARD,
         )
         .await?;
@@ -217,14 +219,14 @@ async fn batch_sync() -> TestResult {
     client
         .add(
             sed_id,
-            commit_record(sed_id, random_commit_id(), BTreeSet::new(), blob2),
+            commit_record(sed_id, random_commit_id(), BTreeSet::new(), blob2)?,
             FORWARD,
         )
         .await?;
     client
         .add(
             sed_id,
-            commit_record(sed_id, random_commit_id(), BTreeSet::new(), blob3),
+            commit_record(sed_id, random_commit_id(), BTreeSet::new(), blob3)?,
             FORWARD,
         )
         .await?;
@@ -344,7 +346,7 @@ async fn second_sync_round_is_empty() -> TestResult {
                 random_commit_id(),
                 BTreeSet::new(),
                 Blob::new(blob_bytes[0].to_vec()),
-            ),
+            )?,
             FORWARD,
         )
         .await?;
@@ -356,7 +358,7 @@ async fn second_sync_round_is_empty() -> TestResult {
                 random_commit_id(),
                 BTreeSet::new(),
                 Blob::new(blob_bytes[1].to_vec()),
-            ),
+            )?,
             FORWARD,
         )
         .await?;
@@ -394,7 +396,7 @@ async fn second_sync_round_is_empty() -> TestResult {
                 random_commit_id(),
                 BTreeSet::new(),
                 Blob::new(blob_bytes[2].to_vec()),
-            ),
+            )?,
             FORWARD,
         )
         .await?;
@@ -406,7 +408,7 @@ async fn second_sync_round_is_empty() -> TestResult {
                 random_commit_id(),
                 BTreeSet::new(),
                 Blob::new(blob_bytes[3].to_vec()),
-            ),
+            )?,
             FORWARD,
         )
         .await?;

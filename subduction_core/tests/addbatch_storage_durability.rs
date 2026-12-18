@@ -27,7 +27,7 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, Subduction, builder::SubductionBuilder},
+    subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
     test_utils::fragment_record,
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
@@ -223,9 +223,9 @@ async fn add_built_batch_bounds_at_timeout_and_reports_wedged_peer() -> TestResu
     Ok(())
 }
 
-/// `add_commits_batch` is the parts-based store-then-broadcast combinator.
-/// Against a wedged peer it must bound at the per-call timeout, persist the
-/// commits, and report the peer as failed in the returned `PerPeerSync`.
+/// A local `add` of commits followed by `sync_with_all_peers`. Against a
+/// wedged peer it must bound at the per-call timeout, persist the commits,
+/// and report the peer as failed in the returned `PerPeerSync`.
 #[tokio::test(flavor = "current_thread")]
 async fn add_commits_batch_bounds_at_timeout_and_reports_wedged_peer() -> TestResult {
     let a_signer = make_signer(42);
@@ -253,7 +253,7 @@ async fn add_commits_batch_bounds_at_timeout_and_reports_wedged_peer() -> TestRe
     let result = tokio::time::timeout(BOUND, add_handle).await;
     assert!(
         result.is_ok(),
-        "add_commits_batch did not return within {BOUND:?}; the bounded \
+        "add + sync did not return within {BOUND:?}; the bounded \
          broadcast should resolve by ~{SHORT_PER_CALL_TIMEOUT:?}"
     );
     let per_peer = result.expect("join error").expect("task panicked")?;
@@ -261,7 +261,7 @@ async fn add_commits_batch_bounds_at_timeout_and_reports_wedged_peer() -> TestRe
     assert_eq!(
         a.get_commits(sed_id).await.as_ref().map(Vec::len),
         Some(5),
-        "add_commits_batch must persist the batch even when the peer is wedged"
+        "add must persist the batch even when the peer is wedged"
     );
 
     let b_peer = PeerId::from(b_signer.verifying_key());
@@ -276,7 +276,7 @@ async fn add_commits_batch_bounds_at_timeout_and_reports_wedged_peer() -> TestRe
     Ok(())
 }
 
-/// `add_fragments_batch` mirror of the commits combinator test above.
+/// The fragment mirror of the commit test above.
 #[tokio::test(flavor = "current_thread")]
 async fn add_fragments_batch_bounds_at_timeout_and_reports_wedged_peer() -> TestResult {
     let a_signer = make_signer(43);
@@ -290,7 +290,7 @@ async fn add_fragments_batch_bounds_at_timeout_and_reports_wedged_peer() -> Test
     t_b.pause();
 
     let sed_id = SedimentreeId::new([4u8; 32]);
-    let fragments: Vec<_> = (0..3u8)
+    let fragments = (0..3u8)
         .map(|i| {
             fragment_record(
                 sed_id,
@@ -300,7 +300,7 @@ async fn add_fragments_batch_bounds_at_timeout_and_reports_wedged_peer() -> Test
                 make_blob(i),
             )
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
 
     let a_clone = a.clone();
     let add_handle = tokio::spawn(async move {
@@ -316,7 +316,7 @@ async fn add_fragments_batch_bounds_at_timeout_and_reports_wedged_peer() -> Test
     let result = tokio::time::timeout(BOUND, add_handle).await;
     assert!(
         result.is_ok(),
-        "add_fragments_batch did not return within {BOUND:?}; the bounded \
+        "add + sync did not return within {BOUND:?}; the bounded \
          broadcast should resolve by ~{SHORT_PER_CALL_TIMEOUT:?}"
     );
     let per_peer = result.expect("join error").expect("task panicked")?;
@@ -324,7 +324,7 @@ async fn add_fragments_batch_bounds_at_timeout_and_reports_wedged_peer() -> Test
     assert_eq!(
         a.get_fragments(sed_id).await.as_ref().map(Vec::len),
         Some(3),
-        "add_fragments_batch must persist the batch even when the peer is wedged"
+        "add must persist the batch even when the peer is wedged"
     );
 
     let b_peer = PeerId::from(b_signer.verifying_key());

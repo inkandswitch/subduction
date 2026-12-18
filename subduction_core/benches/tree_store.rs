@@ -29,7 +29,10 @@ use subduction_core::{
     connection::test_utils::{InstantTimeout, MockConnection, TokioSpawn},
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, Batch, builder::SubductionBuilder},
+    subduction::{
+        batch::{AddOptions, Batch},
+        builder::SubductionBuilder,
+    },
     test_utils::commit_record,
 };
 use subduction_crypto::signer::memory::MemorySigner;
@@ -80,7 +83,7 @@ fn chain(commits: u32) -> Vec<(LooseCommit, Blob)> {
             } else {
                 BTreeSet::from([head(n - 1)])
             };
-            commit_record(ID, head(n), parents, blob(n))
+            commit_record(ID, head(n), parents, blob(n)).expect("valid record fixture")
         })
         .collect()
 }
@@ -136,11 +139,19 @@ fn bench_write(c: &mut Criterion) {
                     node
                 },
                 |node| {
-                    rt.block_on(node.add(
-                        ID,
-                        commit_record(ID, head(size), BTreeSet::from([head(size - 1)]), blob(size)),
-                        AddOptions::default(),
-                    ))
+                    rt.block_on(
+                        node.add(
+                            ID,
+                            commit_record(
+                                ID,
+                                head(size),
+                                BTreeSet::from([head(size - 1)]),
+                                blob(size),
+                            )
+                            .expect("valid record fixture"),
+                            AddOptions::default(),
+                        ),
+                    )
                     .expect("write");
                     // Returned so the node is dropped outside the timing.
                     node

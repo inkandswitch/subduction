@@ -18,7 +18,7 @@ use sedimentree_core::{
     blob::Blob,
     crypto::fingerprint::FingerprintSeed,
     id::SedimentreeId,
-    loose_commit::{LooseCommit, id::CommitId},
+    loose_commit::{InvalidLooseCommit, LooseCommit, id::CommitId},
     sedimentree::FingerprintSummary,
 };
 use subduction_core::{
@@ -35,7 +35,7 @@ use subduction_core::{
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, builder::SubductionBuilder},
+    subduction::{batch::AddOptions, builder::SubductionBuilder},
     test_utils::commit_record,
     timeout::call::CallTimeout,
 };
@@ -163,7 +163,7 @@ fn make_commit_parts(data: &[u8]) -> (CommitId, BTreeSet<CommitId>, Blob) {
     (CommitId::new([0xDD; 32]), BTreeSet::new(), blob)
 }
 
-fn local_commit(id: SedimentreeId) -> (LooseCommit, Blob) {
+fn local_commit(id: SedimentreeId) -> Result<(LooseCommit, Blob), InvalidLooseCommit> {
     let (head, parents, blob) = make_commit_parts(b"persist despite put policy");
     commit_record(id, head, parents, blob)
 }
@@ -185,7 +185,7 @@ async fn local_add_bypasses_put_policy() -> TestResult {
 
     // Local operations succeed even with a rejecting put policy
     subduction
-        .add(id, local_commit(id), AddOptions::default())
+        .add(id, local_commit(id)?, AddOptions::default())
         .await?;
     subduction
         .sync_with_all_peers(id, true, CallTimeout::Default)
@@ -198,7 +198,7 @@ async fn local_add_bypasses_put_policy() -> TestResult {
 }
 
 #[tokio::test]
-async fn local_add_commit_bypasses_put_policy() {
+async fn local_add_commit_bypasses_put_policy() -> TestResult {
     let (subduction, _handler, _listener_fut, _actor_fut) = SubductionBuilder::new()
         .signer(test_signer())
         .storage(MemoryStorage::new(), Arc::new(RejectPutsPolicy))
@@ -213,13 +213,14 @@ async fn local_add_commit_bypasses_put_policy() {
     let result = subduction
         .add(
             id,
-            commit_record(id, head, parents, blob),
-            subduction_core::subduction::AddOptions {
-                sync: subduction_core::subduction::WriteSync::Forward,
+            commit_record(id, head, parents, blob)?,
+            subduction_core::subduction::batch::AddOptions {
+                sync: subduction_core::subduction::batch::WriteSync::Forward,
             },
         )
         .await;
-    assert!(result.is_ok(), "Local add_commit should bypass policy");
+    assert!(result.is_ok(), "Local add should bypass policy");
+    Ok(())
 }
 
 #[tokio::test]
@@ -239,14 +240,14 @@ async fn local_adds_bypass_id_specific_policy() -> TestResult {
 
     // Local operations succeed for both IDs — policy only applies to remote data
     subduction
-        .add(allowed_id, local_commit(allowed_id), AddOptions::default())
+        .add(allowed_id, local_commit(allowed_id)?, AddOptions::default())
         .await?;
     subduction
         .sync_with_all_peers(allowed_id, true, CallTimeout::Default)
         .await?;
 
     subduction
-        .add(other_id, local_commit(other_id), AddOptions::default())
+        .add(other_id, local_commit(other_id)?, AddOptions::default())
         .await?;
     subduction
         .sync_with_all_peers(other_id, true, CallTimeout::Default)
@@ -273,7 +274,7 @@ async fn local_add_stores_data_despite_rejecting_policy() -> TestResult {
 
     // Local add succeeds (policy bypassed)
     subduction
-        .add(id, local_commit(id), AddOptions::default())
+        .add(id, local_commit(id)?, AddOptions::default())
         .await?;
     subduction
         .sync_with_all_peers(id, true, CallTimeout::Default)
@@ -373,7 +374,7 @@ async fn multiple_local_adds_succeed_despite_rejecting_policy() -> TestResult {
     for i in 0..5u8 {
         let id = SedimentreeId::new([i; 32]);
         subduction
-            .add(id, local_commit(id), AddOptions::default())
+            .add(id, local_commit(id)?, AddOptions::default())
             .await?;
         subduction
             .sync_with_all_peers(id, true, CallTimeout::Default)
@@ -415,7 +416,7 @@ async fn requested_data_rejection(all_peers: bool) -> TestResult {
             CommitId::new([74; 32]),
             BTreeSet::new(),
             Blob::new(b"private".to_vec()),
-        ),
+        )?,
         AddOptions::default(),
     )
     .await?;

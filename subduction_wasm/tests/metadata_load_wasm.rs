@@ -11,7 +11,7 @@ use sedimentree_core::{
 };
 use sedimentree_wasm::storage::JsStorage;
 use std::collections::BTreeSet;
-use subduction_core::subduction::{AddOptions, Batch};
+use subduction_core::subduction::batch::{AddOptions, Batch};
 use subduction_wasm::{
     memory_signer::JsMemorySigner,
     subduction::{JsSubductionOptions, Node},

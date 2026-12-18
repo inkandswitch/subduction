@@ -36,7 +36,11 @@ use subduction_core::{
     policy::{connection::ConnectionPolicy, open::OpenPolicy, storage::StoragePolicy},
     remote_heads::{FilteredHeadsNotifier, RemoteHeads, RemoteHeadsObserver},
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, Subduction, WriteSync, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        batch::{AddOptions, WriteSync},
+        builder::SubductionBuilder,
+    },
     test_utils::commit_record,
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
@@ -226,7 +230,7 @@ async fn repeated_sync_of_converged_trees_stops_notifying() -> TestResult {
             CommitId::new([1u8; 32]),
             BTreeSet::new(),
             Blob::new(b"only commit".to_vec()),
-        ),
+        )?,
         AddOptions {
             sync: WriteSync::Forward,
         },
@@ -271,7 +275,7 @@ async fn changed_heads_still_notify() -> TestResult {
                 CommitId::new([i; 32]),
                 BTreeSet::new(),
                 Blob::new(vec![i; 16]),
-            ),
+            )?,
             AddOptions {
                 sync: WriteSync::Forward,
             },
@@ -309,7 +313,7 @@ async fn reported_again_after(how: Disconnect, doc: SedimentreeId) -> TestResult
             CommitId::new([1u8; 32]),
             BTreeSet::new(),
             Blob::new(b"before".to_vec()),
-        ),
+        )?,
         AddOptions {
             sync: WriteSync::Forward,
         },

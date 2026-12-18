@@ -11,7 +11,7 @@ use sedimentree_core::{
 use std::{future::IntoFuture, time::Duration};
 use subduction_core::{
     handshake::audience::Audience, nonce_cache::NonceCache, peer::id::PeerId,
-    policy::open::OpenPolicy, storage::memory::MemoryStorage, subduction::AddOptions,
+    policy::open::OpenPolicy, storage::memory::MemoryStorage, subduction::batch::AddOptions,
     transport::Transport,
 };
 use subduction_crypto::signer::memory::MemorySigner;

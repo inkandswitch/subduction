@@ -22,7 +22,11 @@ use subduction_core::{
     handler::sync::SyncHandler,
     peer::id::PeerId,
     policy::open::OpenPolicy,
-    subduction::{AddOptions, Subduction, WriteSync, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        batch::{AddOptions, WriteSync},
+        builder::SubductionBuilder,
+    },
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };

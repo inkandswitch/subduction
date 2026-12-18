@@ -10,7 +10,7 @@ feature set does not depend on WebSockets.
 
 ```rust,ignore
 // The write vocabulary comes from `subduction_core`, which Tokio users also depend on.
-use subduction_core::subduction::{AddOptions, Batch};
+use subduction_core::subduction::batch::{AddOptions, Batch};
 use subduction_tokio::{ExpectedPeer, ReconnectPolicy, Node};
 use subduction_tokio::websocket::WebSocketConnector;
 

@@ -1,7 +1,7 @@
-//! Diagnostic tests for `add_commit` followed by sync.
+//! Diagnostic tests for a local `add` followed by sync.
 //!
-//! These tests investigate the issue where commits added via `add_commit`
-//! may not be properly synced to peers.
+//! These tests investigate the issue where commits added via `add` may not
+//! be properly synced to peers.
 
 #![allow(clippy::expect_used, clippy::panic)]
 
@@ -19,7 +19,10 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, WriteSync, builder::SubductionBuilder},
+    subduction::{
+        batch::{AddOptions, WriteSync},
+        builder::SubductionBuilder,
+    },
     test_utils::commit_record,
 };
 use testresult::TestResult;
@@ -54,7 +57,7 @@ async fn add_single_commit_is_stored() -> TestResult {
     subduction
         .add(
             sed_id,
-            commit_record(sed_id, CommitId::new([0xA1; 32]), BTreeSet::new(), blob),
+            commit_record(sed_id, CommitId::new([0xA1; 32]), BTreeSet::new(), blob)?,
             FORWARD,
         )
         .await?;
@@ -87,7 +90,7 @@ async fn add_multiple_commits_all_stored() -> TestResult {
         subduction
             .add(
                 sed_id,
-                commit_record(sed_id, CommitId::new([i + 100; 32]), BTreeSet::new(), blob),
+                commit_record(sed_id, CommitId::new([i + 100; 32]), BTreeSet::new(), blob)?,
                 FORWARD,
             )
             .await?;
@@ -127,7 +130,7 @@ async fn commits_retrievable_after_add() -> TestResult {
                     CommitId::new([i + 110; 32]),
                     BTreeSet::new(),
                     blob.clone(),
-                ),
+                )?,
                 FORWARD,
             )
             .await?;
@@ -176,7 +179,7 @@ async fn fingerprint_summary_includes_all_commits() -> TestResult {
         subduction
             .add(
                 sed_id,
-                commit_record(sed_id, CommitId::new([i + 120; 32]), BTreeSet::new(), blob),
+                commit_record(sed_id, CommitId::new([i + 120; 32]), BTreeSet::new(), blob)?,
                 FORWARD,
             )
             .await?;
@@ -240,7 +243,7 @@ async fn sync_request_includes_all_local_commits() -> TestResult {
         subduction
             .add(
                 sed_id,
-                commit_record(sed_id, CommitId::new([i + 130; 32]), BTreeSet::new(), blob),
+                commit_record(sed_id, CommitId::new([i + 130; 32]), BTreeSet::new(), blob)?,
                 FORWARD,
             )
             .await?;
@@ -331,7 +334,7 @@ async fn full_sync_sends_all_commits() -> TestResult {
         client
             .add(
                 sed_id,
-                commit_record(sed_id, CommitId::new([i + 140; 32]), BTreeSet::new(), blob),
+                commit_record(sed_id, CommitId::new([i + 140; 32]), BTreeSet::new(), blob)?,
                 FORWARD,
             )
             .await?;
@@ -350,14 +353,11 @@ async fn full_sync_sends_all_commits() -> TestResult {
     }
     assert_eq!(expected_digests.len(), 5, "Should have 5 commit digests");
 
-    // The mock server never subscribed, so nothing was pushed on add_commit.
+    // The mock server never subscribed, so nothing was pushed on add.
     let pushed = std::iter::from_fn(|| handle.outbound_rx.try_recv().ok())
         .filter(|msg| matches!(msg, SyncMessage::LooseCommit { .. }))
         .count();
-    assert_eq!(
-        pushed, 0,
-        "add_commit must not push to an unsubscribed peer"
-    );
+    assert_eq!(pushed, 0, "add must not push to an unsubscribed peer");
 
     // Now call full_sync - this should send a BatchSyncRequest
     // The client has 5 commits, the "server" has none

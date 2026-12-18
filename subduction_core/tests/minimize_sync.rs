@@ -26,7 +26,11 @@ use subduction_core::{
     handler::sync::SyncHandler,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, Subduction, WriteSync, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        batch::{AddOptions, WriteSync},
+        builder::SubductionBuilder,
+    },
     test_utils::{commit_record, fragment_record},
 };
 use subduction_crypto::signer::memory::MemorySigner;
@@ -92,10 +96,10 @@ fn make_subduction() -> TestSubduction {
     subduction
 }
 
-/// After `add_fragment`, a deep fragment that dominates a shallower one
+/// After `add`, a deep fragment that dominates a shallower one
 /// should cause the shallow fragment to be pruned from the in-memory tree.
 ///
-/// This tests that `minimize_tree` is called within `add_fragment`.
+/// This tests that `minimize_tree` is called within `add`.
 #[tokio::test]
 async fn add_fragment_prunes_dominated_shallow_fragment() -> TestResult {
     let subduction = make_subduction();
@@ -115,7 +119,7 @@ async fn add_fragment_prunes_dominated_shallow_fragment() -> TestResult {
                 BTreeSet::from([shallow_boundary]),
                 &[],
                 make_unique_blob(10),
-            ),
+            )?,
             FORWARD,
         )
         .await?;
@@ -143,7 +147,7 @@ async fn add_fragment_prunes_dominated_shallow_fragment() -> TestResult {
                 BTreeSet::from([deep_boundary]),
                 &[shallow_head, shallow_boundary],
                 make_unique_blob(20),
-            ),
+            )?,
             FORWARD,
         )
         .await?;
@@ -172,7 +176,7 @@ async fn add_fragment_prunes_dominated_shallow_fragment() -> TestResult {
     Ok(())
 }
 
-/// After `add_commit`, the in-memory tree should reflect the minimized state.
+/// After `add`, the in-memory tree should reflect the minimized state.
 /// With only loose commits (no fragments), minimize is a no-op —
 /// all commits survive. This test confirms the call doesn't lose data.
 #[tokio::test]
@@ -190,7 +194,7 @@ async fn add_commit_preserves_all_commits_without_fragments() -> TestResult {
                     CommitId::new([i + 100; 32]),
                     BTreeSet::new(),
                     make_unique_blob(i),
-                ),
+                )?,
                 FORWARD,
             )
             .await?;
@@ -207,7 +211,7 @@ async fn add_commit_preserves_all_commits_without_fragments() -> TestResult {
 }
 
 /// The fingerprint summary computed from the in-memory tree after
-/// `add_fragment` should only include non-dominated fragments.
+/// `add` should only include non-dominated fragments.
 ///
 /// This is the integration-level version of the unit test
 /// `fingerprint_summarize_on_minimized_excludes_dominated_fragments`.
@@ -229,7 +233,7 @@ async fn fingerprint_summary_excludes_dominated_fragments() -> TestResult {
                 BTreeSet::from([shallow_boundary]),
                 &[],
                 make_unique_blob(10),
-            ),
+            )?,
             FORWARD,
         )
         .await?;
@@ -245,7 +249,7 @@ async fn fingerprint_summary_excludes_dominated_fragments() -> TestResult {
                 BTreeSet::from([deep_boundary]),
                 &[shallow_head, shallow_boundary],
                 make_unique_blob(20),
-            ),
+            )?,
             FORWARD,
         )
         .await?;
@@ -299,7 +303,7 @@ async fn independent_fragments_both_survive_minimize() -> TestResult {
                 BTreeSet::from([digest_with_leading_zeros(1, 100)]),
                 &[],
                 make_unique_blob(10),
-            ),
+            )?,
             FORWARD,
         )
         .await?;
@@ -315,7 +319,7 @@ async fn independent_fragments_both_survive_minimize() -> TestResult {
                 BTreeSet::from([digest_with_leading_zeros(1, 101)]),
                 &[],
                 make_unique_blob(20),
-            ),
+            )?,
             FORWARD,
         )
         .await?;

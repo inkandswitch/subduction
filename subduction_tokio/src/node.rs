@@ -23,7 +23,7 @@ use subduction_core::{
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
     storage::traits::Storage,
-    subduction::{AddOptions, Batch},
+    subduction::batch::{AddOptions, Batch},
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -399,7 +399,11 @@ impl NodeHandle {
     pub fn watch(&self) -> watch::Receiver<NodeStatus> {
         self.inner.status.subscribe()
     }
-    /// Persist a mixed batch locally. Cancellation is not rollback.
+    /// Persist a mixed batch locally. With [`WriteSync::Forward`], also push it
+    /// to existing authorized subscribers; delivery is best effort and not
+    /// awaited. Cancellation is not rollback.
+    ///
+    /// [`WriteSync::Forward`]: subduction_core::subduction::batch::WriteSync::Forward
     ///
     /// # Errors
     /// Returns lifecycle, blob-validation, or storage errors; partial writes may remain.

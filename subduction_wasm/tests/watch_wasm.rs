@@ -15,7 +15,7 @@ use sedimentree_core::{
 use sedimentree_wasm::storage::JsStorage;
 use std::{collections::BTreeSet, time::Duration};
 use subduction_core::{
-    subduction::{AddOptions, WriteSync},
+    subduction::batch::{AddOptions, WriteSync},
     timeout::Timeout,
 };
 use subduction_wasm::{

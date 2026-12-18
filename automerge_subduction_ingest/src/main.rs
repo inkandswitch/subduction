@@ -31,7 +31,10 @@ use subduction_core::{
     handshake::audience::Audience,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, builder::SubductionBuilder},
+    subduction::{
+        batch::{AddOptions, Batch},
+        builder::SubductionBuilder,
+    },
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -375,8 +378,7 @@ async fn main() -> Result<()> {
     // the inner roundtrip is left uncapped (the cancel-safe future is dropped if
     // our outer deadline elapses).
     tokio::time::timeout(timeout_dur, async {
-        let batch =
-            subduction_core::subduction::Batch::from_tree(&result.sedimentree, result.blobs)?;
+        let batch = Batch::from_tree(&result.sedimentree, result.blobs)?;
         subduction
             .add(sed_id, batch, AddOptions::default())
             .await

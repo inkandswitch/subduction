@@ -21,7 +21,7 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::AddOptions,
+    subduction::batch::AddOptions,
     transport::Transport,
 };
 use subduction_crypto::signer::memory::MemorySigner;

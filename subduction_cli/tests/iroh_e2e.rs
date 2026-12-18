@@ -50,6 +50,7 @@ use subduction_http_longpoll::{
     transport::HttpLongPollTransport,
 };
 use subduction_websocket::timeout::FuturesTimerTimeout;
+use testresult::TestResult;
 
 #[path = "common/server_ready.rs"]
 mod server_ready;
@@ -203,7 +204,7 @@ async fn connect_to_server(base_url: &str, client_seed: u8, service_name: &str) 
 }
 
 /// Push a commit to a server via LP client and sync.
-async fn push_commit(client: &TestSubduction, sed_id: SedimentreeId, payload: &[u8]) {
+async fn push_commit(client: &TestSubduction, sed_id: SedimentreeId, payload: &[u8]) -> TestResult {
     let blob = Blob::new(payload.to_vec());
     let head = CommitId::new({
         let mut bytes = [0u8; 32];
@@ -213,19 +214,19 @@ async fn push_commit(client: &TestSubduction, sed_id: SedimentreeId, payload: &[
     client
         .add(
             sed_id,
-            commit_record(sed_id, head, BTreeSet::new(), blob),
-            subduction_core::subduction::AddOptions {
-                sync: subduction_core::subduction::WriteSync::Forward,
+            commit_record(sed_id, head, BTreeSet::new(), blob)?,
+            subduction_core::subduction::batch::AddOptions {
+                sync: subduction_core::subduction::batch::WriteSync::Forward,
             },
         )
-        .await
-        .expect("add commit");
+        .await?;
 
     let (had_success, _stats, call_errs, io_errs) =
         client.full_sync_with_all_peers(SYNC_TIMEOUT).await;
     assert!(call_errs.is_empty(), "call errors: {call_errs:?}");
     assert!(io_errs.is_empty(), "io errors: {io_errs:?}");
     assert!(had_success, "sync should succeed");
+    Ok(())
 }
 
 #[tokio::test]
@@ -233,7 +234,7 @@ async fn push_commit(client: &TestSubduction, sed_id: SedimentreeId, payload: &[
     target_os = "macos",
     ignore = "iroh QUIC unreliable on macOS CI runners"
 )]
-async fn iroh_sync_between_two_cli_servers() {
+async fn iroh_sync_between_two_cli_servers() -> TestResult {
     let tmp_a = tempfile::tempdir().expect("tmpdir A");
     let tmp_b = tempfile::tempdir().expect("tmpdir B");
 
@@ -276,10 +277,10 @@ async fn iroh_sync_between_two_cli_servers() {
     // Both servers must know about the sedimentree for the background sync
     // to reconcile (no sedimentree discovery protocol yet).
     let client_a = connect_to_server(&url_a, 0xCC, service_name).await;
-    push_commit(&client_a, sed_id, b"commit from server A").await;
+    push_commit(&client_a, sed_id, b"commit from server A").await?;
 
     let client_b = connect_to_server(&url_b, 0xDD, service_name).await;
-    push_commit(&client_b, sed_id, b"commit from server B").await;
+    push_commit(&client_b, sed_id, b"commit from server B").await?;
 
     // ── Poll until both servers have both commits ────────────────────────
     // The server runs full_sync every 5 seconds over iroh. We reuse a
@@ -334,4 +335,5 @@ async fn iroh_sync_between_two_cli_servers() {
     server_b.child.kill().ok();
     server_a.child.wait().ok();
     server_b.child.wait().ok();
+    Ok(())
 }

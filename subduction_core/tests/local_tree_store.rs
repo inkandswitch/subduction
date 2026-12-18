@@ -21,7 +21,7 @@ use subduction_core::{
     },
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, builder::SubductionBuilder},
+    subduction::{batch::AddOptions, builder::SubductionBuilder},
     test_utils::commit_record,
 };
 use subduction_crypto::signer::memory::MemorySigner;
@@ -92,7 +92,7 @@ async fn a_local_node_writes_and_reads_through_a_store_that_is_not_send() -> Tes
 
             node.add(
                 ID,
-                commit_record(ID, head(1), BTreeSet::new(), Blob::new(vec![1])),
+                commit_record(ID, head(1), BTreeSet::new(), Blob::new(vec![1]))?,
                 AddOptions::default(),
             )
             .await?;
@@ -102,7 +102,7 @@ async fn a_local_node_writes_and_reads_through_a_store_that_is_not_send() -> Tes
             // A write merges through the worker into the resident tree.
             node.add(
                 ID,
-                commit_record(ID, head(2), BTreeSet::from([head(1)]), Blob::new(vec![2])),
+                commit_record(ID, head(2), BTreeSet::from([head(1)]), Blob::new(vec![2]))?,
                 AddOptions::default(),
             )
             .await?;

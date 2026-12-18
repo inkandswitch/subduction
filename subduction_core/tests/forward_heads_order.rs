@@ -32,7 +32,10 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, WriteSync, builder::SubductionBuilder},
+    subduction::{
+        batch::{AddOptions, WriteSync},
+        builder::SubductionBuilder,
+    },
     test_utils::{commit_record, make_head, make_signer},
 };
 use testresult::TestResult;
@@ -151,7 +154,7 @@ async fn a_later_counter_never_carries_older_heads() -> TestResult {
     let (root, first, second) = (make_head(1), make_head(2), make_head(3));
     node.add(
         id,
-        commit_record(id, root, BTreeSet::new(), Blob::new(vec![1])),
+        commit_record(id, root, BTreeSet::new(), Blob::new(vec![1]))?,
         AddOptions::default(),
     )
     .await?;
@@ -159,7 +162,7 @@ async fn a_later_counter_never_carries_older_heads() -> TestResult {
 
     node.add(
         id,
-        commit_record(id, first, BTreeSet::from([root]), Blob::new(vec![2])),
+        commit_record(id, first, BTreeSet::from([root]), Blob::new(vec![2]))?,
         FORWARD,
     )
     .await?;
@@ -177,7 +180,7 @@ async fn a_later_counter_never_carries_older_heads() -> TestResult {
 
     node.add(
         id,
-        commit_record(id, second, BTreeSet::from([first]), Blob::new(vec![3])),
+        commit_record(id, second, BTreeSet::from([first]), Blob::new(vec![3]))?,
         FORWARD,
     )
     .await?;

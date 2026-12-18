@@ -7,7 +7,7 @@ use std::{collections::BTreeSet, time::Duration};
 use subduction_core::{
     connection::test_utils::new_test_subduction,
     peer::id::PeerId,
-    subduction::AddOptions,
+    subduction::batch::AddOptions,
     timeout::call::CallTimeout,
     watch::{LoadError, PeerState, PeerSyncState, StoredItem, WatchEvent, WatchStream},
 };
@@ -54,7 +54,8 @@ async fn cached_loading_uses_local_contents_without_peer_markers() {
             CommitId::new([1; 32]),
             BTreeSet::new(),
             Blob::new(vec![1]),
-        ),
+        )
+        .expect("valid record fixture"),
         AddOptions::default(),
     )
     .await
@@ -76,7 +77,8 @@ async fn cached_loading_uses_local_contents_without_peer_markers() {
             BTreeSet::new(),
             &[],
             Blob::new(vec![2]),
-        ),
+        )
+        .expect("valid record fixture"),
         AddOptions::default(),
     )
     .await
@@ -103,7 +105,8 @@ async fn collecting_fetch_distinguishes_metadata_identities_not_causal_heads_or_
                 CommitId::new([1; 32]),
                 BTreeSet::new(),
                 Blob::new(bytes),
-            ),
+            )
+            .expect("valid record fixture"),
             AddOptions::default(),
         )
         .await
@@ -117,7 +120,8 @@ async fn collecting_fetch_distinguishes_metadata_identities_not_causal_heads_or_
             BTreeSet::new(),
             &[],
             Blob::new(vec![1]),
-        ),
+        )
+        .expect("valid record fixture"),
         AddOptions::default(),
     )
     .await

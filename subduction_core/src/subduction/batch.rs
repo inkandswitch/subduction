@@ -2,12 +2,14 @@
 
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use sedimentree_core::{
-    blob::{Blob, BlobMeta},
+    blob::{Blob, BlobMeta, has_meta::HasBlobMeta, verified::VerifiedBlobMeta},
     fragment::Fragment,
     id::SedimentreeId,
     loose_commit::LooseCommit,
     sedimentree::Sedimentree,
 };
+
+use subduction_crypto::verified_meta::BlobMismatch;
 
 use crate::storage::mutation::MutationError;
 
@@ -38,6 +40,31 @@ impl Batch {
                 .fragments
                 .iter()
                 .all(|(fragment, _)| fragment.sedimentree_id() == id)
+    }
+
+    /// Check every blob against its record's metadata, hashing each blob once,
+    /// so a mismatch is found before any record is signed.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn match_blobs(
+        self,
+    ) -> Result<
+        (
+            Vec<(LooseCommit, VerifiedBlobMeta)>,
+            Vec<(Fragment, VerifiedBlobMeta)>,
+        ),
+        BlobMismatch,
+    > {
+        let commits = self
+            .commits
+            .into_iter()
+            .map(|(commit, blob)| matched(commit, blob))
+            .collect::<Result<_, _>>()?;
+        let fragments = self
+            .fragments
+            .into_iter()
+            .map(|(fragment, blob)| matched(fragment, blob))
+            .collect::<Result<_, _>>()?;
+        Ok((commits, fragments))
     }
 
     /// Match the records of a whole tree to their blobs by metadata.
@@ -137,9 +164,22 @@ pub enum AddError<E> {
 
     /// A blob does not agree with its metadata.
     #[error(transparent)]
-    BlobMismatch(#[from] subduction_crypto::verified_meta::BlobMismatch),
+    BlobMismatch(#[from] BlobMismatch),
 
     /// Persistence failed or was interrupted.
     #[error(transparent)]
     Mutation(#[from] MutationError<E>),
+}
+
+fn matched<T: HasBlobMeta>(record: T, blob: Blob) -> Result<(T, VerifiedBlobMeta), BlobMismatch> {
+    let blob = VerifiedBlobMeta::new(blob);
+    let claimed = record.blob_meta();
+    if blob.meta() == claimed {
+        Ok((record, blob))
+    } else {
+        Err(BlobMismatch {
+            claimed,
+            actual: blob.meta(),
+        })
+    }
 }

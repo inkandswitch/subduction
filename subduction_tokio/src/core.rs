@@ -17,7 +17,11 @@ use subduction_core::{
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
     storage::traits::Storage,
-    subduction::{AddOptions, Batch, Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        batch::{AddOptions, Batch},
+        builder::SubductionBuilder,
+    },
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
     watch::WatchStream,

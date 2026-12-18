@@ -37,7 +37,11 @@ use subduction_core::{
     policy::{connection::ConnectionPolicy, open::OpenPolicy, storage::StoragePolicy},
     remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, Subduction, WriteSync, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        batch::{AddOptions, WriteSync},
+        builder::SubductionBuilder,
+    },
     test_utils::commit_record,
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
@@ -181,7 +185,7 @@ async fn relay_topology_converges_on_initial_sync() -> TestResult {
 
     a.add(
         sed_id,
-        commit_record(sed_id, make_head(1), BTreeSet::new(), make_blob(1)),
+        commit_record(sed_id, make_head(1), BTreeSet::new(), make_blob(1))?,
         AddOptions::default(),
     )
     .await?;
@@ -237,7 +241,7 @@ async fn relay_topology_repeated_sync_after_convergence_is_empty() -> TestResult
     for i in 0..5_u8 {
         a.add(
             sed_id,
-            commit_record(sed_id, make_head(i + 1), BTreeSet::new(), make_blob(i + 1)),
+            commit_record(sed_id, make_head(i + 1), BTreeSet::new(), make_blob(i + 1))?,
             FORWARD,
         )
         .await?;
@@ -250,7 +254,7 @@ async fn relay_topology_repeated_sync_after_convergence_is_empty() -> TestResult
                 make_head(100 + i),
                 BTreeSet::new(),
                 make_blob(100 + i),
-            ),
+            )?,
             FORWARD,
         )
         .await?;
@@ -286,7 +290,7 @@ async fn relay_topology_rapid_fire_then_idle_sync_is_empty() -> TestResult {
     for i in 0..10_u8 {
         a.add(
             sed_id,
-            commit_record(sed_id, make_head(i + 1), BTreeSet::new(), make_blob(i + 1)),
+            commit_record(sed_id, make_head(i + 1), BTreeSet::new(), make_blob(i + 1))?,
             FORWARD,
         )
         .await?;
@@ -299,7 +303,7 @@ async fn relay_topology_rapid_fire_then_idle_sync_is_empty() -> TestResult {
                 make_head(100 + i),
                 BTreeSet::new(),
                 make_blob(100 + i),
-            ),
+            )?,
             FORWARD,
         )
         .await?;
@@ -357,7 +361,7 @@ async fn relay_topology_propagates_subscriptions_upstream() -> TestResult {
     //   R --LooseCommit--> A (because A subscribed to R first)
     b.add(
         sed_id,
-        commit_record(sed_id, make_head(99), BTreeSet::new(), make_blob(99)),
+        commit_record(sed_id, make_head(99), BTreeSet::new(), make_blob(99))?,
         FORWARD,
     )
     .await?;
@@ -391,7 +395,7 @@ async fn relay_topology_one_more_commit_transfers_only_the_delta() -> TestResult
     for i in 0..8_u8 {
         a.add(
             sed_id,
-            commit_record(sed_id, make_head(i + 1), BTreeSet::new(), make_blob(i + 1)),
+            commit_record(sed_id, make_head(i + 1), BTreeSet::new(), make_blob(i + 1))?,
             FORWARD,
         )
         .await?;
@@ -404,7 +408,7 @@ async fn relay_topology_one_more_commit_transfers_only_the_delta() -> TestResult
                 make_head(100 + i),
                 BTreeSet::new(),
                 make_blob(100 + i),
-            ),
+            )?,
             FORWARD,
         )
         .await?;
@@ -421,12 +425,12 @@ async fn relay_topology_one_more_commit_transfers_only_the_delta() -> TestResult
 
     // Author one new commit on A and let the push propagate before
     // measuring delta-sync behavior. The full syncs above established
-    // mutual subscriptions, so `add_commit` pushes to R (and R forwards
+    // mutual subscriptions, so a forwarded `add` pushes to R (and R forwards
     // to B); without the pause its delivery races with the explicit sync
     // we're about to invoke.
     a.add(
         sed_id,
-        commit_record(sed_id, make_head(99), BTreeSet::new(), make_blob(99)),
+        commit_record(sed_id, make_head(99), BTreeSet::new(), make_blob(99))?,
         FORWARD,
     )
     .await?;
@@ -1158,7 +1162,7 @@ async fn relay_repropagates_subscription_after_peer_reconnect() -> TestResult {
     // re-established rather than assumed from stale state.
     a.add(
         sed_id,
-        commit_record(sed_id, make_head(77), BTreeSet::new(), make_blob(77)),
+        commit_record(sed_id, make_head(77), BTreeSet::new(), make_blob(77))?,
         FORWARD,
     )
     .await?;

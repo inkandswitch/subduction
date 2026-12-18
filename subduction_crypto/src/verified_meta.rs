@@ -57,7 +57,20 @@ impl<T: HasBlobMeta + Schema + EncodeFields + DecodeFields> VerifiedMeta<T> {
     /// Returns [`BlobMismatch`] if the blob's computed metadata doesn't match
     /// the metadata claimed by the payload.
     pub fn new(verified: VerifiedSignature<T>, blob: Blob) -> Result<Self, BlobMismatch> {
-        let actual = blob.meta();
+        Self::from_verified_blob(verified, VerifiedBlobMeta::new(blob))
+    }
+
+    /// Like [`new`](Self::new), for a blob whose metadata is already computed,
+    /// so the blob is not hashed again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlobMismatch`] if the payload claims different metadata.
+    pub fn from_verified_blob(
+        verified: VerifiedSignature<T>,
+        blob: VerifiedBlobMeta,
+    ) -> Result<Self, BlobMismatch> {
+        let (actual, blob) = blob.into_parts();
         let claimed = verified.payload().blob_meta();
         if actual != claimed {
             return Err(BlobMismatch { claimed, actual });

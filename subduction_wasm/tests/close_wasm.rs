@@ -7,7 +7,7 @@ use futures::{FutureExt, future::poll_fn};
 use js_sys::{Object, Reflect};
 use sedimentree_core::{blob::Blob, id::SedimentreeId, loose_commit::id::CommitId};
 use subduction_core::{
-    subduction::{AddOptions, Batch},
+    subduction::batch::{AddOptions, Batch},
     timeout::Timeout,
 };
 use subduction_wasm::{

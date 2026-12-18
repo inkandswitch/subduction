@@ -7,7 +7,7 @@ use sedimentree_core::{
 };
 use subduction_core::{
     connection::test_utils::new_test_subduction,
-    subduction::{AddError, AddOptions, Batch},
+    subduction::batch::{AddError, AddOptions, Batch},
 };
 use testresult::TestResult;
 

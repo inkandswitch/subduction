@@ -42,7 +42,7 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::{memory::MemoryStorage, traits::Storage},
-    subduction::{AddOptions, Subduction, builder::SubductionBuilder},
+    subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
     test_utils::commit_record,
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
@@ -309,7 +309,7 @@ async fn responder_serves_resident_tree_without_bulk_scans() -> TestResult {
                 CommitId::new([0xA1; 32]),
                 BTreeSet::new(),
                 Blob::new(vec![1; 64]),
-            ),
+            )?,
             AddOptions::default(),
         )
         .await?;
@@ -320,7 +320,7 @@ async fn responder_serves_resident_tree_without_bulk_scans() -> TestResult {
             CommitId::new([0xB1; 32]),
             BTreeSet::new(),
             Blob::new(vec![2; 64]),
-        ),
+        )?,
         AddOptions::default(),
     )
     .await?;
@@ -408,7 +408,7 @@ async fn cold_clone_of_resident_tree_uses_bulk_scan() -> TestResult {
                 CommitId::new(head),
                 BTreeSet::new(),
                 Blob::new(vec![1; 16]),
-            ),
+            )?,
             AddOptions::default(),
         )
         .await?;
@@ -578,7 +578,7 @@ async fn cache_ahead_of_storage_omits_phantom_items() -> TestResult {
     for head in [kept_head, phantom_head] {
         bob.add(
             sed_id,
-            commit_record(sed_id, head, BTreeSet::new(), Blob::new(vec![3; 32])),
+            commit_record(sed_id, head, BTreeSet::new(), Blob::new(vec![3; 32]))?,
             AddOptions::default(),
         )
         .await?;
@@ -662,7 +662,7 @@ async fn moderate_diff_on_large_tree_stays_on_point_reads() -> TestResult {
 
         bob.add(
             sed_id,
-            commit_record(sed_id, commit_id, BTreeSet::new(), content.clone()),
+            commit_record(sed_id, commit_id, BTreeSet::new(), content.clone())?,
             AddOptions::default(),
         )
         .await?;
@@ -670,7 +670,7 @@ async fn moderate_diff_on_large_tree_stays_on_point_reads() -> TestResult {
             alice
                 .add(
                     sed_id,
-                    commit_record(sed_id, commit_id, BTreeSet::new(), content),
+                    commit_record(sed_id, commit_id, BTreeSet::new(), content)?,
                     AddOptions::default(),
                 )
                 .await?;

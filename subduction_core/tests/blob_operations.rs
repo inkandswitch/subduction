@@ -22,7 +22,7 @@ use subduction_core::{
     handler::sync::SyncHandler,
     minimized_tree_store::memory::MemoryMinimizedTreeStore,
     policy::open::OpenPolicy,
-    subduction::{AddOptions, Subduction, builder::SubductionBuilder},
+    subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
     test_utils::{commit_record, fragment_record, probe_storage::ProbeStorage},
 };
 use subduction_crypto::signer::memory::MemorySigner;
@@ -101,7 +101,7 @@ async fn get_blob_does_not_make_the_tree_resident() -> TestResult {
     writer
         .add(
             TEST_TREE,
-            commit_record(TEST_TREE, commit_id(0), BTreeSet::new(), blob(0)),
+            commit_record(TEST_TREE, commit_id(0), BTreeSet::new(), blob(0))?,
             AddOptions::default(),
         )
         .await?;
@@ -122,7 +122,7 @@ async fn get_blob_loads_one_record_when_the_tree_is_resident() -> TestResult {
         writer
             .add(
                 TEST_TREE,
-                commit_record(TEST_TREE, commit_id(n), BTreeSet::new(), blob(n)),
+                commit_record(TEST_TREE, commit_id(n), BTreeSet::new(), blob(n))?,
                 AddOptions::default(),
             )
             .await?;
@@ -136,7 +136,7 @@ async fn get_blob_loads_one_record_when_the_tree_is_resident() -> TestResult {
                 BTreeSet::new(),
                 &[],
                 blob(100),
-            ),
+            )?,
             AddOptions::default(),
         )
         .await?;
@@ -165,13 +165,13 @@ async fn get_blob_finds_the_blob_of_a_commit_a_fragment_covers() -> TestResult {
     let head = commit_id_with_depth(1, 1);
     node.add(
         TEST_TREE,
-        commit_record(TEST_TREE, head, BTreeSet::new(), blob(1)),
+        commit_record(TEST_TREE, head, BTreeSet::new(), blob(1))?,
         AddOptions::default(),
     )
     .await?;
     node.add(
         TEST_TREE,
-        fragment_record(TEST_TREE, head, BTreeSet::new(), &[], blob(100)),
+        fragment_record(TEST_TREE, head, BTreeSet::new(), &[], blob(100))?,
         AddOptions::default(),
     )
     .await?;
@@ -200,7 +200,7 @@ async fn get_blob_finds_each_blob_of_an_equivocating_head() -> TestResult {
         writer
             .add(
                 TEST_TREE,
-                commit_record(TEST_TREE, commit_id(0), BTreeSet::new(), blob(n)),
+                commit_record(TEST_TREE, commit_id(0), BTreeSet::new(), blob(n))?,
                 AddOptions::default(),
             )
             .await?;
@@ -225,7 +225,7 @@ async fn get_blob_returns_none_for_unknown_digest_in_existing_tree() -> TestResu
     let node = node_for_storage(ProbeStorage::default());
     node.add(
         TEST_TREE,
-        commit_record(TEST_TREE, commit_id(0), BTreeSet::new(), blob(0)),
+        commit_record(TEST_TREE, commit_id(0), BTreeSet::new(), blob(0))?,
         AddOptions::default(),
     )
     .await?;

@@ -184,7 +184,7 @@ sequenceDiagram
 
 ### Sending a Commit
 
-A local write pushes only when the caller asks for it: `add(id, batch, AddOptions { sync: WriteSync::Forward })` persists the batch, then schedules the push below. The default, `WriteSync::LocalOnly`, stops after storing.
+A local write pushes only when the caller asks for it: `add(id, batch, AddOptions { sync: WriteSync::Forward })` persists the batch, then stamps and sends the push below. The default, `WriteSync::LocalOnly`, stops after storing.
 
 ```rust
 // Store locally first

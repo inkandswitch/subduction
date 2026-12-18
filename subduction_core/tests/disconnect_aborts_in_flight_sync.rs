@@ -36,7 +36,7 @@ use subduction_core::{
     policy::open::OpenPolicy,
     spawn::Spawn,
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, Subduction, builder::SubductionBuilder},
+    subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
     test_utils::commit_record,
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
@@ -127,7 +127,7 @@ async fn disconnect_one_of_two_connections_cancels_only_its_pending_calls() -> T
             CommitId::new([44; 32]),
             BTreeSet::new(),
             Blob::new(b"two connections".to_vec()),
-        ),
+        )?,
         AddOptions::default(),
     )
     .await?;
@@ -781,8 +781,8 @@ async fn dropping_full_sync_aborts_spawned_per_document_tasks() -> TestResult {
                     blob,
                 )
             },
-            subduction_core::subduction::AddOptions {
-                sync: subduction_core::subduction::WriteSync::Forward,
+            subduction_core::subduction::batch::AddOptions {
+                sync: subduction_core::subduction::batch::WriteSync::Forward,
             },
         )
         .await?;

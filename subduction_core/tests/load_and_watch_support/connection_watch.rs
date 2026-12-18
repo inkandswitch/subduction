@@ -7,7 +7,7 @@ use std::{collections::BTreeSet, time::Duration};
 use subduction_core::{
     peer::id::PeerId,
     storage::memory::MemoryStorage,
-    subduction::AddOptions,
+    subduction::batch::AddOptions,
     watch::{StoredItem, WatchEvent, WatchStream},
 };
 
@@ -19,7 +19,8 @@ async fn seed(node: &Node, id: SedimentreeId, value: u8) {
             CommitId::new([value; 32]),
             BTreeSet::new(),
             Blob::new(vec![value]),
-        ),
+        )
+        .expect("valid record fixture"),
         AddOptions::default(),
     )
     .await
@@ -51,9 +52,10 @@ async fn push(node: &Node, stream: &mut WatchStream, id: SedimentreeId, value: u
             CommitId::new([value; 32]),
             BTreeSet::new(),
             Blob::new(vec![value]),
-        ),
-        subduction_core::subduction::AddOptions {
-            sync: subduction_core::subduction::WriteSync::Forward,
+        )
+        .expect("valid record fixture"),
+        subduction_core::subduction::batch::AddOptions {
+            sync: subduction_core::subduction::batch::WriteSync::Forward,
         },
     )
     .await

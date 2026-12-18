@@ -77,7 +77,7 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, Subduction, builder::SubductionBuilder},
+    subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
     test_utils::commit_record,
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
@@ -170,12 +170,10 @@ fn alloc_seed_commit(doc: usize) -> Vec<(LooseCommit, Blob)> {
     head[..8].copy_from_slice(&(doc as u64).to_le_bytes());
     head[0] |= 0x01;
     let blob = Blob::new((0..32u8).collect::<Vec<u8>>());
-    vec![commit_record(
-        doc_id(doc),
-        CommitId::new(head),
-        BTreeSet::new(),
-        blob,
-    )]
+    vec![
+        commit_record(doc_id(doc), CommitId::new(head), BTreeSet::new(), blob)
+            .expect("valid record fixture"),
+    ]
 }
 
 /// Build `commits_per_doc` non-boundary commits whose blob bytes also encode

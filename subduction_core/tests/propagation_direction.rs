@@ -32,7 +32,7 @@ use subduction_core::{
     },
     peer::id::PeerId,
     remote_heads::RemoteHeads,
-    subduction::AddOptions,
+    subduction::batch::AddOptions,
     test_utils::{
         ChannelConn, TestNode, attach_mock, commit_record, dial, fragment_record, make_blob,
         make_head, make_signer, spawn_channel_node, spawn_mock_node, subscribe_request, wait_until,
@@ -219,7 +219,7 @@ async fn client_does_not_receive_documents_it_never_asked_for() -> TestResult {
     let x = SedimentreeId::new([7u8; 32]);
     b.add(
         x,
-        commit_record(x, make_head(1), BTreeSet::new(), make_blob(1)),
+        commit_record(x, make_head(1), BTreeSet::new(), make_blob(1))?,
         AddOptions::default(),
     )
     .await?;
@@ -251,7 +251,7 @@ async fn client_does_not_receive_documents_it_never_asked_for() -> TestResult {
     // Later edits must not leak either.
     b.add(
         x,
-        commit_record(x, make_head(2), BTreeSet::new(), make_blob(2)),
+        commit_record(x, make_head(2), BTreeSet::new(), make_blob(2))?,
         AddOptions::default(),
     )
     .await?;
@@ -295,7 +295,7 @@ async fn relay_forwards_data_it_pulled_from_upstream() -> TestResult {
     let x = SedimentreeId::new([8u8; 32]);
     b.add(
         x,
-        commit_record(x, make_head(1), BTreeSet::new(), make_blob(1)),
+        commit_record(x, make_head(1), BTreeSet::new(), make_blob(1))?,
         AddOptions::default(),
     )
     .await?;
@@ -328,7 +328,7 @@ async fn duplicate_items_in_a_response_are_pushed_once() -> TestResult {
     // background propagation, so B is subscribed when U's data arrives.
     hub.add(
         x,
-        commit_record(x, make_head(2), BTreeSet::new(), make_blob(2)),
+        commit_record(x, make_head(2), BTreeSet::new(), make_blob(2))?,
         AddOptions::default(),
     )
     .await?;
@@ -409,7 +409,7 @@ async fn relay_forwards_fragments_it_pulled_from_upstream() -> TestResult {
             BTreeSet::from([make_head(200)]),
             &[],
             make_blob(1),
-        ),
+        )?,
         AddOptions::default(),
     )
     .await?;
@@ -440,7 +440,7 @@ async fn already_known_items_are_not_re_pushed() -> TestResult {
     let x = SedimentreeId::new([12u8; 32]);
     hub.add(
         x,
-        commit_record(x, make_head(2), BTreeSet::new(), make_blob(2)),
+        commit_record(x, make_head(2), BTreeSet::new(), make_blob(2))?,
         AddOptions::default(),
     )
     .await?;

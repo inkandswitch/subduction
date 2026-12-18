@@ -1,7 +1,7 @@
 //! The push invariant for locally authored data (see
 //! `design/sync/subscriptions.md` § Push Invariant):
 //!
-//! > `add_commit` / `add_fragment` push for tree T to exactly
+//! > A forwarded `add` pushes for tree T to exactly
 //! > `wants(T) ∩ may_fetch(T)`.
 //!
 //! An unsubscribed peer receives nothing; a subscribed-but-unauthorized peer
@@ -28,7 +28,11 @@ use subduction_core::{
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, open::OpenPolicy, storage::StoragePolicy},
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, Subduction, WriteSync, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        batch::{AddOptions, WriteSync},
+        builder::SubductionBuilder,
+    },
     test_utils::{commit_record, fragment_record},
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
@@ -226,7 +230,7 @@ async fn add_commit_without_subscribers_pushes_nothing() -> TestResult {
     let id = SedimentreeId::new([1u8; 32]);
     a.add(
         id,
-        commit_record(id, make_head(1), BTreeSet::new(), make_blob(1)),
+        commit_record(id, make_head(1), BTreeSet::new(), make_blob(1))?,
         FORWARD,
     )
     .await?;
@@ -236,7 +240,7 @@ async fn add_commit_without_subscribers_pushes_nothing() -> TestResult {
     assert_eq!(
         commit_count(&b, id).await,
         0,
-        "B never subscribed to {id:?}; add_commit must not push to it"
+        "B never subscribed to {id:?}; add must not push to it"
     );
 
     // Positive control.
@@ -262,7 +266,7 @@ async fn add_fragment_without_subscribers_pushes_nothing() -> TestResult {
     let boundary = BTreeSet::from([make_head(200)]);
     a.add(
         id,
-        fragment_record(id, make_head(1), boundary, &[], make_blob(1)),
+        fragment_record(id, make_head(1), boundary, &[], make_blob(1))?,
         FORWARD,
     )
     .await?;
@@ -272,7 +276,7 @@ async fn add_fragment_without_subscribers_pushes_nothing() -> TestResult {
     assert_eq!(
         fragment_count(&b, id).await,
         0,
-        "B never subscribed to {id:?}; add_fragment must not push to it"
+        "B never subscribed to {id:?}; add must not push to it"
     );
 
     // Positive control.
@@ -320,7 +324,7 @@ async fn add_commit_pushes_only_to_authorized_subscribers() -> TestResult {
 
     a.add(
         id,
-        commit_record(id, make_head(1), BTreeSet::new(), make_blob(1)),
+        commit_record(id, make_head(1), BTreeSet::new(), make_blob(1))?,
         FORWARD,
     )
     .await?;
@@ -338,7 +342,7 @@ async fn add_commit_pushes_only_to_authorized_subscribers() -> TestResult {
     Ok(())
 }
 
-/// Wire-level count: once a peer is subscribed, each `add_commit` produces
+/// Wire-level count: once a peer is subscribed, each forwarded `add` produces
 /// exactly one outbound `LooseCommit` frame to it, with no sync round.
 ///
 /// Uses a mock connection whose outbound frames are observable, since a
@@ -388,7 +392,7 @@ async fn add_commit_sends_one_frame_per_commit_to_a_subscriber() -> TestResult {
     for n in 1..=3u8 {
         a.add(
             id,
-            commit_record(id, make_head(n), BTreeSet::new(), make_blob(n)),
+            commit_record(id, make_head(n), BTreeSet::new(), make_blob(n))?,
             FORWARD,
         )
         .await?;
@@ -406,13 +410,13 @@ async fn add_commit_sends_one_frame_per_commit_to_a_subscriber() -> TestResult {
     assert_eq!(
         pushed.len(),
         3,
-        "expected exactly one LooseCommit frame per add_commit; wire had {frames:?}"
+        "expected exactly one LooseCommit frame per add; wire had {frames:?}"
     );
     assert!(
         frames
             .iter()
             .all(|m| matches!(m, SyncMessage::LooseCommit { .. })),
-        "add_commit must push, not open a sync round; wire had {frames:?}"
+        "add must push, not open a sync round; wire had {frames:?}"
     );
     Ok(())
 }
@@ -449,7 +453,7 @@ async fn requester_pulled_data_is_pushed_only_to_authorized_subscribers() -> Tes
     let id = SedimentreeId::new([5u8; 32]);
     b.add(
         id,
-        commit_record(id, make_head(1), BTreeSet::new(), make_blob(1)),
+        commit_record(id, make_head(1), BTreeSet::new(), make_blob(1))?,
         AddOptions::default(),
     )
     .await?;

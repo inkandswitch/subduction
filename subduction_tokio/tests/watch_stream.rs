@@ -8,7 +8,7 @@ use sedimentree_core::{
 };
 use std::{collections::BTreeSet, time::Duration};
 use subduction_core::{
-    policy::open::OpenPolicy, storage::memory::MemoryStorage, subduction::AddOptions,
+    policy::open::OpenPolicy, storage::memory::MemoryStorage, subduction::batch::AddOptions,
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use subduction_tokio::{ErrorKind, LoadError, Node, WatchEvent};

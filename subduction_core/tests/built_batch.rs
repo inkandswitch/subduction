@@ -3,12 +3,22 @@
 //! Coverage:
 //! - empty input is a true no-op (no sedimentree row, no panics)
 //! - happy path with mixed commits + fragments stores everything
-//! - blob-mismatch is rejected as `AddError::BlobMismatch(_)`
+//! - blob-mismatch is rejected as `AddError::BlobMismatch(_)`, before any
+//!   record is signed
 
 #![allow(clippy::expect_used, reason = "bounded test fixtures")]
 
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
+use ed25519_dalek::{Signature, VerifyingKey};
+use future_form::Sendable;
+use futures::future::BoxFuture;
 use sedimentree_core::{
     blob::{Blob, BlobMeta},
     fragment::Fragment,
@@ -16,10 +26,19 @@ use sedimentree_core::{
     loose_commit::{LooseCommit, id::CommitId},
 };
 use subduction_core::{
-    connection::test_utils::new_test_subduction,
-    subduction::{AddError, AddOptions, Batch},
+    connection::{
+        message::SyncMessage,
+        test_utils::{ChannelMockConnection, InstantTimeout, TokioSpawn, new_test_subduction},
+    },
+    policy::open::OpenPolicy,
+    storage::memory::MemoryStorage,
+    subduction::{
+        batch::{AddError, AddOptions, Batch},
+        builder::SubductionBuilder,
+    },
     timeout::call::CallTimeout,
 };
+use subduction_crypto::signer::{Signer, memory::MemorySigner};
 use testresult::TestResult;
 
 fn make_blob(seed: u8) -> Blob {
@@ -177,5 +196,65 @@ async fn store_built_batch_rejects_mismatched_fragment_blob() -> TestResult {
         "mismatched blob should produce BlobMismatch, got: {result:?}"
     );
 
+    Ok(())
+}
+
+/// Counts signatures, so a test can see whether a record was signed.
+#[derive(Clone)]
+struct CountingSigner {
+    inner: MemorySigner,
+    signed: Arc<AtomicUsize>,
+}
+
+impl Signer<Sendable> for CountingSigner {
+    fn sign(&self, message: &[u8]) -> BoxFuture<'_, Signature> {
+        self.signed.fetch_add(1, Ordering::SeqCst);
+        Signer::<Sendable>::sign(&self.inner, message)
+    }
+
+    fn verifying_key(&self) -> VerifyingKey {
+        Signer::<Sendable>::verifying_key(&self.inner)
+    }
+}
+
+#[tokio::test]
+async fn a_mismatched_blob_is_rejected_before_any_record_is_signed() -> TestResult {
+    let signatures = Arc::new(AtomicUsize::new(0));
+    let signer = CountingSigner {
+        inner: MemorySigner::from_bytes(&[7; 32]),
+        signed: Arc::clone(&signatures),
+    };
+    let (sd, _handler, _listener, _manager) = SubductionBuilder::new()
+        .signer(signer)
+        .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
+        .spawner(TokioSpawn)
+        .timer(InstantTimeout)
+        .build::<Sendable, ChannelMockConnection<SyncMessage>>();
+    let sed_id = SedimentreeId::new([9u8; 32]);
+
+    let (last, _) = make_commit(sed_id, 3, 0x30);
+    let batch = Batch::new(
+        vec![
+            make_commit(sed_id, 1, 0x10),
+            make_commit(sed_id, 2, 0x20),
+            (last, make_blob(0x31)),
+        ],
+        vec![make_fragment(sed_id, 4, 5, 0x40)],
+    );
+    let result = sd.add(sed_id, batch, AddOptions::default()).await;
+
+    assert!(
+        matches!(result, Err(AddError::BlobMismatch(_))),
+        "got: {result:?}"
+    );
+    assert_eq!(
+        signatures.load(Ordering::SeqCst),
+        0,
+        "nothing may be signed"
+    );
+    assert!(
+        sd.get_commits(sed_id).await.is_none(),
+        "nothing may be stored"
+    );
     Ok(())
 }

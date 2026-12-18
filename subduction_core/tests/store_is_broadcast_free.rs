@@ -26,7 +26,7 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, Subduction, builder::SubductionBuilder},
+    subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
     test_utils::commit_record,
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
@@ -197,7 +197,7 @@ async fn store_commit_does_not_broadcast() -> TestResult {
             CommitId::new([0xAB; 32]),
             BTreeSet::new(),
             make_blob(1),
-        ),
+        )?,
         AddOptions::default(),
     )
     .await?;

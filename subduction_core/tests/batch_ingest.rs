@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use sedimentree_core::{blob::Blob, id::SedimentreeId, loose_commit::id::CommitId};
 use subduction_core::{
     connection::test_utils::new_test_subduction,
-    subduction::{AddOptions, Batch},
+    subduction::batch::{AddOptions, Batch},
     test_utils::{commit_record, fragment_record},
 };
 use testresult::TestResult;
@@ -22,7 +22,7 @@ async fn store_commits_batch_stores_all_commits() -> TestResult {
     let sed_id = SedimentreeId::new([1u8; 32]);
     let commit_count = 10;
 
-    let commits: Vec<_> = (0..commit_count)
+    let commits = (0..commit_count)
         .map(|i| {
             commit_record(
                 sed_id,
@@ -31,7 +31,7 @@ async fn store_commits_batch_stores_all_commits() -> TestResult {
                 make_blob(i),
             )
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
 
     sd.add(sed_id, commits, AddOptions::default()).await?;
 
@@ -76,7 +76,7 @@ async fn store_fragments_batch_stores_all_fragments() -> TestResult {
     let sed_id = SedimentreeId::new([3u8; 32]);
     let fragment_count = 7;
 
-    let fragments: Vec<_> = (0..fragment_count)
+    let fragments = (0..fragment_count)
         .map(|i| {
             fragment_record(
                 sed_id,
@@ -86,7 +86,7 @@ async fn store_fragments_batch_stores_all_fragments() -> TestResult {
                 make_blob(i),
             )
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
 
     sd.add(sed_id, fragments, AddOptions::default()).await?;
 

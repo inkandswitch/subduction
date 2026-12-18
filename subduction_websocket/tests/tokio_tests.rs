@@ -21,7 +21,9 @@ use subduction_core::{
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
     subduction::{
-        AddOptions, Subduction, WriteSync, builder::SubductionBuilder,
+        Subduction,
+        batch::{AddOptions, WriteSync},
+        builder::SubductionBuilder,
         listener_future::ListenerFuture,
     },
     test_utils::commit_record,
@@ -256,7 +258,7 @@ async fn multiple_concurrent_clients() -> TestResult {
     server_subduction
         .add(
             sed_id,
-            commit_record(sed_id, head1, parents1, blob1),
+            commit_record(sed_id, head1, parents1, blob1)?,
             FORWARD,
         )
         .await?;
@@ -332,7 +334,7 @@ async fn multiple_concurrent_clients() -> TestResult {
     for (client, _) in &clients {
         let (head, parents, blob) = random_commit();
         client
-            .add(sed_id, commit_record(sed_id, head, parents, blob), FORWARD)
+            .add(sed_id, commit_record(sed_id, head, parents, blob)?, FORWARD)
             .await?;
     }
 
@@ -472,7 +474,7 @@ async fn large_message_handling() -> TestResult {
     client
         .add(
             sed_id,
-            commit_record(sed_id, random_commit_id(), BTreeSet::new(), large_blob),
+            commit_record(sed_id, random_commit_id(), BTreeSet::new(), large_blob)?,
             FORWARD,
         )
         .await?;
@@ -566,7 +568,7 @@ async fn message_ordering() -> TestResult {
     for _ in 0..5 {
         let (head, parents, blob) = random_commit();
         client
-            .add(sed_id, commit_record(sed_id, head, parents, blob), FORWARD)
+            .add(sed_id, commit_record(sed_id, head, parents, blob)?, FORWARD)
             .await?;
     }
 
@@ -817,7 +819,7 @@ async fn bidirectional_sync_multiple_commits() -> TestResult {
         server_subduction
             .add(
                 sed_id,
-                commit_record(sed_id, random_commit_id(), BTreeSet::new(), Blob::new(data)),
+                commit_record(sed_id, random_commit_id(), BTreeSet::new(), Blob::new(data))?,
                 FORWARD,
             )
             .await?;
@@ -830,7 +832,7 @@ async fn bidirectional_sync_multiple_commits() -> TestResult {
         client
             .add(
                 sed_id,
-                commit_record(sed_id, random_commit_id(), BTreeSet::new(), Blob::new(data)),
+                commit_record(sed_id, random_commit_id(), BTreeSet::new(), Blob::new(data))?,
                 FORWARD,
             )
             .await?;

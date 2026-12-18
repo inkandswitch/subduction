@@ -26,7 +26,7 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, Subduction, builder::SubductionBuilder},
+    subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
     test_utils::{commit_record, fragment_record},
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
@@ -124,7 +124,7 @@ async fn multi_round_convergence_with_fragments() -> TestResult {
                 CommitId::new([1; 32]),
                 BTreeSet::new(),
                 make_blob(1),
-            ),
+            )?,
             AddOptions::default(),
         )
         .await?; // A1
@@ -136,7 +136,7 @@ async fn multi_round_convergence_with_fragments() -> TestResult {
                 CommitId::new([2; 32]),
                 BTreeSet::new(),
                 make_blob(2),
-            ),
+            )?,
             AddOptions::default(),
         )
         .await?; // A2
@@ -148,7 +148,7 @@ async fn multi_round_convergence_with_fragments() -> TestResult {
                 CommitId::new([3; 32]),
                 BTreeSet::new(),
                 make_blob(3),
-            ),
+            )?,
             AddOptions::default(),
         )
         .await?; // A3
@@ -160,7 +160,7 @@ async fn multi_round_convergence_with_fragments() -> TestResult {
             CommitId::new([4; 32]),
             BTreeSet::new(),
             make_blob(4),
-        ),
+        )?,
         AddOptions::default(),
     )
     .await?; // B1
@@ -171,7 +171,7 @@ async fn multi_round_convergence_with_fragments() -> TestResult {
             CommitId::new([5; 32]),
             BTreeSet::new(),
             make_blob(5),
-        ),
+        )?,
         AddOptions::default(),
     )
     .await?; // B2
@@ -220,7 +220,7 @@ async fn multi_round_convergence_with_fragments() -> TestResult {
                 CommitId::new([6; 32]),
                 BTreeSet::new(),
                 make_blob(6),
-            ),
+            )?,
             AddOptions::default(),
         )
         .await?; // A4
@@ -247,7 +247,7 @@ async fn multi_round_convergence_with_fragments() -> TestResult {
                 alice_frag_boundary,
                 &[],
                 make_blob(7),
-            ),
+            )?,
             AddOptions::default(),
         )
         .await?;
@@ -259,7 +259,7 @@ async fn multi_round_convergence_with_fragments() -> TestResult {
             CommitId::new([8; 32]),
             BTreeSet::new(),
             make_blob(8),
-        ),
+        )?,
         AddOptions::default(),
     )
     .await?; // B3
@@ -278,7 +278,7 @@ async fn multi_round_convergence_with_fragments() -> TestResult {
     })]);
     bob.add(
         sed_id,
-        fragment_record(sed_id, bob_frag_head, bob_frag_boundary, &[], make_blob(9)),
+        fragment_record(sed_id, bob_frag_head, bob_frag_boundary, &[], make_blob(9))?,
         AddOptions::default(),
     )
     .await?;
@@ -349,7 +349,7 @@ async fn multi_round_convergence_with_fragments() -> TestResult {
                 CommitId::new([10; 32]),
                 BTreeSet::new(),
                 make_blob(10),
-            ),
+            )?,
             AddOptions::default(),
         )
         .await?; // A5
@@ -360,7 +360,7 @@ async fn multi_round_convergence_with_fragments() -> TestResult {
             CommitId::new([11; 32]),
             BTreeSet::new(),
             make_blob(11),
-        ),
+        )?,
         AddOptions::default(),
     )
     .await?; // B4
@@ -515,7 +515,7 @@ async fn sync_with_real_minimize_pruning() -> TestResult {
                 CommitId::new([20; 32]),
                 BTreeSet::new(),
                 make_blob(20),
-            ),
+            )?,
             AddOptions::default(),
         )
         .await?;
@@ -527,7 +527,7 @@ async fn sync_with_real_minimize_pruning() -> TestResult {
                 CommitId::new([21; 32]),
                 BTreeSet::new(),
                 make_blob(21),
-            ),
+            )?,
             AddOptions::default(),
         )
         .await?;
@@ -539,7 +539,7 @@ async fn sync_with_real_minimize_pruning() -> TestResult {
                 CommitId::new([22; 32]),
                 BTreeSet::new(),
                 make_blob(22),
-            ),
+            )?,
             AddOptions::default(),
         )
         .await?;
@@ -564,7 +564,7 @@ async fn sync_with_real_minimize_pruning() -> TestResult {
 
     bob.add(
         sed_id,
-        fragment_record(sed_id, d0, BTreeSet::from([d2]), &[d1], make_blob(23)),
+        fragment_record(sed_id, d0, BTreeSet::from([d2]), &[d1], make_blob(23))?,
         AddOptions::default(),
     )
     .await?;
@@ -681,7 +681,7 @@ async fn full_sync_with_peer_includes_evicted_documents() -> TestResult {
                     CommitId::new(commit_bytes),
                     BTreeSet::new(),
                     make_blob(u8::try_from(n).unwrap_or(0)),
-                ),
+                )?,
                 AddOptions::default(),
             )
             .await?;

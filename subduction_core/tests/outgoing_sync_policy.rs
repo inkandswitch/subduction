@@ -25,7 +25,7 @@ use subduction_core::{
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
     remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, Subduction, builder::SubductionBuilder},
+    subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
     timeout::call::CallTimeout,
     watch::{PeerSyncState, WatchEvent, WatchStream},
 };
@@ -122,7 +122,7 @@ async fn seed(node: &Arc<Node>) -> TestResult {
             CommitId::new([3; 32]),
             BTreeSet::new(),
             Blob::new(b"private".to_vec()),
-        ),
+        )?,
         AddOptions::default(),
     )
     .await?;

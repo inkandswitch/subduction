@@ -6,7 +6,7 @@ use sedimentree_core::{
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
 };
-use subduction_core::{connection::test_utils::new_test_subduction, subduction::AddOptions};
+use subduction_core::{connection::test_utils::new_test_subduction, subduction::batch::AddOptions};
 use testresult::TestResult;
 
 const ID: SedimentreeId = SedimentreeId::new([1; 32]);

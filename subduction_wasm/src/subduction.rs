@@ -59,7 +59,8 @@ use subduction_core::{
     peer::{counter::PeerCounter, id::PeerId},
     spawn::Spawn,
     subduction::{
-        AddOptions, Batch, StorageTasks, Subduction,
+        StorageTasks, Subduction,
+        batch::{AddOptions, Batch},
         links::LinkRegistry,
         per_peer_sync::{PeerSyncEntry, PerPeerSync},
     },

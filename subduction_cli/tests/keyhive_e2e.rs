@@ -43,7 +43,11 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, Subduction, WriteSync, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        batch::{AddOptions, WriteSync},
+        builder::SubductionBuilder,
+    },
     test_utils::commit_record,
     timeout::call::CallTimeout,
     timestamp::TimestampSeconds,
@@ -520,7 +524,7 @@ async fn commit(node: &LpNode, id: SedimentreeId, seed: u8) -> TestResult {
                 CommitId::new([seed; 32]),
                 BTreeSet::new(),
                 Blob::new(vec![seed; 8]),
-            ),
+            )?,
             AddOptions {
                 sync: WriteSync::Forward,
             },
@@ -559,7 +563,7 @@ async fn open_push(
                 CommitId::new([seed; 32]),
                 BTreeSet::new(),
                 Blob::new(vec![seed; 8]),
-            ),
+            )?,
             AddOptions {
                 sync: WriteSync::Forward,
             },

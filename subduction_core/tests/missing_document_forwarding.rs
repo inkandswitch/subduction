@@ -17,7 +17,7 @@ use subduction_core::{
     policy::open::OpenPolicy,
     remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, builder::SubductionBuilder},
+    subduction::{batch::AddOptions, builder::SubductionBuilder},
     test_utils::{
         ChannelConn, MockConn, TestNode, attach_mock, commit_record, dial, make_blob, make_head,
         make_signer, spawn_channel_node, spawn_mock_node, subscribe_request, wait_until,
@@ -233,7 +233,7 @@ async fn local_document_and_non_subscribing_requests_do_not_wait() -> TestResult
     let id = SedimentreeId::new([12; 32]);
     hub.add(
         id,
-        commit_record(id, make_head(1), BTreeSet::new(), make_blob(1)),
+        commit_record(id, make_head(1), BTreeSet::new(), make_blob(1))?,
         AddOptions::default(),
     )
     .await?;
@@ -369,7 +369,7 @@ async fn multi_hop_response_contains_document() -> TestResult {
     source
         .add(
             id,
-            commit_record(id, make_head(1), BTreeSet::new(), make_blob(1)),
+            commit_record(id, make_head(1), BTreeSet::new(), make_blob(1))?,
             AddOptions::default(),
         )
         .await?;

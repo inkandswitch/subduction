@@ -38,7 +38,11 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::{memory::MemoryStorage, traits::Storage},
-    subduction::{AddOptions, Subduction, WriteSync, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        batch::{AddOptions, WriteSync},
+        builder::SubductionBuilder,
+    },
     test_utils::commit_record,
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
@@ -378,7 +382,7 @@ async fn full_sync_with_peer_is_concurrent() -> TestResult {
         alice
             .add(
                 sed_id,
-                commit_record(sed_id, commit_id, BTreeSet::new(), make_blob(i)),
+                commit_record(sed_id, commit_id, BTreeSet::new(), make_blob(i))?,
                 FORWARD,
             )
             .await?;
@@ -393,7 +397,7 @@ async fn full_sync_with_peer_is_concurrent() -> TestResult {
         });
         bob.add(
             sed_id,
-            commit_record(sed_id, bob_commit_id, BTreeSet::new(), make_blob(i + 100)),
+            commit_record(sed_id, bob_commit_id, BTreeSet::new(), make_blob(i + 100))?,
             FORWARD,
         )
         .await?;
@@ -486,7 +490,7 @@ async fn many_independent_sync_with_peer_calls_are_concurrent() -> TestResult {
         alice
             .add(
                 sed_id,
-                commit_record(sed_id, alice_commit, BTreeSet::new(), make_blob(i)),
+                commit_record(sed_id, alice_commit, BTreeSet::new(), make_blob(i))?,
                 FORWARD,
             )
             .await?;
@@ -499,7 +503,7 @@ async fn many_independent_sync_with_peer_calls_are_concurrent() -> TestResult {
         });
         bob.add(
             sed_id,
-            commit_record(sed_id, bob_commit, BTreeSet::new(), make_blob(i + 100)),
+            commit_record(sed_id, bob_commit, BTreeSet::new(), make_blob(i + 100))?,
             FORWARD,
         )
         .await?;

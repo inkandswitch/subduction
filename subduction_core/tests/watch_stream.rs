@@ -22,7 +22,7 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, Subduction},
+    subduction::{Subduction, batch::AddOptions},
     watch::{LoadError, StoredItem, WatchEvent, WatchStream},
 };
 use subduction_crypto::{signed::Signed, signer::memory::MemorySigner};
@@ -51,7 +51,8 @@ async fn store(node: &Arc<Node>, n: u64, size: usize) {
             CommitId::new(head),
             BTreeSet::new(),
             Blob::new(vec![1; size]),
-        ),
+        )
+        .expect("valid record fixture"),
         AddOptions::default(),
     )
     .await

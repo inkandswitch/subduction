@@ -15,7 +15,11 @@ use subduction_core::{
     handler::sync::SyncHandler,
     policy::open::OpenPolicy,
     storage::{memory::MemoryStorage, traits::Storage},
-    subduction::{AddOptions, Subduction, WriteSync, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        batch::{AddOptions, WriteSync},
+        builder::SubductionBuilder,
+    },
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
     watch::{LoadError, StoredItem, WatchEvent},
@@ -84,7 +88,8 @@ async fn first_available_peer_finishes_before_wedged_peer_and_keeps_streaming() 
                     CommitId::new([seed; 32]),
                     BTreeSet::new(),
                     Blob::new(vec![seed]),
-                ),
+                )
+                .expect("valid record fixture"),
                 AddOptions::default(),
             )
             .await
@@ -119,7 +124,8 @@ async fn first_available_peer_finishes_before_wedged_peer_and_keeps_streaming() 
                 CommitId::new([5; 32]),
                 BTreeSet::new(),
                 Blob::new(vec![5]),
-            ),
+            )
+            .expect("valid record fixture"),
             FORWARD,
         )
         .await
@@ -174,7 +180,8 @@ async fn empty_successful_round_marks_peer_as_synced_but_does_not_supply_a_docum
             CommitId::new([1; 32]),
             BTreeSet::new(),
             Blob::new(vec![1]),
-        ),
+        )
+        .expect("valid record fixture"),
         FORWARD,
     )
     .await
@@ -257,7 +264,8 @@ async fn cached_loading_keeps_streaming_while_peer_is_stalled() {
             CommitId::new([1; 32]),
             BTreeSet::new(),
             Blob::new(vec![1]),
-        ),
+        )
+        .expect("valid record fixture"),
         AddOptions::default(),
     )
     .await
@@ -282,7 +290,8 @@ async fn cached_loading_keeps_streaming_while_peer_is_stalled() {
             CommitId::new([2; 32]),
             BTreeSet::new(),
             Blob::new(vec![2]),
-        ),
+        )
+        .expect("valid record fixture"),
         AddOptions::default(),
     )
     .await
@@ -308,7 +317,8 @@ async fn configured_timeout_does_not_interrupt_recovery_delivery() {
             CommitId::new([1; 32]),
             BTreeSet::new(),
             Blob::new(vec![1]),
-        ),
+        )
+        .expect("valid record fixture"),
         AddOptions::default(),
     )
     .await
@@ -333,7 +343,8 @@ async fn configured_timeout_does_not_interrupt_recovery_delivery() {
                 CommitId::new([n; 32]),
                 BTreeSet::new(),
                 Blob::new(vec![n]),
-            ),
+            )
+            .expect("valid record fixture"),
             AddOptions::default(),
         )
         .await
@@ -376,7 +387,8 @@ async fn cached_loading_syncs_stale_contents_and_subscribes() {
             CommitId::new([1; 32]),
             BTreeSet::new(),
             Blob::new(vec![1]),
-        ),
+        )
+        .expect("valid record fixture"),
         AddOptions::default(),
     )
     .await
@@ -388,7 +400,8 @@ async fn cached_loading_syncs_stale_contents_and_subscribes() {
             CommitId::new([2; 32]),
             BTreeSet::new(),
             Blob::new(vec![2]),
-        ),
+        )
+        .expect("valid record fixture"),
         AddOptions::default(),
     )
     .await
@@ -417,7 +430,8 @@ async fn cached_loading_syncs_stale_contents_and_subscribes() {
             CommitId::new([3; 32]),
             BTreeSet::new(),
             Blob::new(vec![3]),
-        ),
+        )
+        .expect("valid record fixture"),
         FORWARD,
     )
     .await
@@ -443,7 +457,8 @@ async fn loading_subscribes_to_all_current_peers(cached: bool) {
                 CommitId::new([1; 32]),
                 BTreeSet::new(),
                 Blob::new(vec![1]),
-            ),
+            )
+            .expect("valid record fixture"),
             AddOptions::default(),
         )
         .await
@@ -459,7 +474,8 @@ async fn loading_subscribes_to_all_current_peers(cached: bool) {
                 CommitId::new([1; 32]),
                 BTreeSet::new(),
                 Blob::new(vec![1]),
-            ),
+            )
+            .expect("valid record fixture"),
             AddOptions::default(),
         )
         .await
@@ -510,7 +526,8 @@ async fn cached_fetch_still_does_not_contact_peers() {
             CommitId::new([1; 32]),
             BTreeSet::new(),
             Blob::new(vec![1]),
-        ),
+        )
+        .expect("valid record fixture"),
         AddOptions::default(),
     )
     .await
@@ -543,7 +560,8 @@ async fn slow_cached_delivery_has_no_overall_deadline() {
                 CommitId::new([n; 32]),
                 BTreeSet::new(),
                 Blob::new(vec![n]),
-            ),
+            )
+            .expect("valid record fixture"),
             AddOptions::default(),
         )
         .await
@@ -628,7 +646,8 @@ async fn nonsupplier_snapshot_keeps_other_round_alive(rejected_offer: bool) {
             CommitId::new([1; 32]),
             BTreeSet::new(),
             Blob::new(vec![1]),
-        ),
+        )
+        .expect("valid record fixture"),
         AddOptions::default(),
     )
     .await
@@ -807,7 +826,8 @@ async fn dropping_a_loaded_watcher_leaves_its_subscription_node_owned() {
             CommitId::new([1; 32]),
             BTreeSet::new(),
             Blob::new(vec![1]),
-        ),
+        )
+        .expect("valid record fixture"),
         AddOptions::default(),
     )
     .await
@@ -845,7 +865,8 @@ async fn collecting_unknown_tree_uses_supplier_readiness_and_establishes_no_subs
                     CommitId::new([n; 32]),
                     BTreeSet::new(),
                     Blob::new(vec![n]),
-                ),
+                )
+                .expect("valid record fixture"),
                 AddOptions::default(),
             )
             .await
@@ -887,7 +908,8 @@ async fn collecting_overflow_recovers_before_returning_and_preserves_timeout_err
                 CommitId::new(head),
                 BTreeSet::new(),
                 Blob::new(n.to_le_bytes().to_vec()),
-            ),
+            )
+            .expect("valid record fixture"),
             AddOptions::default(),
         )
         .await

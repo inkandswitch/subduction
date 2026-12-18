@@ -14,7 +14,7 @@ use sedimentree_core::{
     blob::Blob,
     depth::CountLeadingZeroBytes,
     id::SedimentreeId,
-    loose_commit::{LooseCommit, id::CommitId},
+    loose_commit::{InvalidLooseCommit, LooseCommit, id::CommitId},
 };
 use subduction_core::{
     connection::test_utils::{MockConnection, TokioSpawn, TokioTimeout},
@@ -25,7 +25,7 @@ use subduction_core::{
     },
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, Subduction, builder::SubductionBuilder},
+    subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
     test_utils::commit_record,
 };
 use subduction_crypto::signer::memory::MemorySigner;
@@ -85,7 +85,7 @@ fn head(n: u32) -> CommitId {
     CommitId::new(bytes)
 }
 
-fn commit(n: u32) -> (LooseCommit, Blob) {
+fn commit(n: u32) -> Result<(LooseCommit, Blob), InvalidLooseCommit> {
     let base = n.to_le_bytes()[0];
     let blob = Blob::new((0..48).map(|i| base.wrapping_add(i)).collect::<Vec<u8>>());
     commit_record(ID, head(n), BTreeSet::new(), blob)
@@ -110,10 +110,10 @@ async fn nodes_sharing_a_store_see_each_others_writes() -> TestResult {
     let a = shared_node(&storage, &trees, 1);
     let b = shared_node(&storage, &trees, 2);
 
-    a.add(ID, commit(1), AddOptions::default()).await?;
+    a.add(ID, commit(1)?, AddOptions::default()).await?;
     assert_eq!(commits(&a).await, 1, "a warms the shared store");
 
-    b.add(ID, commit(2), AddOptions::default()).await?;
+    b.add(ID, commit(2)?, AddOptions::default()).await?;
     assert_eq!(commits(&a).await, 2, "b's write reaches a's next read");
     assert_eq!(commits(&b).await, 2);
     Ok(())
@@ -127,10 +127,10 @@ async fn per_node_stores_over_shared_storage_go_stale() -> TestResult {
     let a = local_node(&storage, 1);
     let b = local_node(&storage, 2);
 
-    a.add(ID, commit(1), AddOptions::default()).await?;
+    a.add(ID, commit(1)?, AddOptions::default()).await?;
     assert_eq!(commits(&a).await, 1, "a warms its own store");
 
-    b.add(ID, commit(2), AddOptions::default()).await?;
+    b.add(ID, commit(2)?, AddOptions::default()).await?;
     assert_eq!(commits(&b).await, 2, "storage holds both commits");
     assert_eq!(
         commits(&a).await,
@@ -157,16 +157,15 @@ async fn concurrent_writes_and_reads_across_nodes_converge() -> TestResult {
         let first = u32::try_from(index).expect("few nodes") * WRITES_PER_NODE;
         tasks.push(tokio::spawn(async move {
             for n in first..first + WRITES_PER_NODE {
-                node.add(ID, commit(n), AddOptions::default())
-                    .await
-                    .expect("write");
+                node.add(ID, commit(n)?, AddOptions::default()).await?;
                 // Interleave reads so populates race the other nodes' writes.
                 let _seen = node.get_commits(ID).await;
             }
+            TestResult::Ok(())
         }));
     }
     for task in tasks {
-        task.await?;
+        task.await??;
     }
 
     let total = usize::from(NODES) * usize::try_from(WRITES_PER_NODE)?;

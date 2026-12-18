@@ -6,7 +6,7 @@ use std::{collections::BTreeSet, time::Duration};
 use subduction_core::{
     peer::id::PeerId,
     storage::memory::MemoryStorage,
-    subduction::{AddOptions, WriteSync},
+    subduction::batch::{AddOptions, WriteSync},
     watch::{PeerState, PeerSyncState, WatchEvent, WatchStream},
 };
 
@@ -40,7 +40,8 @@ async fn seed(node: &Node, n: u64) {
             CommitId::new(head),
             BTreeSet::new(),
             Blob::new(n.to_le_bytes().to_vec()),
-        ),
+        )
+        .expect("valid record fixture"),
         AddOptions::default(),
     )
     .await
@@ -75,7 +76,8 @@ async fn initial_empty_snapshot_then_arrival_empty_check_disconnect_and_reconnec
             CommitId::new([7; 32]),
             BTreeSet::new(),
             Blob::new(vec![7]),
-        ),
+        )
+        .expect("valid record fixture"),
         AddOptions {
             sync: WriteSync::Forward,
         },

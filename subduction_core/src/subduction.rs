@@ -49,11 +49,10 @@
 //! [`full_sync_with_all_peers`]: Subduction::full_sync_with_all_peers
 //! [`remove_sedimentree`]: Subduction::remove_sedimentree
 
-mod batch;
+pub mod batch;
 pub mod builder;
 pub mod error;
 pub mod links;
-pub use batch::{AddError, AddOptions, Batch, MissingBlob, WriteSync};
 pub mod listener_future;
 pub mod per_peer_sync;
 
@@ -107,6 +106,7 @@ use crate::{
 use alloc::{string::ToString, sync::Arc, vec::Vec};
 use async_channel::{Sender, bounded};
 use async_lock::{Mutex, SemaphoreGuardArc};
+use batch::{AddError, AddOptions, Batch, WriteSync};
 use core::{fmt::Debug, marker::PhantomData, time::Duration};
 use dial::{DialError, DialHandle, DialOptions, Dialer};
 use dispatch_completion::{DispatchCompletion, DispatchOutcome};
@@ -1142,16 +1142,17 @@ where
             return Err(AddError::WrongTree);
         }
 
-        let mut commits = Vec::with_capacity(batch.commits.len());
-        let mut fragments = Vec::with_capacity(batch.fragments.len());
-        for (commit, blob) in batch.commits {
-            commits.push(VerifiedMeta::new(
+        let (matched_commits, matched_fragments) = batch.match_blobs()?;
+        let mut commits = Vec::with_capacity(matched_commits.len());
+        let mut fragments = Vec::with_capacity(matched_fragments.len());
+        for (commit, blob) in matched_commits {
+            commits.push(VerifiedMeta::from_verified_blob(
                 Signed::seal::<Async, _>(&self.signer, commit).await,
                 blob,
             )?);
         }
-        for (fragment, blob) in batch.fragments {
-            fragments.push(VerifiedMeta::new(
+        for (fragment, blob) in matched_fragments {
+            fragments.push(VerifiedMeta::from_verified_blob(
                 Signed::seal::<Async, _>(&self.signer, fragment).await,
                 blob,
             )?);
@@ -3572,14 +3573,14 @@ mod tests {
 
         // Write a commit and a fragment via the public (persist-only) API.
         let (_, parents, blob) = make_commit_parts();
-        let commit = commit_record(id, CommitId::new([0xC0; 32]), parents, blob);
+        let commit = commit_record(id, CommitId::new([0xC0; 32]), parents, blob)?;
         subduction.add(id, commit, AddOptions::default()).await?;
         // A write merges only into a resident tree; read once so the fragment
         // below is merged in memory rather than left for the next hydration.
         subduction.get_heads(id).await?;
 
         let (head, boundary, checkpoints, blob) = make_fragment_parts();
-        let fragment = fragment_record(id, head, boundary, &checkpoints, blob);
+        let fragment = fragment_record(id, head, boundary, &checkpoints, blob)?;
         subduction.add(id, fragment, AddOptions::default()).await?;
 
         // Snapshot the resident tree, then evict it from the store

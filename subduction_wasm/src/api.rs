@@ -26,7 +26,7 @@ use sedimentree_wasm::pojo as p;
 use subduction_core::{
     connection::stats::SyncStats,
     peer::id::PeerId,
-    subduction::{AddError, AddOptions, Batch, WriteSync},
+    subduction::batch::{AddError, AddOptions, Batch, WriteSync},
 };
 use subduction_ephemeral::topic::Topic;
 use subduction_keyhive::SyncMode;
