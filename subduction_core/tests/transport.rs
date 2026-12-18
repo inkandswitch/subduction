@@ -43,8 +43,8 @@ fn test_batch_sync_response(req_id: RequestId) -> BatchSyncResponse {
     }
 }
 
-fn empty_fingerprint_summary() -> FingerprintSummary {
-    FingerprintSummary::new(FingerprintSeed::random(), BTreeSet::new(), BTreeSet::new())
+const fn empty_fingerprint_summary() -> FingerprintSummary {
+    FingerprintSummary::new(FingerprintSeed::new(0, 0), BTreeSet::new(), BTreeSet::new())
 }
 
 // ── Multiplexer ─────────────────────────────────────────────────────────
@@ -354,7 +354,7 @@ mod call_deadline {
 
     use super::*;
 
-    fn req(id: RequestId) -> BatchSyncRequest {
+    const fn req(id: RequestId) -> BatchSyncRequest {
         BatchSyncRequest {
             req_id: id,
             id: SedimentreeId::new([0xCD; 32]),
@@ -604,7 +604,7 @@ mod call_deadline_local {
 
     use super::*;
 
-    fn req(id: RequestId) -> BatchSyncRequest {
+    const fn req(id: RequestId) -> BatchSyncRequest {
         BatchSyncRequest {
             req_id: id,
             id: SedimentreeId::new([0xCE; 32]),

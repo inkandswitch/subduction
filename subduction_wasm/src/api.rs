@@ -175,7 +175,7 @@ impl SubductionApi {
             "keyhive",
             "onKeyhiveOutcome",
             "defaultTimeoutMilliseconds",
-            "entropy",
+            "entropySource",
         ] {
             let value = p::field(options, key)?;
             if !value.is_undefined() {
@@ -187,7 +187,7 @@ impl SubductionApi {
                         p::u32_value(&value, key)?;
                     }
                     "hashMetricOverride" | "onRemoteHeads" | "onEphemeral" | "onKeyhiveOutcome"
-                    | "entropy" => {
+                    | "entropySource" => {
                         if !value.is_function() {
                             return Err(p::invalid(key, "expected a function"));
                         }
@@ -610,7 +610,7 @@ impl SubductionApi {
             move |node, (transport, audience, lease)| async move {
                 let auth = match (accept, audience) {
                     (false, TransportAudience::Known(peer)) => {
-                        let nonce = Nonce::from_entropy(node.core.entropy());
+                        let nonce = Nonce::from_entropy(node.core.entropy_source());
                         authenticated::setup(transport, node.core.signer(), &peer, nonce).await
                     }
 
@@ -627,7 +627,7 @@ impl SubductionApi {
                     }
 
                     (false, TransportAudience::Service(service)) => {
-                        let nonce = Nonce::from_entropy(node.core.entropy());
+                        let nonce = Nonce::from_entropy(node.core.entropy_source());
                         authenticated::setup_discover(
                             transport,
                             node.core.signer(),

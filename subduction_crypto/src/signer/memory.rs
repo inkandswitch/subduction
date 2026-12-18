@@ -4,9 +4,9 @@ use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use future_form::{FutureForm, Local, Sendable, future_form};
 
 use super::Signer;
-use crate::entropy::Entropy;
+use crate::entropy::EntropySource;
 #[cfg(feature = "getrandom")]
-use crate::entropy::OsEntropy;
+use crate::entropy::OsEntropySource;
 
 /// An in-memory signer that holds an ed25519 signing key.
 ///
@@ -27,12 +27,12 @@ impl MemorySigner {
 
     /// Create a new local signer with a key drawn from `entropy`.
     #[must_use]
-    pub fn generate_with<E: Entropy>(entropy: &E) -> Self {
+    pub fn generate_with<E: EntropySource>(entropy: &E) -> Self {
         Self::new(SigningKey::from_bytes(&entropy.bytes()))
     }
 
     /// Create a new local signer with a key from the platform's RNG
-    /// ([`OsEntropy`]).
+    /// ([`OsEntropySource`]).
     ///
     /// # Panics
     ///
@@ -40,7 +40,7 @@ impl MemorySigner {
     #[cfg(feature = "getrandom")]
     #[must_use]
     pub fn generate() -> Self {
-        Self::generate_with(&OsEntropy)
+        Self::generate_with(&OsEntropySource)
     }
 
     /// Create a local signer from raw key bytes.

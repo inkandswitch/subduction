@@ -20,7 +20,7 @@ pub mod websocket;
 
 pub use connector::{
     AttemptScope, AuthenticationContext, Connector, EstablishedConnection, RetryDecision,
-    SharedSigner,
+    SharedEntropySource, SharedSigner,
 };
 pub use core::PeerSyncReport;
 pub use error::{Error, ErrorKind, PeerIdentityMismatch};

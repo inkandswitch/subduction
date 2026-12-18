@@ -100,7 +100,7 @@ A rejected `add` is not proof that nothing was written. `close()` during a pendi
 
 ### Randomness
 
-A node draws every random value it needs (handshake nonces, fingerprint seeds, request ids, hash keys) from one source, `crypto.getRandomValues` by default. On a runtime without Web Crypto, such as React Native without a polyfill, pass your own as the `entropy` option: a function that fills the `Uint8Array` it is given, synchronously. Pass a seeded one to make a test reproducible. The node calls it once at construction to check it, and rejects a function that throws, returns a promise, or leaves the array zeroed.
+A node draws every random value it needs (handshake nonces, fingerprint seeds, request ids, hash keys) from one source, `crypto.getRandomValues` by default. On a runtime without Web Crypto, such as React Native without a polyfill, pass your own as the `entropySource` option: a function that fills the `Uint8Array` it is given, synchronously. Pass a seeded one to make a test reproducible. The node calls it once at construction to check it, and rejects a function that throws, returns a promise, or leaves the array zeroed.
 
 ### Watching document synchronization
 

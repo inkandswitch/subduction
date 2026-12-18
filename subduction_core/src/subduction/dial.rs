@@ -26,7 +26,7 @@ use future_form::{FutureForm, Local, Sendable, future_form};
 use futures::future::{FutureExt, select};
 use sedimentree_core::depth::DepthMetric;
 use spin::Mutex;
-use subduction_crypto::{entropy::Entropy, nonce::Nonce};
+use subduction_crypto::{entropy::EntropySource, nonce::Nonce};
 
 /// An opener for one outbound attempt. Dropping the attempt future cancels it;
 /// the opener must clean up any resources it has not handed to the node.
@@ -795,7 +795,7 @@ where
             node.signer(),
             self.audience,
             E::Timer::wall_time(),
-            Nonce::from_bytes(node.entropy().bytes()),
+            Nonce::from_bytes(node.entropy_source().bytes()),
         )
         .await
         .map_err(|error: AuthenticateError<_>| Failure {
@@ -852,12 +852,16 @@ where
 
     async fn wait_to_retry(&self, failure: Failure, backoff: Option<BackoffPolicy>) -> bool {
         let session = &self.session;
-        // A node that is gone has no retry left to spread out.
-        let jitter = self
-            .node
-            .upgrade()
-            .map_or(0, |node| u16::from_le_bytes(node.entropy().bytes()));
-        let delay = backoff.map(|policy| policy.delay(session.data.lock().failures, jitter));
+        // Draw only for a retry that will happen: a draw may call out to JS or
+        // a hardware RNG, and shifts a seeded stream. A node that is gone has
+        // no retry left to spread out.
+        let delay = backoff.map(|policy| {
+            let jitter = self
+                .node
+                .upgrade()
+                .map_or(0, |node| u16::from_le_bytes(node.entropy_source().bytes()));
+            policy.delay(session.data.lock().failures, jitter)
+        });
         let scheduled = session.update(|s| {
             if s.stopping {
                 return false;

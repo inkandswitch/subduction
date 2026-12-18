@@ -119,6 +119,7 @@ pub trait Connect<Async: FutureForm, Sign: Signer<Async>> {
         signer: &'a Sign,
         audience: Audience,
         now: TimestampSeconds,
+        nonce: Nonce,
     ) -> Async::Future<'a, Result<ConnectResult<Async>, ClientError>>;
 }
 
@@ -131,13 +132,12 @@ impl<Async: FutureForm, Sign: Signer<Async>, H: HttpClient<Async> + 'static> Con
         signer: &'a Sign,
         audience: Audience,
         now: TimestampSeconds,
+        nonce: Nonce,
     ) -> Async::Future<'a, Result<ConnectResult<Async>, ClientError>> {
         let http = self.http.clone();
         let base_url = self.base_url.clone();
 
         Async::from_future(async move {
-            let nonce = Nonce::random();
-
             let mut client_handshake = ClientHttpHandshake::<Async, H> {
                 http: http.clone(),
                 base_url: base_url.clone(),
@@ -215,6 +215,7 @@ impl<H> HttpLongPollClient<H> {
         signer: &'a Sign,
         expected_peer_id: PeerId,
         now: TimestampSeconds,
+        nonce: Nonce,
     ) -> Async::Future<'a, Result<ConnectResult<Async>, ClientError>>
     where
         Self: Connect<Async, Sign>,
@@ -224,6 +225,7 @@ impl<H> HttpLongPollClient<H> {
             signer,
             Audience::known(expected_peer_id),
             now,
+            nonce,
         )
     }
 
@@ -241,6 +243,7 @@ impl<H> HttpLongPollClient<H> {
         signer: &'a Sign,
         service_name: &str,
         now: TimestampSeconds,
+        nonce: Nonce,
     ) -> Async::Future<'a, Result<ConnectResult<Async>, ClientError>>
     where
         Self: Connect<Async, Sign>,
@@ -250,6 +253,7 @@ impl<H> HttpLongPollClient<H> {
             signer,
             Audience::discover(service_name.as_bytes()),
             now,
+            nonce,
         )
     }
 }

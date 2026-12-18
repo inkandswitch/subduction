@@ -42,7 +42,7 @@ use subduction_core::{
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
-use subduction_crypto::signer::memory::MemorySigner;
+use subduction_crypto::{nonce::Nonce, signer::memory::MemorySigner};
 use subduction_iroh::{DEFAULT_MAX_FRAME_SIZE, transport::IrohTransport};
 use subduction_websocket::timeout::FuturesTimerTimeout;
 use testresult::TestResult;
@@ -208,6 +208,7 @@ impl TestClient {
             server_addr,
             &sig,
             Audience::known(server.peer_id),
+            Nonce::random(),
             DEFAULT_MAX_FRAME_SIZE,
         )
         .await
@@ -313,6 +314,7 @@ impl TestClient {
             server_addr,
             &sig,
             Audience::discover(service_name.as_bytes()),
+            Nonce::random(),
             DEFAULT_MAX_FRAME_SIZE,
         )
         .await
@@ -873,6 +875,7 @@ async fn discovery_wrong_service_name_rejected() -> TestResult {
         server_addr,
         &sig,
         Audience::discover(b"service-beta"), // wrong service name
+        Nonce::random(),
         DEFAULT_MAX_FRAME_SIZE,
     )
     .await;
@@ -1130,6 +1133,7 @@ async fn endpoint_shutdown_stops_accept() -> TestResult {
         server_addr,
         &client_sig,
         Audience::known(peer_id),
+        Nonce::random(),
         DEFAULT_MAX_FRAME_SIZE,
     )
     .await;

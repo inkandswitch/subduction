@@ -12,9 +12,9 @@ use async_lock::Mutex;
 use core::hash::{Hash, Hasher};
 use sedimentree_core::collections::Map;
 use siphasher::sip::SipHasher24;
-use subduction_crypto::entropy::Entropy;
+use subduction_crypto::entropy::EntropySource;
 #[cfg(feature = "getrandom")]
-use subduction_crypto::entropy::OsEntropy;
+use subduction_crypto::entropy::OsEntropySource;
 
 /// A sharded concurrent map with `N` independent shards.
 ///
@@ -52,21 +52,25 @@ pub struct ShardedMap<K: Hash + Ord, V, const N: usize = 256> {
 
 impl<K: Hash + Ord, V, const N: usize> ShardedMap<K, V, N> {
     /// Creates a new empty [`ShardedMap`] keyed from the platform's RNG
-    /// ([`OsEntropy`](subduction_crypto::entropy::OsEntropy)).
+    /// ([`OsEntropySource`]).
     ///
     /// # Panics
     ///
     /// Panics if the platform's random number generator is unavailable.
     #[cfg(feature = "getrandom")]
+    #[allow(
+        clippy::new_without_default,
+        reason = "Default would read the platform RNG implicitly"
+    )]
     #[must_use]
     pub fn new() -> Self {
-        Self::from_entropy(&OsEntropy)
+        Self::from_entropy(&OsEntropySource)
     }
 
     /// Creates a new empty [`ShardedMap`] whose `SipHash` keys come from
     /// `entropy`.
     #[must_use]
-    pub fn from_entropy<E: Entropy>(entropy: &E) -> Self {
+    pub fn from_entropy<E: EntropySource>(entropy: &E) -> Self {
         Self::with_key(
             u64::from_le_bytes(entropy.bytes()),
             u64::from_le_bytes(entropy.bytes()),
@@ -315,13 +319,6 @@ impl<K: Hash + Ord, V, const N: usize> ShardedMap<K, V, N> {
         for shard in &self.shards {
             shard.lock().await.clear();
         }
-    }
-}
-
-#[cfg(feature = "getrandom")]
-impl<K: Hash + Ord, V, const N: usize> Default for ShardedMap<K, V, N> {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

@@ -7,13 +7,14 @@ use core::{fmt, marker::PhantomData};
 
 use future_form::FutureForm;
 use subduction_crypto::{
-    entropy::{Entropy, OsEntropy},
+    entropy::{EntropySource, OsEntropySource},
     signer::Signer,
 };
 
 use super::{
-    entropy::HasEntropy, minimized_tree_store::HasMinimizedTreeStore, policy::HasStoragePolicy,
-    signer::HasSigner, spawner::HasSpawner, storage::HasStorage, timer::HasTimer,
+    entropy::HasEntropySource, minimized_tree_store::HasMinimizedTreeStore,
+    policy::HasStoragePolicy, signer::HasSigner, spawner::HasSpawner, storage::HasStorage,
+    timer::HasTimer,
 };
 use crate::{
     minimized_tree_store::{MinimizedTreeStore, memory::MemoryMinimizedTreeStore},
@@ -28,9 +29,17 @@ use crate::{
 /// Slots, in order: storage, policy, signer, timer, spawner, minimized tree
 /// store, entropy. The tree store defaults to the in-process
 /// [`MemoryMinimizedTreeStore`], and entropy to the platform's RNG
-/// ([`OsEntropy`]), which is an [`Entropy`] only with the `getrandom`
+/// ([`OsEntropySource`]), which is an [`EntropySource`] only with the `getrandom`
 /// feature; without it, name a source of your own.
-pub struct Config<Store, Policy, Sign, Timer, Sp, Trees = MemoryMinimizedTreeStore, Ent = OsEntropy>(
+pub struct Config<
+    Store,
+    Policy,
+    Sign,
+    Timer,
+    Sp,
+    Trees = MemoryMinimizedTreeStore,
+    Ent = OsEntropySource,
+>(
     #[allow(clippy::type_complexity)]
     PhantomData<fn() -> (Store, Policy, Sign, Timer, Sp, Trees, Ent)>,
 );
@@ -74,10 +83,10 @@ impl<Async: FutureForm, Store, Policy, Sign, Timer: Timeout<Async> + Clone, Sp, 
     type Timer = Timer;
 }
 
-impl<Store, Policy, Sign, Timer, Sp, Trees, Ent: Entropy> HasEntropy
+impl<Store, Policy, Sign, Timer, Sp, Trees, Ent: EntropySource> HasEntropySource
     for Config<Store, Policy, Sign, Timer, Sp, Trees, Ent>
 {
-    type Entropy = Ent;
+    type EntropySource = Ent;
 }
 
 // Manual impls: derives would demand the bound on every component type,

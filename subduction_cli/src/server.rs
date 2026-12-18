@@ -1668,7 +1668,7 @@ async fn try_connect_ws<H: CliWireHandler>(
 
     let audience = Audience::discover(service_name.as_bytes());
     let now = TimestampSeconds::now();
-    let nonce = Nonce::random();
+    let nonce = Nonce::from_entropy(subduction.entropy_source());
 
     let listen_uri = uri_str.clone();
     let sender_uri = uri_str.clone();
@@ -1768,8 +1768,15 @@ async fn try_connect_iroh<H: CliWireHandler>(
 
     let audience = Audience::discover(service_name.as_bytes());
 
-    let connect_result =
-        subduction_iroh::client::connect(endpoint, addr, signer, audience, max_frame_size).await?;
+    let connect_result = subduction_iroh::client::connect(
+        endpoint,
+        addr,
+        signer,
+        audience,
+        Nonce::from_entropy(subduction.entropy_source()),
+        max_frame_size,
+    )
+    .await?;
 
     let authenticated = connect_result.authenticated;
     let listener_task = connect_result.listener_task;

@@ -10,7 +10,7 @@ use core::fmt;
 use async_lock::Mutex;
 use future_form::Sendable;
 use subduction_core::{authenticated::Authenticated, peer::id::PeerId};
-use subduction_crypto::entropy::{Entropy, OsEntropy};
+use subduction_crypto::entropy::{EntropySource, OsEntropySource};
 
 use crate::transport::HttpLongPollTransport;
 
@@ -33,7 +33,7 @@ impl SessionId {
     /// A session ID drawn from `entropy`. It is handed to the peer as its
     /// session token, so the source must be unpredictable.
     #[must_use]
-    pub fn from_entropy<E: Entropy>(entropy: &E) -> Self {
+    pub fn from_entropy<E: EntropySource>(entropy: &E) -> Self {
         Self(entropy.bytes())
     }
 
@@ -44,7 +44,7 @@ impl SessionId {
     /// Panics if the platform's random number generator is unavailable.
     #[must_use]
     pub fn random() -> Self {
-        Self::from_entropy(&OsEntropy)
+        Self::from_entropy(&OsEntropySource)
     }
 
     /// Encode the session ID as a hex string.

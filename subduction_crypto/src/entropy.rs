@@ -2,23 +2,23 @@
 //!
 //! Code that needs random values (handshake nonces, signing keys, and in
 //! `subduction_core` fingerprint seeds, request ids and hash keys) takes them
-//! from an [`Entropy`] it was given, and never calls the platform's random
+//! from an [`EntropySource`] it was given, and never calls the platform's random
 //! number generator itself. That keeps the protocol free of ambient effects:
 //! a test can replay a node from a seed, and a target without a `getrandom`
 //! backend, such as bare metal, can pass in its own hardware RNG.
 //!
 //! | Source                   | Use                                              |
 //! |--------------------------|--------------------------------------------------|
-//! | [`OsEntropy`]            | The platform's RNG, with the `getrandom` feature |
-//! | `DeterministicEntropy`   | Reproducible bytes from a seed (`test_utils`)    |
+//! | [`OsEntropySource`]            | The platform's RNG, with the `getrandom` feature |
+//! | `DeterministicEntropySource`   | Reproducible bytes from a seed (`test_utils`)    |
 //! | Your own type            | A hardware RNG, or any other secure source       |
 //!
 //! ```
 //! # #[cfg(feature = "getrandom")] {
-//! use subduction_crypto::entropy::{Entropy, OsEntropy};
+//! use subduction_crypto::entropy::{EntropySource, OsEntropySource};
 //!
-//! let key: [u8; 16] = OsEntropy.bytes();
-//! assert_ne!(key, OsEntropy.bytes::<16>());
+//! let key: [u8; 16] = OsEntropySource.bytes();
+//! assert_ne!(key, OsEntropySource.bytes::<16>());
 //! # }
 //! ```
 
@@ -30,7 +30,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 ///
 /// Synchronous, because every source this targets is: the platform RNG,
 /// `crypto.getRandomValues` in a browser, and hardware RNGs. A source that
-/// can fail should panic, as [`OsEntropy`] does; the node has no way to
+/// can fail should panic, as [`OsEntropySource`] does; the node has no way to
 /// carry on without randomness.
 ///
 /// # Trust
@@ -40,7 +40,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// unpredictable as the source: one that returns zeros gives every nonce the
 /// same value and [`MemorySigner::generate_with`] the all-zero key. Use a
 /// cryptographically secure source outside tests. (The Wasm bindings do probe
-/// an `entropy` function passed from JS, since a JS callback is easier to get
+/// an `entropySource` function passed from JS, since a JS callback is easier to get
 /// wrong, such as by returning a promise.)
 ///
 /// [`MemorySigner::generate_with`]: crate::signer::memory::MemorySigner::generate_with
@@ -48,13 +48,13 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// # Sharing
 ///
 /// `&E`, [`Arc<E>`] and [`Box<E>`] are sources too, so one hardware RNG can
-/// serve several nodes: `builder.entropy(Arc::clone(&rng))`.
+/// serve several nodes: `builder.entropy_source(Arc::clone(&rng))`.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not an entropy source",
     label = "needs a source of random bytes",
-    note = "`OsEntropy` is a source only with the `getrandom` feature; without it, pass your own to `.entropy(…)`"
+    note = "`OsEntropySource` is a source only with the `getrandom` feature; without it, pass your own to `.entropy_source(…)`"
 )]
-pub trait Entropy {
+pub trait EntropySource {
     /// Fill `buf` with random bytes.
     fn fill(&self, buf: &mut [u8]);
 
@@ -66,19 +66,19 @@ pub trait Entropy {
     }
 }
 
-impl<E: Entropy> Entropy for &E {
+impl<E: EntropySource> EntropySource for &E {
     fn fill(&self, buf: &mut [u8]) {
         (**self).fill(buf);
     }
 }
 
-impl<E: Entropy> Entropy for Arc<E> {
+impl<E: EntropySource> EntropySource for Arc<E> {
     fn fill(&self, buf: &mut [u8]) {
         (**self).fill(buf);
     }
 }
 
-impl<E: Entropy> Entropy for Box<E> {
+impl<E: EntropySource> EntropySource for Box<E> {
     fn fill(&self, buf: &mut [u8]) {
         (**self).fill(buf);
     }
@@ -90,13 +90,13 @@ impl<E: Entropy> Entropy for Box<E> {
 /// browser or worker, and the hardware RNG on ESP-IDF.
 ///
 /// The type always exists, so it can be the default entropy of a node's
-/// configuration, but it implements [`Entropy`] only with the `getrandom`
+/// configuration, but it implements [`EntropySource`] only with the `getrandom`
 /// feature. Without it, pass your own source.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct OsEntropy;
+pub struct OsEntropySource;
 
 #[cfg(feature = "getrandom")]
-impl Entropy for OsEntropy {
+impl EntropySource for OsEntropySource {
     /// # Panics
     ///
     /// Panics if the platform's random number generator is unavailable.
@@ -113,21 +113,21 @@ impl Entropy for OsEntropy {
 /// it. Not secure: anyone who knows the seed can predict every byte.
 ///
 /// ```
-/// use subduction_crypto::entropy::{DeterministicEntropy, Entropy};
+/// use subduction_crypto::entropy::{DeterministicEntropySource, EntropySource};
 ///
-/// let a = DeterministicEntropy::new([7; 32]);
-/// let b = DeterministicEntropy::new([7; 32]);
+/// let a = DeterministicEntropySource::new([7; 32]);
+/// let b = DeterministicEntropySource::new([7; 32]);
 /// assert_eq!(a.bytes::<48>(), b.bytes::<48>());
 /// ```
 #[cfg(any(test, feature = "test_utils"))]
 #[derive(Debug, Clone)]
-pub struct DeterministicEntropy {
+pub struct DeterministicEntropySource {
     key: [u8; 32],
     block: Arc<AtomicU64>,
 }
 
 #[cfg(any(test, feature = "test_utils"))]
-impl DeterministicEntropy {
+impl DeterministicEntropySource {
     /// A stream of bytes determined by `seed`.
     #[must_use]
     pub fn new(seed: [u8; 32]) -> Self {
@@ -139,7 +139,7 @@ impl DeterministicEntropy {
 }
 
 #[cfg(any(test, feature = "test_utils"))]
-impl Entropy for DeterministicEntropy {
+impl EntropySource for DeterministicEntropySource {
     fn fill(&self, buf: &mut [u8]) {
         for chunk in buf.chunks_mut(blake3::OUT_LEN) {
             let block = self.block.fetch_add(1, Ordering::Relaxed);
@@ -153,7 +153,7 @@ impl Entropy for DeterministicEntropy {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
+    use alloc::{collections::BTreeSet, vec, vec::Vec};
 
     use super::*;
 
@@ -161,11 +161,11 @@ mod tests {
     #[test]
     fn prop_deterministic_entropy_replays_from_its_seed() {
         bolero::check!()
-            .with_type::<([u8; 32], alloc::vec::Vec<u8>)>()
+            .with_type::<([u8; 32], Vec<u8>)>()
             .for_each(|(seed, lens)| {
                 let (a, b) = (
-                    DeterministicEntropy::new(*seed),
-                    DeterministicEntropy::new(*seed),
+                    DeterministicEntropySource::new(*seed),
+                    DeterministicEntropySource::new(*seed),
                 );
                 for &len in lens {
                     let (mut x, mut y) = (vec![0; usize::from(len)], vec![0; usize::from(len)]);
@@ -181,12 +181,12 @@ mod tests {
     #[test]
     fn wrappers_draw_from_the_wrapped_source() {
         // Generic, so each call goes through the wrapper's own impl.
-        fn draw<E: Entropy>(source: E) -> [u8; 32] {
+        fn draw<E: EntropySource>(source: E) -> [u8; 32] {
             source.bytes()
         }
 
-        let expected = DeterministicEntropy::new([8; 32]);
-        let source = DeterministicEntropy::new([8; 32]);
+        let expected = DeterministicEntropySource::new([8; 32]);
+        let source = DeterministicEntropySource::new([8; 32]);
         assert_eq!(draw(&source), expected.bytes::<32>());
         assert_eq!(draw(Arc::new(source.clone())), expected.bytes::<32>());
         assert_eq!(draw(Box::new(source)), expected.bytes::<32>());
@@ -198,9 +198,9 @@ mod tests {
         bolero::check!()
             .with_type::<([u8; 32], u8)>()
             .for_each(|(seed, draws)| {
-                let source = DeterministicEntropy::new(*seed);
+                let source = DeterministicEntropySource::new(*seed);
                 let copy = source.clone();
-                let mut seen = alloc::collections::BTreeSet::new();
+                let mut seen = BTreeSet::new();
                 for n in 0..*draws {
                     let block: [u8; 32] = if n % 2 == 0 {
                         source.bytes()

@@ -41,9 +41,9 @@ use core::{
 
 use async_lock::MutexGuardArc;
 use sedimentree_core::collections::Map;
-use subduction_crypto::entropy::Entropy;
+use subduction_crypto::entropy::EntropySource;
 #[cfg(feature = "getrandom")]
-use subduction_crypto::entropy::OsEntropy;
+use subduction_crypto::entropy::OsEntropySource;
 
 use crate::collections::sharded_map::ShardedMap;
 
@@ -85,14 +85,18 @@ impl<K: Hash + Ord, V, const N: usize> BoundedShardedMap<K, V, N> {
     ///
     /// Panics if the system random number generator fails.
     #[cfg(feature = "getrandom")]
+    #[allow(
+        clippy::new_without_default,
+        reason = "Default would read the platform RNG implicitly"
+    )]
     #[must_use]
     pub fn new() -> Self {
-        Self::from_entropy(&OsEntropy)
+        Self::from_entropy(&OsEntropySource)
     }
 
     /// Create a new, unbounded map whose `SipHash` keys come from `entropy`.
     #[must_use]
-    pub fn from_entropy<E: Entropy>(entropy: &E) -> Self {
+    pub fn from_entropy<E: EntropySource>(entropy: &E) -> Self {
         Self {
             inner: ShardedMap::from_entropy(entropy),
             tick: AtomicU64::new(0),
@@ -501,13 +505,6 @@ impl<K: Hash + Ord + fmt::Debug, V> fmt::Debug for Checkout<K, V> {
         f.debug_struct("Checkout")
             .field("key", &self.key)
             .finish_non_exhaustive()
-    }
-}
-
-#[cfg(feature = "getrandom")]
-impl<K: Hash + Ord, V, const N: usize> Default for BoundedShardedMap<K, V, N> {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

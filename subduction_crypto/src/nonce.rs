@@ -1,8 +1,8 @@
 //! Random nonce for challenge uniqueness.
 
-use crate::entropy::Entropy;
+use crate::entropy::EntropySource;
 #[cfg(feature = "getrandom")]
-use crate::entropy::OsEntropy;
+use crate::entropy::OsEntropySource;
 
 /// A random nonce for challenge uniqueness.
 ///
@@ -22,11 +22,11 @@ impl Nonce {
     ///
     /// This is the recommended constructor for production use.
     #[must_use]
-    pub fn from_entropy<E: Entropy>(entropy: &E) -> Self {
+    pub fn from_entropy<E: EntropySource>(entropy: &E) -> Self {
         Self(entropy.bytes())
     }
 
-    /// A nonce drawn from the platform's RNG ([`OsEntropy`]).
+    /// A nonce drawn from the platform's RNG ([`OsEntropySource`]).
     ///
     /// # Panics
     ///
@@ -34,7 +34,7 @@ impl Nonce {
     #[cfg(feature = "getrandom")]
     #[must_use]
     pub fn random() -> Self {
-        Self::from_entropy(&OsEntropy)
+        Self::from_entropy(&OsEntropySource)
     }
 
     /// Create a nonce from a raw `u128` value.

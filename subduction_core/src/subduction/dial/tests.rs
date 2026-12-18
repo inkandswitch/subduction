@@ -21,7 +21,8 @@ use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use subduction_crypto::{
-    entropy::DeterministicEntropy, signer::memory::MemorySigner, verified_author::VerifiedAuthor,
+    entropy::DeterministicEntropySource, signer::memory::MemorySigner,
+    verified_author::VerifiedAuthor,
 };
 use testresult::TestResult;
 
@@ -713,7 +714,7 @@ type SeededEffects = Config<
     TokioTimeout,
     TokioSpawn,
     MemoryMinimizedTreeStore,
-    DeterministicEntropy,
+    DeterministicEntropySource,
 >;
 
 type SeededNode = Arc<
@@ -732,7 +733,7 @@ fn seeded_node(seed: u8) -> SeededNode {
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
         .timer(TokioTimeout)
-        .entropy(DeterministicEntropy::new([seed; 32]))
+        .entropy_source(DeterministicEntropySource::new([seed; 32]))
         .build::<Sendable, ChannelConn>();
     tokio::spawn(listener);
     tokio::spawn(manager);

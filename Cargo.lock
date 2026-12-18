@@ -324,7 +324,6 @@ dependencies = [
  "base58",
  "blake3",
  "console_error_panic_hook",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "js-sys",
  "sedimentree_core",
@@ -1830,11 +1829,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
 dependencies = [
  "cfg-if",
- "js-sys",
  "libc",
  "r-efi 5.3.0",
  "wasip2",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -4698,7 +4695,6 @@ dependencies = [
  "future_form",
  "futures",
  "futures-util",
- "getrandom 0.2.17",
  "nonempty",
  "num-bigint",
  "postcard",
@@ -4740,7 +4736,6 @@ dependencies = [
  "blake3",
  "future_form",
  "futures",
- "getrandom 0.2.17",
  "js-sys",
  "sedimentree_core",
  "subduction_core",
@@ -5199,7 +5194,6 @@ dependencies = [
  "event-listener",
  "future_form",
  "futures",
- "getrandom 0.2.17",
  "metrics",
  "metrics-util",
  "nonempty",
@@ -5427,7 +5421,6 @@ dependencies = [
  "futures",
  "futures-util",
  "getrandom 0.2.17",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "js-sys",
  "keyhive_crypto",

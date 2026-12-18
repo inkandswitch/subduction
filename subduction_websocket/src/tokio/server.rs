@@ -628,7 +628,7 @@ where
         // Perform handshake
         let audience = Audience::known(expected_peer_id);
         let now = TimestampSeconds::now();
-        let nonce = Nonce::random();
+        let nonce = Nonce::from_entropy(self.subduction.entropy_source());
 
         let cancel_token = self.cancellation_token.clone();
         let tasks = self.tasks.clone();
@@ -715,7 +715,7 @@ where
         // Perform handshake with discovery audience
         let audience = Audience::discover(service_name.as_bytes());
         let now = TimestampSeconds::now();
-        let nonce = Nonce::random();
+        let nonce = Nonce::from_entropy(self.subduction.entropy_source());
 
         let cancel_token = self.cancellation_token.clone();
         let tasks = self.tasks.clone();

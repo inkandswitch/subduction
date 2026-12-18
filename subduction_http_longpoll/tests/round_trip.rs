@@ -46,7 +46,7 @@ use subduction_core::{
     timestamp::TimestampSeconds,
     transport::message::MessageTransport,
 };
-use subduction_crypto::signer::memory::MemorySigner;
+use subduction_crypto::{nonce::Nonce, signer::memory::MemorySigner};
 use subduction_http_longpoll::{
     DEFAULT_MAX_BODY_SIZE, SESSION_ID_HEADER, client::HttpLongPollClient,
     http_client::reqwest_client::ReqwestHttpClient, server::LongPollHandler, session::SessionId,
@@ -268,7 +268,12 @@ async fn connected_client(seed: u8, server_addr: SocketAddr) -> TestSubduction {
     let lp_client = HttpLongPollClient::new(&base_url, ReqwestHttpClient::new());
 
     let result = lp_client
-        .connect_discover(&client_signer, SERVICE_NAME, TimestampSeconds::now())
+        .connect_discover(
+            &client_signer,
+            SERVICE_NAME,
+            TimestampSeconds::now(),
+            Nonce::random(),
+        )
         .await
         .expect("client connect");
 
@@ -338,7 +343,12 @@ async fn connected_client_known_peer(
     let lp_client = HttpLongPollClient::new(&base_url, ReqwestHttpClient::new());
 
     let result = lp_client
-        .connect(&client_signer, server_peer_id, TimestampSeconds::now())
+        .connect(
+            &client_signer,
+            server_peer_id,
+            TimestampSeconds::now(),
+            Nonce::random(),
+        )
         .await
         .expect("client connect with known peer");
 
@@ -850,8 +860,12 @@ async fn server_shutdown_rejects_new_connections() -> TestResult {
     let base_url = format!("http://{address}");
     let lp_client = HttpLongPollClient::new(&base_url, ReqwestHttpClient::new());
 
-    let connect_fut =
-        lp_client.connect_discover(&client_signer, SERVICE_NAME, TimestampSeconds::now());
+    let connect_fut = lp_client.connect_discover(
+        &client_signer,
+        SERVICE_NAME,
+        TimestampSeconds::now(),
+        Nonce::random(),
+    );
 
     let result = tokio::time::timeout(Duration::from_secs(3), connect_fut).await;
 
@@ -882,7 +896,12 @@ async fn connect_wrong_known_peer_rejected() -> TestResult {
     let lp_client = HttpLongPollClient::new(&base_url, ReqwestHttpClient::new());
 
     let result = lp_client
-        .connect(&client_signer, wrong_peer_id, TimestampSeconds::now())
+        .connect(
+            &client_signer,
+            wrong_peer_id,
+            TimestampSeconds::now(),
+            Nonce::random(),
+        )
         .await;
 
     assert!(result.is_err(), "connection with wrong peer ID should fail");
@@ -907,6 +926,7 @@ async fn connect_wrong_discovery_service_rejected() -> TestResult {
             &client_signer,
             "wrong-service-name",
             TimestampSeconds::now(),
+            Nonce::random(),
         )
         .await;
 
@@ -949,7 +969,12 @@ async fn send_body_over_the_configured_limit_is_refused_with_413() -> TestResult
     let base_url = format!("http://{}", server.address);
 
     let connected = HttpLongPollClient::new(&base_url, ReqwestHttpClient::new())
-        .connect_discover::<Sendable, _>(&signer(102), SERVICE_NAME, TimestampSeconds::now())
+        .connect_discover::<Sendable, _>(
+            &signer(102),
+            SERVICE_NAME,
+            TimestampSeconds::now(),
+            Nonce::random(),
+        )
         .await?;
     let session = connected.session_id.to_hex();
 

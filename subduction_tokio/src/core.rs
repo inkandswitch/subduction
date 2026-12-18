@@ -1,7 +1,7 @@
 //! Private typed core adapter. No unrestricted core handle escapes the runtime.
 use crate::{
     Error, ErrorKind,
-    connector::SharedSigner,
+    connector::{SharedEntropySource, SharedSigner},
     tasks::{ManagedSpawn, Tasks, Timer},
     transport::ErasedTransport,
 };
@@ -27,19 +27,14 @@ use subduction_core::{
     transport::message::MessageTransport,
     watch::WatchStream,
 };
-use subduction_crypto::entropy::Entropy;
 
 pub(crate) type Connection = Authenticated<MessageTransport<ErasedTransport>, Sendable>;
-type Cfg<S, P, E> = Config<S, P, SharedSigner, Timer, ManagedSpawn, MemoryMinimizedTreeStore, E>;
-type Handler<S, P, E> =
-    SyncHandler<Sendable, Cfg<S, P, E>, MessageTransport<ErasedTransport>, CountLeadingZeroBytes>;
-type Node<S, P, E> = Subduction<
-    'static,
-    Sendable,
-    Cfg<S, P, E>,
-    MessageTransport<ErasedTransport>,
-    Handler<S, P, E>,
->;
+type Cfg<S, P> =
+    Config<S, P, SharedSigner, Timer, ManagedSpawn, MemoryMinimizedTreeStore, SharedEntropySource>;
+type Handler<S, P> =
+    SyncHandler<Sendable, Cfg<S, P>, MessageTransport<ErasedTransport>, CountLeadingZeroBytes>;
+type Node<S, P> =
+    Subduction<'static, Sendable, Cfg<S, P>, MessageTransport<ErasedTransport>, Handler<S, P>>;
 
 /// Existing local-response sync result, not a remote acknowledgement.
 #[derive(Debug, Clone)]
@@ -54,9 +49,6 @@ pub struct PeerSyncReport {
 
 pub(crate) trait Core: Send + Sync {
     fn shutdown(&self);
-    /// Draw from the node's entropy, so the runtime's own random values
-    /// (reconnect jitter) come from the same source as the node's.
-    fn fill_random(&self, buf: &mut [u8]);
     fn load_and_watch(&self, id: SedimentreeId) -> WatchStream;
     fn add(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>>;
     fn remove(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>>;
@@ -76,17 +68,15 @@ pub(crate) trait Core: Send + Sync {
         timeout: CallTimeout,
     ) -> BoxFuture<'_, Result<PeerSyncReport, Error>>;
 }
-struct TypedCore<S, P, E>(Arc<Node<S, P, E>>)
+struct TypedCore<S, P>(Arc<Node<S, P>>)
 where
-    E: Entropy + Send + Sync + 'static,
     S: Storage<Sendable> + Send + Sync + std::fmt::Debug + 'static,
     S::Error: Send + Sync + 'static,
     P: ConnectionPolicy<Sendable> + StoragePolicy<Sendable> + Send + Sync + 'static,
     P::FetchDisallowed: Send + Sync + 'static,
     P::PutDisallowed: Send + Sync + 'static;
-impl<S, P, E> Core for TypedCore<S, P, E>
+impl<S, P> Core for TypedCore<S, P>
 where
-    E: Entropy + Send + Sync + 'static,
     S: Storage<Sendable> + Send + Sync + std::fmt::Debug + 'static,
     S::Error: Send + Sync + 'static,
     P: ConnectionPolicy<Sendable> + StoragePolicy<Sendable> + Send + Sync + 'static,
@@ -96,9 +86,6 @@ where
 {
     fn shutdown(&self) {
         self.0.shutdown();
-    }
-    fn fill_random(&self, buf: &mut [u8]) {
-        self.0.entropy().fill(buf);
     }
     fn load_and_watch(&self, id: SedimentreeId) -> WatchStream {
         self.0.load_and_watch(id)
@@ -165,17 +152,16 @@ where
     }
 }
 
-pub(crate) fn build<S, P, E>(
+pub(crate) fn build<S, P>(
     storage: S,
     policy: P,
     signer: SharedSigner,
-    entropy: E,
+    entropy: SharedEntropySource,
     tasks: &Tasks,
     stop: tokio_util::sync::CancellationToken,
     timeout: Duration,
 ) -> Arc<dyn Core>
 where
-    E: Entropy + Send + Sync + 'static,
     S: Storage<Sendable> + Send + Sync + std::fmt::Debug + 'static,
     S::Error: Send + Sync + 'static,
     P: ConnectionPolicy<Sendable> + StoragePolicy<Sendable> + Send + Sync + 'static,
@@ -189,7 +175,7 @@ where
         .spawner(ManagedSpawn(tasks.clone()))
         .timer(Timer)
         .roundtrip_timeout(timeout)
-        .entropy(entropy)
+        .entropy_source(entropy)
         .send_counter(subduction_core::peer::counter::PeerCounter::with_seed(
             subduction_core::peer::counter::wall_clock_seed,
         ))
@@ -218,47 +204,4 @@ where
         }
     });
     Arc::new(TypedCore(node))
-}
-
-#[cfg(test)]
-mod tests {
-    use subduction_core::{policy::open::OpenPolicy, storage::memory::MemoryStorage};
-    use subduction_crypto::{entropy::DeterministicEntropy, signer::memory::MemorySigner};
-    use tokio_util::sync::CancellationToken;
-
-    use super::*;
-
-    fn core(seed: u8) -> Arc<dyn Core> {
-        let stop = CancellationToken::new();
-        let tasks = Tasks::new(stop.clone());
-        build(
-            MemoryStorage::default(),
-            OpenPolicy,
-            SharedSigner::new(MemorySigner::from_bytes(&[1; 32])),
-            DeterministicEntropy::new([seed; 32]),
-            &tasks,
-            stop,
-            Duration::from_secs(1),
-        )
-    }
-
-    fn draw(core: &Arc<dyn Core>) -> [u8; 4] {
-        let mut jitter = [0; 4];
-        core.fill_random(&mut jitter);
-        jitter
-    }
-
-    /// Reconnect jitter is drawn through `fill_random`, from the entropy the
-    /// node was built with, so a seeded node backs off on a reproducible
-    /// schedule.
-    #[tokio::test]
-    async fn jitter_draws_from_the_nodes_entropy() {
-        let (a, b, other) = (core(3), core(3), core(4));
-        let drawn = draw(&a);
-        assert_eq!(drawn, draw(&b));
-        assert_ne!(drawn, draw(&other));
-        for core in [a, b, other] {
-            core.shutdown();
-        }
-    }
 }

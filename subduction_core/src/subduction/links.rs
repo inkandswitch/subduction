@@ -550,6 +550,8 @@ impl fmt::Display for LinkId {
 
 #[cfg(test)]
 mod routing_tests {
+    use core::convert::Infallible;
+
     use super::*;
     use crate::connection::{message::SyncResult, test_utils::MockConnection};
 
@@ -573,7 +575,7 @@ mod routing_tests {
             links
                 .begin_admission(&conn, None)
                 .await?
-                .map(|admission| admission.commit::<core::convert::Infallible>(0))
+                .map(|admission| admission.commit::<Infallible>(0))
                 .transpose()
         };
 

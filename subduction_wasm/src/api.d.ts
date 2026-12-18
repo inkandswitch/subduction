@@ -45,7 +45,7 @@ export interface SubductionOptions {
      * that throws, returns a promise, or leaves the array zeroed is rejected
      * with an `InitError`. It must not throw afterwards.
      */
-    entropy?: (bytes: Uint8Array) => void;
+    entropySource?: (bytes: Uint8Array) => void;
 }
 export interface SyncOptions { subscribe?: boolean; timeoutMilliseconds?: number }
 export interface TimeoutOptions { timeoutMilliseconds?: number }

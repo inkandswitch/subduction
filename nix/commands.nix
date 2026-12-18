@@ -738,9 +738,12 @@
 
       echo "===> [3/5] Checking the core crates take no ambient randomness..."
       ${cargo} check --package subduction_crypto --no-default-features
-      for pkg in subduction_crypto subduction_core; do
-        if ${cargo} tree --package "$pkg" --no-default-features --edges normal | ${grep} -q getrandom; then
-          echo "$pkg depends on getrandom without its getrandom feature" >&2
+      for pkg in sedimentree_core subduction_core subduction_crypto; do
+        # Capture first: a failed `cargo tree` must fail the check, not
+        # hand grep an empty input that reads as "no getrandom".
+        tree=$(${cargo} tree --package "$pkg" --no-default-features --edges normal)
+        if ${grep} -q getrandom <<<"$tree"; then
+          echo "$pkg depends on getrandom with its default features off" >&2
           exit 1
         fi
       done

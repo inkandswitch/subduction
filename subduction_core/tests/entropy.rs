@@ -7,52 +7,48 @@
 use std::{sync::Arc, time::Duration};
 
 use future_form::Sendable;
-use sedimentree_core::{crypto::fingerprint::FingerprintSeed, id::SedimentreeId};
+use sedimentree_core::{
+    crypto::fingerprint::FingerprintSeed, depth::CountLeadingZeroBytes, id::SedimentreeId,
+};
 use subduction_core::{
     connection::{
         message::SyncMessage,
         test_utils::{ChannelMockConnection, InstantTimeout, TokioSpawn},
     },
+    effects::config::Config,
+    handler::sync::SyncHandler,
+    minimized_tree_store::memory::MemoryMinimizedTreeStore,
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::builder::SubductionBuilder,
+    subduction::{Subduction, builder::SubductionBuilder},
     timeout::call::CallTimeout,
 };
 use subduction_crypto::{
-    entropy::{DeterministicEntropy, Entropy},
+    entropy::{DeterministicEntropySource, EntropySource},
     signer::memory::MemorySigner,
 };
 use testresult::TestResult;
 
+type Effects = Config<
+    MemoryStorage,
+    OpenPolicy,
+    MemorySigner,
+    InstantTimeout,
+    TokioSpawn,
+    MemoryMinimizedTreeStore,
+    DeterministicEntropySource,
+>;
+
+type Conn = ChannelMockConnection<SyncMessage>;
+
 type Node = Arc<
-    subduction_core::subduction::Subduction<
+    Subduction<
         'static,
         Sendable,
-        subduction_core::effects::config::Config<
-            MemoryStorage,
-            OpenPolicy,
-            MemorySigner,
-            InstantTimeout,
-            TokioSpawn,
-            subduction_core::minimized_tree_store::memory::MemoryMinimizedTreeStore,
-            DeterministicEntropy,
-        >,
-        ChannelMockConnection<SyncMessage>,
-        subduction_core::handler::sync::SyncHandler<
-            Sendable,
-            subduction_core::effects::config::Config<
-                MemoryStorage,
-                OpenPolicy,
-                MemorySigner,
-                InstantTimeout,
-                TokioSpawn,
-                subduction_core::minimized_tree_store::memory::MemoryMinimizedTreeStore,
-                DeterministicEntropy,
-            >,
-            ChannelMockConnection<SyncMessage>,
-            sedimentree_core::depth::CountLeadingZeroBytes,
-        >,
+        Effects,
+        Conn,
+        SyncHandler<Sendable, Effects, Conn, CountLeadingZeroBytes>,
     >,
 >;
 
@@ -62,22 +58,22 @@ fn node(seed: [u8; 32]) -> Node {
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
         .timer(InstantTimeout)
-        .entropy(DeterministicEntropy::new(seed))
+        .entropy_source(DeterministicEntropySource::new(seed))
         .build::<Sendable, ChannelMockConnection<SyncMessage>>();
     tokio::spawn(listener);
     tokio::spawn(manager);
     node
 }
 
-/// `.entropy(…)` replaces the platform default. Building draws from the
+/// `.entropy_source(…)` replaces the platform default. Building draws from the
 /// source (the default tree store's key), so compare nodes rather than a
 /// fresh stream: the same seed gives the same bytes, another seed doesn't.
 #[tokio::test]
 async fn the_builder_threads_the_entropy_it_was_given() {
     let (a, b, other) = (node([3; 32]), node([3; 32]), node([4; 32]));
-    let drawn = a.entropy().bytes::<64>();
-    assert_eq!(drawn, b.entropy().bytes::<64>());
-    assert_ne!(drawn, other.entropy().bytes::<64>());
+    let drawn = a.entropy_source().bytes::<64>();
+    assert_eq!(drawn, b.entropy_source().bytes::<64>());
+    assert_ne!(drawn, other.entropy_source().bytes::<64>());
 }
 
 /// The random parts of the first sync request `node` sends a peer: its

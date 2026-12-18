@@ -50,7 +50,8 @@ impl core::fmt::Debug for ConnectResult {
 ///
 /// Opens a QUIC connection to the given address, negotiates the Subduction
 /// ALPN, opens a bi-directional stream, and runs the Subduction handshake
-/// to mutually authenticate both peers.
+/// to mutually authenticate both peers. `nonce` is the challenge's nonce;
+/// draw it from the caller's entropy source with [`Nonce::from_entropy`].
 ///
 /// An inbound frame longer than `max_frame_size` closes the connection with
 /// code 1009; [`DEFAULT_MAX_FRAME_SIZE`](crate::DEFAULT_MAX_FRAME_SIZE) is the
@@ -70,6 +71,7 @@ impl core::fmt::Debug for ConnectResult {
 /// ```ignore
 /// let result = connect(
 ///     &endpoint, addr, &signer, Audience::known(peer_id),
+///     Nonce::from_entropy(&source),
 ///     subduction_iroh::DEFAULT_MAX_FRAME_SIZE,
 /// ).await?;
 /// tokio::spawn(result.listener_task);
@@ -81,6 +83,7 @@ pub async fn connect<S>(
     addr: EndpointAddr,
     signer: &S,
     audience: Audience,
+    nonce: Nonce,
     max_frame_size: usize,
 ) -> Result<ConnectResult, ConnectError>
 where
@@ -96,7 +99,6 @@ where
     let (send_stream, recv_stream) = quic_conn.open_bi().await?;
 
     let now = TimestampSeconds::now();
-    let nonce = Nonce::random();
     let quic_conn_clone = quic_conn.clone();
 
     let (authenticated, (listener_task, sender_task)) =

@@ -22,7 +22,6 @@ ed25519-dalek = { workspace = true, features = ["zeroize"] }
 event-listener = { workspace = true }
 futures = { workspace = true }
 future_form = { workspace = true }
-getrandom = { workspace = true, optional = true }
 metrics = { workspace = true, optional = true }
 nonempty = { workspace = true }
 sedimentree_core = { workspace = true }
@@ -83,7 +82,7 @@ bolero = ["dep:bolero", "arbitrary", "sedimentree_core/bolero", "subduction_cryp
 conformance = ["arbitrary", "std"]
 # `OsEntropy` as a node's entropy, and the conveniences built on the
 # platform RNG (`MemoryMinimizedTreeStore::new`, `Nonce::random`, …).
-getrandom = ["dep:getrandom", "sedimentree_core/getrandom", "subduction_crypto/getrandom"]
+getrandom = ["subduction_crypto/getrandom"]
 metrics = ["dep:metrics", "std"]
 serde = ["dep:serde", "ed25519-dalek/serde", "subduction_crypto/serde"]
 serde-std = ["serde/std"]

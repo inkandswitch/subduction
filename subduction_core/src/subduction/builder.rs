@@ -25,7 +25,7 @@
 //! | `heads_observer` | [`.heads_observer()`] | [`NoRemoteHeadsObserver`] (discards updates) |
 //! | `nonce_cache` | [`.nonce_cache()`] | [`NonceCache::default()`] |
 //! | `minimized_tree_store` | [`.minimized_tree_store()`] | Unbounded [`MemoryMinimizedTreeStore`], keyed from the node's entropy |
-//! | `entropy` | [`.entropy()`] | The platform's RNG ([`OsEntropy`]), with the `getrandom` feature |
+//! | `entropy` | [`.entropy_source()`] | The platform's RNG ([`OsEntropySource`]), with the `getrandom` feature |
 //!
 //! # Example
 //!
@@ -65,8 +65,8 @@
 //! [`.depth_metric()`]: SubductionBuilder::depth_metric
 //! [`.nonce_cache()`]: SubductionBuilder::nonce_cache
 //! [`.minimized_tree_store()`]: SubductionBuilder::minimized_tree_store
-//! [`.entropy()`]: SubductionBuilder::entropy
-//! [`OsEntropy`]: subduction_crypto::entropy::OsEntropy
+//! [`.entropy_source()`]: SubductionBuilder::entropy_source
+//! [`OsEntropySource`]: subduction_crypto::entropy::OsEntropySource
 //! [`CountLeadingZeroBytes`]: sedimentree_core::depth::CountLeadingZeroBytes
 //! [`NonceCache::default()`]: crate::nonce_cache::NonceCache
 //! [`MemoryMinimizedTreeStore`]: crate::minimized_tree_store::memory::MemoryMinimizedTreeStore
@@ -99,7 +99,7 @@ use crate::{
     timeout::{Timeout, call::DEFAULT_ROUNDTRIP_TIMEOUT},
 };
 use subduction_crypto::{
-    entropy::{Entropy, OsEntropy},
+    entropy::{EntropySource, OsEntropySource},
     signer::Signer,
 };
 
@@ -133,13 +133,13 @@ pub trait TreeStoreSlot {
     type Store;
 
     /// Make the store, keying the default one from `entropy`.
-    fn into_store<E: Entropy>(self, entropy: &E) -> Self::Store;
+    fn into_store<E: EntropySource>(self, entropy: &E) -> Self::Store;
 }
 
 impl TreeStoreSlot for DefaultTreeStore {
     type Store = MemoryMinimizedTreeStore;
 
-    fn into_store<E: Entropy>(self, entropy: &E) -> Self::Store {
+    fn into_store<E: EntropySource>(self, entropy: &E) -> Self::Store {
         MemoryMinimizedTreeStore::from_entropy(entropy)
     }
 }
@@ -147,7 +147,7 @@ impl TreeStoreSlot for DefaultTreeStore {
 impl<T> TreeStoreSlot for Supplied<T> {
     type Store = T;
 
-    fn into_store<E: Entropy>(self, _entropy: &E) -> T {
+    fn into_store<E: EntropySource>(self, _entropy: &E) -> T {
         self.0
     }
 }
@@ -170,7 +170,7 @@ pub struct SubductionBuilder<
     Metric = CountLeadingZeroBytes,
     HeadsObserver = NoRemoteHeadsObserver,
     Trees = DefaultTreeStore,
-    Ent = OsEntropy,
+    Ent = OsEntropySource,
 > {
     signer: Sign,
     spawner: Sp,
@@ -200,7 +200,7 @@ impl
         CountLeadingZeroBytes,
         NoRemoteHeadsObserver,
         DefaultTreeStore,
-        OsEntropy,
+        OsEntropySource,
     >
 {
     /// Create a new builder with all defaults.
@@ -227,7 +227,7 @@ impl
             nonce_cache: None,
             send_counter: None,
             minimized_tree_store: DefaultTreeStore,
-            entropy: OsEntropy,
+            entropy: OsEntropySource,
         }
     }
 }
@@ -241,7 +241,7 @@ impl Default
         CountLeadingZeroBytes,
         NoRemoteHeadsObserver,
         DefaultTreeStore,
-        OsEntropy,
+        OsEntropySource,
     >
 {
     fn default() -> Self {
@@ -621,14 +621,13 @@ impl<Sign, Sp, Store, Timer, Met, HeadsObserver, Trees, Ent>
 
     /// Draw the node's random bytes (handshake nonces, fingerprint seeds,
     /// request ids, hash keys) from `entropy` instead of the platform's RNG
-    /// ([`OsEntropy`]).
+    /// ([`OsEntropySource`]).
     ///
     /// Pass a hardware RNG on a target without a `getrandom` backend, or a
-    /// seeded [`DeterministicEntropy`] to make a test reproducible.
-    ///
-    /// [`DeterministicEntropy`]: subduction_crypto::entropy::DeterministicEntropy
+    /// seeded `DeterministicEntropySource` (`test_utils`) to make a test
+    /// reproducible.
     #[must_use]
-    pub fn entropy<NewEnt: Entropy>(
+    pub fn entropy_source<NewEnt: EntropySource>(
         self,
         entropy: NewEnt,
     ) -> SubductionBuilder<Sign, Sp, Store, Timer, Met, HeadsObserver, Trees, NewEnt> {
@@ -759,7 +758,7 @@ impl<
         Timer: Timeout<Async> + Clone + 'a,
         Sp: Spawn<Async> + Clone + Send + Sync + 'static,
         Trees::Store: MinimizedTreeStore<Async>,
-        Ent: Entropy,
+        Ent: EntropySource,
         'a: 'static,
         Metric: Clone,
         SyncHandler<
@@ -915,7 +914,7 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees: TreeStoreSlot, 
         Timer: Timeout<Async> + Clone + 'a,
         Sp: Spawn<Async> + Clone + Send + Sync + 'static,
         Trees::Store: MinimizedTreeStore<Async>,
-        Ent: Entropy,
+        Ent: EntropySource,
         'a: 'static,
         Hdl: Handler<Async, Conn> + RemoteHeadsNotifier<Async>,
         Hdl::Message: From<SyncMessage>,
@@ -1044,7 +1043,7 @@ impl<
         Timer: Timeout<Async> + Clone + 'a,
         Sp: Spawn<Async> + Clone + Send + Sync + 'static,
         Trees::Store: MinimizedTreeStore<Async>,
-        Ent: Entropy,
+        Ent: EntropySource,
         'a: 'static,
         Hdl: Handler<Async, Conn> + RemoteHeadsNotifier<Async>,
         Hdl::Message: From<SyncMessage>,
@@ -1128,7 +1127,7 @@ mod tests {
     use alloc::sync::Arc;
 
     use future_form::Sendable;
-    use subduction_crypto::{entropy::DeterministicEntropy, signer::memory::MemorySigner};
+    use subduction_crypto::{entropy::DeterministicEntropySource, signer::memory::MemorySigner};
 
     use super::SubductionBuilder;
     use crate::{
@@ -1144,7 +1143,7 @@ mod tests {
             .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
             .spawner(TokioSpawn)
             .timer(InstantTimeout)
-            .entropy(DeterministicEntropy::new([seed; 32]))
+            .entropy_source(DeterministicEntropySource::new([seed; 32]))
             .build::<Sendable, ChannelConn>();
         node.minimized_tree_store.sip_keys()
     }

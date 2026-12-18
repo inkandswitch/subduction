@@ -31,6 +31,8 @@ use subduction_tokio::{
 };
 use tokio::time::timeout;
 
+#[path = "lifecycle/entropy.rs"]
+mod entropy;
 #[path = "lifecycle/failures.rs"]
 mod failures;
 #[path = "lifecycle/registration.rs"]

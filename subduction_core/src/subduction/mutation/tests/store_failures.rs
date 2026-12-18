@@ -45,10 +45,19 @@ struct Switches {
 /// A failed `merge` or `remove` poisons the store and bumps the generation:
 /// lookups miss until a populate against the new generation replaces the
 /// stale tree, and populates from before the failure are stale.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct FlakyStore {
     inner: Cache,
     switches: Arc<Switches>,
+}
+
+impl Default for FlakyStore {
+    fn default() -> Self {
+        Self {
+            inner: Cache::new(),
+            switches: Arc::default(),
+        }
+    }
 }
 
 impl FlakyStore {

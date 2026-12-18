@@ -134,7 +134,7 @@ use sedimentree_core::{
 };
 use spawn_guard::AbortOnDrop;
 use subduction_crypto::{
-    entropy::Entropy, signed::Signed, signer::Signer, verified_author::VerifiedAuthor,
+    entropy::EntropySource, signed::Signed, signer::Signer, verified_author::VerifiedAuthor,
     verified_meta::VerifiedMeta,
 };
 
@@ -212,7 +212,7 @@ pub struct Subduction<
 
     /// Source of every random value the node draws: handshake nonces,
     /// fingerprint seeds, request ids, and hash keys.
-    entropy: E::Entropy,
+    entropy: E::EntropySource,
 
     _phantom: core::marker::PhantomData<&'a Async>,
 }
@@ -234,7 +234,7 @@ impl<
     Timer: Timeout<Async> + Clone + 'static,
     Sp: Spawn<Async> + Clone + Send + Sync + 'static,
     Trees: MinimizedTreeStore<Async>,
-    Ent: Entropy,
+    Ent: EntropySource,
     Conn: Connection<Async, Hdl::Message> + PartialEq + 'a,
     Hdl: Handler<Async, Conn> + RemoteHeadsNotifier<Async>,
     Metric: DepthMetric,
@@ -300,7 +300,7 @@ where
     ///     DEFAULT_ROUNDTRIP_TIMEOUT,
     ///     depth_metric,
     ///     spawner,
-    ///     OsEntropy,
+    ///     OsEntropySource,
     /// );
     /// ```
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -382,7 +382,7 @@ where
         default_roundtrip_timeout: Duration,
         depth_metric: Metric,
         spawner: E::Spawner,
-        entropy: E::Entropy,
+        entropy: E::EntropySource,
     ) -> (Arc<Self>, ListenerFuture<'a, Async>, ManagerFuture<Async>)
     where
         Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
@@ -466,7 +466,7 @@ where
 
     /// The node's source of random bytes.
     #[must_use]
-    pub const fn entropy(&self) -> &E::Entropy {
+    pub const fn entropy_source(&self) -> &E::EntropySource {
         &self.entropy
     }
 
@@ -3331,7 +3331,7 @@ mod tests {
         id::SedimentreeId,
         loose_commit::{LooseCommit, id::CommitId},
     };
-    use subduction_crypto::{entropy::OsEntropy, signer::memory::MemorySigner};
+    use subduction_crypto::{entropy::OsEntropySource, signer::memory::MemorySigner};
     use testresult::TestResult;
 
     type ReconstructionHandler = SyncHandler<
@@ -3589,7 +3589,7 @@ mod tests {
             Duration::from_secs(30),
             CountLeadingZeroBytes,
             TokioSpawn,
-            OsEntropy,
+            OsEntropySource,
         );
 
         let id = SedimentreeId::new([0x5A; 32]);

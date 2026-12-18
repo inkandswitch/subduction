@@ -13,7 +13,7 @@ use std::{
 use subduction_core::{
     authenticated::Authenticated, handshake::audience::Audience, transport::Transport,
 };
-use subduction_crypto::signer::Signer;
+use subduction_crypto::{entropy::EntropySource, signer::Signer};
 use tokio::{sync::watch, time::Instant};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -84,10 +84,44 @@ impl Signer<Sendable> for SharedSigner {
     }
 }
 
-/// The node's signing capability and immutable identity expectation for an attempt.
+/// The node's entropy source, shared by its core, its reconnect loop and its
+/// connectors, so every random value the node uses comes from one source.
+#[derive(Clone)]
+pub struct SharedEntropySource(Arc<dyn Fill + Send + Sync>);
+impl SharedEntropySource {
+    pub(crate) fn new<E: EntropySource + Send + Sync + 'static>(entropy: E) -> Self {
+        Self(Arc::new(entropy))
+    }
+}
+impl fmt::Debug for SharedEntropySource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedEntropySource")
+            .finish_non_exhaustive()
+    }
+}
+impl EntropySource for SharedEntropySource {
+    fn fill(&self, buf: &mut [u8]) {
+        self.0.fill(buf);
+    }
+}
+
+/// [`EntropySource`] as a trait object: its `bytes::<N>` is generic, so `dyn
+/// EntropySource` isn't possible.
+trait Fill {
+    fn fill(&self, buf: &mut [u8]);
+}
+impl<E: EntropySource> Fill for E {
+    fn fill(&self, buf: &mut [u8]) {
+        EntropySource::fill(self, buf);
+    }
+}
+
+/// The node's signing capability, entropy source, and immutable identity
+/// expectation for an attempt.
 #[derive(Debug, Clone)]
 pub struct AuthenticationContext {
     pub(crate) signer: SharedSigner,
+    pub(crate) entropy: SharedEntropySource,
     pub(crate) audience: Audience,
 }
 impl AuthenticationContext {
@@ -95,6 +129,12 @@ impl AuthenticationContext {
     #[must_use]
     pub const fn signer(&self) -> &SharedSigner {
         &self.signer
+    }
+    /// The node's entropy source. Draw the handshake nonce from it, such as
+    /// with `Nonce::from_entropy(authentication.entropy_source())`.
+    #[must_use]
+    pub const fn entropy_source(&self) -> &SharedEntropySource {
+        &self.entropy
     }
     /// Expected audience. The runtime also checks the authenticated result.
     #[must_use]

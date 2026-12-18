@@ -8,9 +8,9 @@ use sedimentree_core::{
     id::SedimentreeId,
     sedimentree::{Sedimentree, minimized::MinimizedSedimentree},
 };
-use subduction_crypto::entropy::Entropy;
+use subduction_crypto::entropy::EntropySource;
 #[cfg(feature = "getrandom")]
-use subduction_crypto::entropy::OsEntropy;
+use subduction_crypto::entropy::OsEntropySource;
 
 use super::{Lookup, MinimizedTreeStore, Populate};
 use crate::collections::bounded_sharded_map::{BoundedShardedMap, Checkout};
@@ -42,9 +42,13 @@ impl<const SHARDS: usize> MemoryMinimizedTreeStore<SHARDS> {
     ///
     /// Panics if the platform's random number generator is unavailable.
     #[cfg(feature = "getrandom")]
+    #[allow(
+        clippy::new_without_default,
+        reason = "Default would read the platform RNG implicitly"
+    )]
     #[must_use]
     pub fn new() -> Self {
-        Self::from_entropy(&OsEntropy)
+        Self::from_entropy(&OsEntropySource)
     }
 
     /// An empty store holding about `max_trees` trees, evicting the
@@ -59,12 +63,12 @@ impl<const SHARDS: usize> MemoryMinimizedTreeStore<SHARDS> {
     #[cfg(feature = "getrandom")]
     #[must_use]
     pub fn with_capacity(max_trees: usize) -> Self {
-        Self::from_map(BoundedShardedMap::from_entropy(&OsEntropy).with_capacity(max_trees))
+        Self::from_map(BoundedShardedMap::from_entropy(&OsEntropySource).with_capacity(max_trees))
     }
 
     /// An empty, unbounded store whose shard key comes from `entropy`.
     #[must_use]
-    pub fn from_entropy<E: Entropy>(entropy: &E) -> Self {
+    pub fn from_entropy<E: EntropySource>(entropy: &E) -> Self {
         Self::from_map(BoundedShardedMap::from_entropy(entropy))
     }
 
@@ -124,13 +128,6 @@ impl<const SHARDS: usize> Clone for MemoryMinimizedTreeStore<SHARDS> {
         Self {
             trees: self.trees.clone(),
         }
-    }
-}
-
-#[cfg(feature = "getrandom")]
-impl<const SHARDS: usize> Default for MemoryMinimizedTreeStore<SHARDS> {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

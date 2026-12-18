@@ -7,7 +7,7 @@
 
 use crate::{
     clock::JsClock,
-    entropy::WasmEntropy,
+    entropy::WasmEntropySource,
     error::{
         WasmAddConnectionError, WasmConnectError, WasmDisconnectionError, WasmHandshakeError,
         WasmInitError, WasmIoError, WasmLongPollConnectError,
@@ -70,7 +70,7 @@ use subduction_core::{
     timestamp::TimestampSeconds,
     transport::message::MessageTransport,
 };
-use subduction_crypto::{entropy::Entropy, nonce::Nonce, signed::Signed};
+use subduction_crypto::{entropy::EntropySource, nonce::Nonce, signed::Signed};
 use subduction_ephemeral::{
     config::EphemeralConfig,
     handler::EphemeralHandler,
@@ -98,7 +98,7 @@ pub type PeerSyncResult = PeerSyncEntry<NodeConnection, Local, JsTransportError>
 pub type PeerSyncResults = PerPeerSync<NodeConnection, Local, JsTransportError>;
 /// The effects every Wasm node is built from.
 pub(crate) type WasmEffects =
-    Config<JsStorage, JsPolicy, JsSigner, JsTimeout, WasmSpawn, WasmTreeStore, WasmEntropy>;
+    Config<JsStorage, JsPolicy, JsSigner, JsTimeout, WasmSpawn, WasmTreeStore, WasmEntropySource>;
 /// Where a Wasm node keeps its minimized trees.
 pub(crate) type WasmTreeStore = MemoryMinimizedTreeStore<WASM_SHARD_COUNT>;
 type NodeCore =
@@ -160,7 +160,7 @@ impl Node {
             _ => WASM_DEFAULT_MAX_RESIDENT_TREES,
         };
         let policy = opts.policy().unwrap_or_else(make_open_policy);
-        let entropy = WasmEntropy::from_option(opts.entropy())?;
+        let entropy = WasmEntropySource::from_option(opts.entropy_source())?;
 
         let runtime = Runtime::default();
         let spawner = runtime.spawner();
@@ -310,7 +310,7 @@ impl Node {
                 let socket = WasmWebSocket::open(address).await?;
                 let transport: JsTransport = JsValue::from(socket).unchecked_into();
                 let lease = self.runtime.own(transport.clone());
-                let nonce = Nonce::from_entropy(self.core.entropy());
+                let nonce = Nonce::from_entropy(self.core.entropy_source());
                 let auth = authenticated::setup(transport, self.core.signer(), peer, nonce).await?;
                 let peer = auth.peer_id();
                 self.register_transport(auth, &lease).await?;
@@ -334,7 +334,7 @@ impl Node {
                     transport,
                     self.core.signer(),
                     Some(service.unwrap_or_else(|| address.host())),
-                    Nonce::from_entropy(self.core.entropy()),
+                    Nonce::from_entropy(self.core.entropy_source()),
                 )
                 .await?;
                 let peer = auth.peer_id();
@@ -352,6 +352,7 @@ impl Node {
                     url,
                     self.core.signer(),
                     peer,
+                    Nonce::from_entropy(self.core.entropy_source()),
                     &self.runtime.spawner(),
                 )
                 .await?;
@@ -371,6 +372,7 @@ impl Node {
                     url,
                     self.core.signer(),
                     service,
+                    Nonce::from_entropy(self.core.entropy_source()),
                     &self.runtime.spawner(),
                 )
                 .await?;
@@ -423,7 +425,7 @@ impl Node {
                     transport,
                     self.core.signer(),
                     Some(service),
-                    Nonce::from_entropy(self.core.entropy()),
+                    Nonce::from_entropy(self.core.entropy_source()),
                 )
                 .await?;
                 let peer = auth.peer_id();
@@ -470,7 +472,7 @@ impl Node {
                         ta,
                         a.core.signer(),
                         Some(DEFAULT_LOCAL_SERVICE_NAME.into()),
-                        Nonce::from_entropy(a.core.entropy()),
+                        Nonce::from_entropy(a.core.entropy_source()),
                     ),
                     authenticated::accept_discover(
                         tb,
@@ -663,7 +665,7 @@ impl Node {
             .run_value(async {
                 let ep = EphemeralPayload {
                     id: *topic,
-                    nonce: u64::from_le_bytes(self.core.entropy().bytes()),
+                    nonce: u64::from_le_bytes(self.core.entropy_source().bytes()),
                     timestamp: TimestampSeconds::new((js_sys::Date::now() / 1000.0) as u64),
                     payload: payload.to_vec(),
                 };
@@ -826,6 +828,6 @@ extern "C" {
     fn on_keyhive_outcome(this: &JsSubductionOptions) -> Option<js_sys::Function>;
     #[wasm_bindgen(method, getter, js_name = defaultTimeoutMilliseconds)]
     fn default_timeout_milliseconds(this: &JsSubductionOptions) -> Option<u32>;
-    #[wasm_bindgen(method, getter)]
-    fn entropy(this: &JsSubductionOptions) -> Option<js_sys::Function>;
+    #[wasm_bindgen(method, getter, js_name = entropySource)]
+    fn entropy_source(this: &JsSubductionOptions) -> Option<js_sys::Function>;
 }
