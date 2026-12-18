@@ -48,12 +48,12 @@ use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
 
 use async_channel::{Receiver, Sender};
 use async_tungstenite::tokio::{accept_async, client_async, connect_async_with_config};
-use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 #[cfg(feature = "pprof-profile")]
 use criterion_pprof::criterion::{Output, PProfProfiler};
 use future_form::{FutureForm, Sendable};
 use futures_util::StreamExt;
-use rand::{rngs::StdRng, RngExt, SeedableRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use sedimentree_core::{
     blob::Blob, depth::CountLeadingZeroBytes, id::SedimentreeId, loose_commit::id::CommitId,
 };
@@ -62,22 +62,22 @@ use subduction_core::{
     connection::message::SyncMessage,
     effects::config::Config,
     handler::sync::SyncHandler,
-    handshake::{self, audience::Audience, Handshake},
+    handshake::{self, Handshake, audience::Audience},
     nonce_cache::NonceCache,
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{batch::AddOptions, builder::SubductionBuilder, Subduction},
+    subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
     test_utils::commit_record,
     timeout::call::CallTimeout,
     timestamp::TimestampSeconds,
 };
 use subduction_crypto::{nonce::Nonce, signer::memory::MemorySigner};
 use subduction_websocket::{
-    tokio::{
-        client::TokioWebSocketClient, server::TokioWebSocketServer, TimeoutTokio, TrackedTokioSpawn,
-    },
     DEFAULT_MAX_MESSAGE_SIZE,
+    tokio::{
+        TimeoutTokio, TrackedTokioSpawn, client::TokioWebSocketClient, server::TokioWebSocketServer,
+    },
 };
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};

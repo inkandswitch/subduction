@@ -81,8 +81,7 @@ async fn opening_a_second_watch_recovers_the_first_without_a_connection() {
 
     a.add(
         id,
-        commit_record(id, edit, BTreeSet::new(), Blob::new(vec![2]))
-            .expect("valid record fixture"),
+        commit_record(id, edit, BTreeSet::new(), Blob::new(vec![2])).expect("valid record fixture"),
         AddOptions::default(),
     )
     .await

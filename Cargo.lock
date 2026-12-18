@@ -5414,7 +5414,7 @@ dependencies = [
 
 [[package]]
 name = "subduction_wasm"
-version = "0.28.0"
+version = "0.29.0-automerge-repo-niceties.3"
 dependencies = [
  "async-channel",
  "async-lock",
