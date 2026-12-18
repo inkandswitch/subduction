@@ -664,6 +664,14 @@ where
                 Ok(peer) => {
                     // Later attempts must reach the identity discovery first found.
                     self.audience = Audience::known(peer);
+                    if let Some(node) = self.node.upgrade() {
+                        let _ = select(
+                            pin!(node.onboard(peer)),
+                            pin!(self.session.wait_until(|s| s.stopping || s.lost)),
+                        )
+                        .await;
+                    }
+
                     self.session.wait_until(|s| s.stopping || s.lost).await;
                     Failure::transient("connection lost")
                 }

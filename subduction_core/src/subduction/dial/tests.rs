@@ -1,11 +1,18 @@
 use super::*;
 use crate::{
-    connection::test_utils::{ChannelClosed, ChannelTransport, TokioTimeout},
+    authenticated::Authenticated,
+    connection::test_utils::{ChannelClosed, ChannelTransport, TokioSpawn, TokioTimeout},
+    handler::sync::SyncHandler,
     nonce_cache::NonceCache,
-    test_utils::{ChannelConn, TestNode, make_peer_id, spawn_node},
+    policy::open::OpenPolicy,
+    remote_heads::RemoteHeads,
+    storage::memory::MemoryStorage,
+    subduction::builder::SubductionBuilder,
+    test_utils::{ChannelConn, TestEffects, TestNode, make_peer_id, make_signer, spawn_node},
     timestamp::TimestampSeconds,
 };
 use futures::future::BoxFuture;
+use sedimentree_core::{depth::CountLeadingZeroBytes, id::SedimentreeId};
 use std::cell::OnceCell;
 use testresult::TestResult;
 
@@ -356,5 +363,77 @@ async fn non_retryable_open_error_closes_a_retrying_dial() -> TestResult {
     let closed = state(&dial, DialState::Closed).await?;
     assert_eq!(closed.last_failure.as_deref(), Some("refused for good"));
     assert_eq!(local.pending_dial_windows(), 0);
+    Ok(())
+}
+
+type Inner = SyncHandler<Sendable, TestEffects<TokioTimeout>, ChannelConn, CountLeadingZeroBytes>;
+
+const ONBOARDING: Duration = Duration::from_secs(60);
+
+/// Delegates to the sync handler, but onboarding outlasts the attempt timeout.
+struct SlowReady(Arc<Inner>);
+
+impl Handler<Sendable, ChannelConn> for SlowReady {
+    type Message = SyncMessage;
+    type HandlerError = <Inner as Handler<Sendable, ChannelConn>>::HandlerError;
+
+    fn handle<'a>(
+        &'a self,
+        conn: &'a Authenticated<ChannelConn, Sendable>,
+        message: Self::Message,
+    ) -> BoxFuture<'a, Result<(), Self::HandlerError>> {
+        self.0.handle(conn, message)
+    }
+
+    fn on_peer_connect(&self, peer: PeerId) -> BoxFuture<'_, ()> {
+        self.0.on_peer_connect(peer)
+    }
+
+    fn on_connection_ready(&self, _peer: PeerId) -> Option<BoxFuture<'_, ()>> {
+        Some(Box::pin(tokio::time::sleep(ONBOARDING)))
+    }
+
+    fn on_peer_disconnect(&self, peer: PeerId) -> BoxFuture<'_, ()> {
+        self.0.on_peer_disconnect(peer)
+    }
+}
+
+impl RemoteHeadsNotifier<Sendable> for SlowReady {
+    fn notify_remote_heads(
+        &self,
+        id: SedimentreeId,
+        peer: PeerId,
+        heads: RemoteHeads,
+    ) -> BoxFuture<'_, ()> {
+        self.0.notify_remote_heads(id, peer, heads)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_onboarding_does_not_roll_back_a_confirmed_dial() -> TestResult {
+    let (local, listener, manager, ()) = SubductionBuilder::new()
+        .signer(make_signer(15))
+        .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
+        .spawner(TokioSpawn)
+        .timer(TokioTimeout)
+        .build_composed::<Sendable, ChannelConn, SlowReady, ()>(|sync| {
+            (Arc::new(SlowReady(sync)), ())
+        });
+    tokio::spawn(listener);
+    tokio::spawn(manager);
+    let (remote, remote_peer) = spawn_node::<ChannelConn, _>(16, TokioTimeout);
+    let (script, open, attempts) = script();
+    let dial = local.dial(script, Audience::known(remote_peer), options())?;
+    provide_wire(&open, &remote, remote_peer, make_peer_id(15), None).await?;
+    attempts.recv().await?;
+    state(&dial, DialState::Connected).await?;
+
+    tokio::time::advance(ONBOARDING + options().attempt_timeout).await;
+    tokio::task::yield_now().await;
+    assert_eq!(dial.status().state, DialState::Connected);
+    assert_eq!(local.links.view().routes(&[remote_peer]).await.len(), 1);
+    assert!(attempts.is_empty(), "no redial after onboarding");
+    local.shutdown();
+    dial.close().await;
     Ok(())
 }

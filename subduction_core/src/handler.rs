@@ -140,6 +140,8 @@ pub trait Handler<Async: FutureForm, Conn: Clone> {
 
     /// Optional onboarding after the reader has been handed to the manager.
     /// Unlike `on_peer_connect`, work here may require a responsive peer.
+    /// A dial reports `Connected` before this runs, and the attempt timeout
+    /// does not cover it.
     fn on_connection_ready(&self, _peer: PeerId) -> Option<Async::Future<'_, ()>> {
         None
     }

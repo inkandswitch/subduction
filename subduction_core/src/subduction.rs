@@ -690,6 +690,7 @@ where
             return Err(error);
         }
 
+        self.onboard(entry.connection().peer_id()).await;
         Ok(true)
     }
 
@@ -748,11 +749,15 @@ where
             return Err(AddConnectionError::SendToClosedChannel);
         }
 
-        if let Some(ready) = self.handler.on_connection_ready(peer_id) {
+        Ok(())
+    }
+
+    // Separate from `handoff` so a dial can confirm its link before onboarding,
+    // which may wait on the peer, and keep it outside the attempt timeout.
+    async fn onboard(&self, peer: PeerId) {
+        if let Some(ready) = self.handler.on_connection_ready(peer) {
             ready.await;
         }
-
-        Ok(())
     }
 
     // A stale rollback must not disconnect an equal transport's replacement.

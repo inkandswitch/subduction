@@ -27,7 +27,7 @@ let handle = node.dial(dialer, audience, DialOptions {
 
 ## Attempts and links
 
-The supervisor runs one attempt at a time. `attempt_timeout` covers opening the wire, authenticating the peer, and handing the registered link to the connection manager. Discovery pins the first successfully registered identity for all later attempts, so a different key behind the same service is an identity mismatch.
+The supervisor runs one attempt at a time. `attempt_timeout` covers opening the wire, authenticating the peer, and handing the registered link to the connection manager. Onboarding (`Handler::on_connection_ready`) runs after the dial is confirmed `Connected` and outside that timeout, so a slow peer cannot roll back a healthy link; losing or closing the link cancels it. Discovery pins the first successfully registered identity for all later attempts, so a different key behind the same service is an identity mismatch.
 
 Each registration gets a fresh `LinkId`, reader, and request multiplexer in the [link registry](../subduction_core/src/subduction/links.rs). Registration order determines route preference. Responses and loss notifications carry the link ID, so a late reader cannot deliver a response to a replacement link or tear it down. Inbound and one-shot links use the same registry but have no dial to retry them.
 
