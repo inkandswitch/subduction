@@ -33,6 +33,19 @@ impl SedimentreeId {
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
+    
+    /// Generates a random [`SedimentreeId`].
+    /// 
+    /// # Panics
+    ///
+    /// Panics if the OS random number generator is unavailable.
+    #[cfg(feature = "getrandom")]
+    #[must_use]
+    pub fn random() -> Self {
+        let mut id = [0u8; 32];
+        getrandom::fill(&mut id).expect("OS RNG unavailable");
+        Self(id)
+    }
 }
 
 /// An error indicating that a [`SedimentreeId`] could not be parsed from a string.
