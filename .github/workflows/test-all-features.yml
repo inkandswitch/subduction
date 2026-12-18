@@ -43,6 +43,16 @@ jobs:
     - name: Check no_std compatibility (subduction_core)
       run: cargo check --package subduction_core --no-default-features
 
+    - name: Check the core crates take no ambient randomness
+      run: |
+        cargo check --package subduction_crypto --no-default-features
+        for pkg in subduction_crypto subduction_core; do
+          if cargo tree --package "$pkg" --no-default-features --edges normal | grep -q getrandom; then
+            echo "$pkg depends on getrandom without its getrandom feature" >&2
+            exit 1
+          fi
+        done
+
     - name: Check wasm32 target (subduction_wasm)
       run: cargo check --package subduction_wasm --target wasm32-unknown-unknown
 
