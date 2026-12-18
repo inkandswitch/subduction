@@ -31,8 +31,11 @@ use subduction_core::{
     handler::sync::SyncHandler,
     policy::open::OpenPolicy,
     storage::traits::Storage,
-    subduction::{Subduction, builder::SubductionBuilder},
-    test_utils::probe_storage::{ProbeError, ProbeStorage},
+    subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
+    test_utils::{
+        commit_record, fragment_record,
+        probe_storage::{ProbeError, ProbeStorage},
+    },
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use testresult::TestResult;
@@ -100,7 +103,7 @@ enum Item {
 /// Store `items` in a shuffled order on a fresh node, then read the heads
 /// back three ways: resident, cold from a second node, and through
 /// `get_all_heads` on a third.
-async fn store_and_read(items: &[Item], seed: u64) -> [Option<BTreeSet<CommitId>>; 3] {
+async fn store_and_read(items: &[Item], seed: u64) -> TestResult<[Option<BTreeSet<CommitId>>; 3]> {
     let storage = ProbeStorage::default();
     let writer = node_over(storage.clone());
 
@@ -110,33 +113,38 @@ async fn store_and_read(items: &[Item], seed: u64) -> [Option<BTreeSet<CommitId>
         match item {
             Item::Commit { head, parents } => {
                 writer
-                    .store_commit(TREE, *head, parents.clone(), blob(n))
-                    .await
-                    .expect("store commit");
+                    .add(
+                        TREE,
+                        commit_record(TREE, *head, parents.clone(), blob(n))?,
+                        AddOptions::default(),
+                    )
+                    .await?;
             }
             Item::Fragment {
                 head,
                 boundary,
                 checkpoints,
-            } => writer
-                .store_fragment(TREE, *head, boundary.clone(), checkpoints, blob(n))
-                .await
-                .expect("store fragment"),
+            } => {
+                writer
+                    .add(
+                        TREE,
+                        fragment_record(TREE, *head, boundary.clone(), checkpoints, blob(n))?,
+                        AddOptions::default(),
+                    )
+                    .await?;
+            }
         }
     }
 
-    let warm = writer.get_heads(TREE).await.expect("resident read");
-    let cold = node_over(storage.clone())
-        .get_heads(TREE)
-        .await
-        .expect("cold read");
+    let warm = writer.get_heads(TREE).await?;
+    let cold = node_over(storage.clone()).get_heads(TREE).await?;
     let all = node_over(storage)
         .get_all_heads()
         .await
         .into_iter()
         .find_map(|(id, heads)| (id == TREE).then_some(heads));
 
-    [warm.map(as_set), cold.map(as_set), all.map(as_set)]
+    Ok([warm.map(as_set), cold.map(as_set), all.map(as_set)])
 }
 
 fn assert_all_eq(got: [Option<BTreeSet<CommitId>>; 3], expected: Option<&BTreeSet<CommitId>>) {
@@ -192,7 +200,8 @@ fn prop_loose_dag_heads_are_unreferenced_commits() {
             });
 
             assert_all_eq(
-                rt.block_on(store_and_read(&items, *seed)),
+                rt.block_on(store_and_read(&items, *seed))
+                    .expect("store and read"),
                 expected.as_ref(),
             );
         });
@@ -261,7 +270,8 @@ fn prop_heads_with_fragments_match_sedimentree_heads() {
                 .then(|| as_set(Sedimentree::new(frags, commits).heads(&CountLeadingZeroBytes)));
 
             assert_all_eq(
-                rt.block_on(store_and_read(&items, *seed)),
+                rt.block_on(store_and_read(&items, *seed))
+                    .expect("store and read"),
                 expected.as_ref(),
             );
         });
@@ -284,7 +294,19 @@ async fn unknown_is_none_and_registered_empty_is_some_empty() -> TestResult {
 async fn failed_read_is_returned_and_not_cached() -> TestResult {
     let probe = ProbeStorage::default();
     node_over(probe.clone())
-        .store_commit(TREE, commit_id(0), BTreeSet::new(), blob(0))
+        .add(
+            TREE,
+            (
+                sedimentree_core::loose_commit::LooseCommit::new(
+                    TREE,
+                    commit_id(0),
+                    BTreeSet::new(),
+                    blob(0).meta(),
+                )?,
+                blob(0),
+            ),
+            AddOptions::default(),
+        )
         .await?;
 
     let sd = node_over(probe.clone());
@@ -306,10 +328,18 @@ async fn cold_reads_load_no_blobs() -> TestResult {
     let probe = ProbeStorage::default();
     let writer = node_over(probe.clone());
     writer
-        .store_fragment(TREE, commit_id(0), BTreeSet::new(), &[], blob(0))
+        .add(
+            TREE,
+            fragment_record(TREE, commit_id(0), BTreeSet::new(), &[], blob(0))?,
+            AddOptions::default(),
+        )
         .await?;
     writer
-        .store_commit(TREE, commit_id(1), BTreeSet::from([commit_id(0)]), blob(1))
+        .add(
+            TREE,
+            commit_record(TREE, commit_id(1), BTreeSet::from([commit_id(0)]), blob(1))?,
+            AddOptions::default(),
+        )
         .await?;
 
     let before = probe.blob_loads();

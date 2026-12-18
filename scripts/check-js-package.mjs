@@ -57,7 +57,7 @@ const check = pkg.name === "@automerge/sedimentree" ? `
     const node = new api.Subduction({ signer, storage });
     try {
       const tree = "11".repeat(32), head = "22".repeat(32);
-      await node.storeCommit(tree, { head, parents: [], blob: Uint8Array.of(1) });
+      await node.add(tree, { commits: [{ head, parents: [], blob: Uint8Array.of(1) }] });
       assert.deepEqual(await node.getHeads(tree), [head]);
     } finally { await node.close(); node.free(); }
   }

@@ -10,9 +10,7 @@ use crate::{
 };
 use future_form::Sendable;
 use futures::{FutureExt, future::BoxFuture};
-use sedimentree_core::{
-    blob::Blob, fragment::Fragment, id::SedimentreeId, loose_commit::LooseCommit,
-};
+use sedimentree_core::{blob::Blob, id::SedimentreeId};
 use std::{
     collections::BTreeMap,
     fmt,
@@ -25,6 +23,7 @@ use subduction_core::{
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
     storage::traits::Storage,
+    subduction::batch::{AddOptions, Batch},
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -400,18 +399,23 @@ impl NodeHandle {
     pub fn watch(&self) -> watch::Receiver<NodeStatus> {
         self.inner.status.subscribe()
     }
-    /// Persist a mixed batch locally. Cancellation is not rollback.
+    /// Persist a mixed batch locally. With [`WriteSync::Forward`], also push it
+    /// to existing authorized subscribers; delivery is best effort and not
+    /// awaited. Cancellation is not rollback.
+    ///
+    /// [`WriteSync::Forward`]: subduction_core::subduction::batch::WriteSync::Forward
     ///
     /// # Errors
     /// Returns lifecycle, blob-validation, or storage errors; partial writes may remain.
-    pub async fn store_built_batch(
+    pub async fn add<B: Into<Batch>>(
         &self,
         id: SedimentreeId,
-        commits: Vec<(LooseCommit, Blob)>,
-        fragments: Vec<(Fragment, Blob)>,
+        batch: B,
+        options: AddOptions,
     ) -> Result<(), Error> {
+        let batch = batch.into();
         self.operation(move |core| {
-            Box::pin(async move { core.store(id, commits, fragments).await })
+            Box::pin(async move { core.add_records(id, batch, options).await })
         })
         .await
     }

@@ -67,7 +67,8 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
+    test_utils::commit_record,
     timeout::call::CallTimeout,
     timestamp::TimestampSeconds,
 };
@@ -839,7 +840,14 @@ fn bench_single_commit_sync(c: &mut Criterion) {
                     let head = commit_id_from_rng(&mut rng);
                     let blob = blob_from_seed(&mut rng, 64);
                     client
-                        .add_commit(sed_id, head, BTreeSet::new(), blob)
+                        .add(
+                            sed_id,
+                            commit_record(sed_id, head, BTreeSet::new(), blob)
+                                .expect("valid record fixture"),
+                            subduction_core::subduction::batch::AddOptions {
+                                sync: subduction_core::subduction::batch::WriteSync::Forward,
+                            },
+                        )
                         .await
                         .expect("add commit");
 
@@ -888,7 +896,15 @@ fn bench_batch_sync(c: &mut Criterion) {
                             let head = commit_id_from_rng(&mut rng);
                             let blob = blob_from_seed(&mut rng, 64);
                             client
-                                .add_commit(sed_id, head, BTreeSet::new(), blob)
+                                .add(
+                                    sed_id,
+                                    commit_record(sed_id, head, BTreeSet::new(), blob)
+                                        .expect("valid record fixture"),
+                                    subduction_core::subduction::batch::AddOptions {
+                                        sync:
+                                            subduction_core::subduction::batch::WriteSync::Forward,
+                                    },
+                                )
                                 .await
                                 .expect("add commit");
                         }
@@ -942,7 +958,14 @@ fn bench_large_blob_sync(c: &mut Criterion) {
                         let head = commit_id_from_rng(&mut rng);
                         let blob = blob_from_seed(&mut rng, size);
                         client
-                            .add_commit(sed_id, head, BTreeSet::new(), blob)
+                            .add(
+                                sed_id,
+                                commit_record(sed_id, head, BTreeSet::new(), blob)
+                                    .expect("valid record fixture"),
+                                subduction_core::subduction::batch::AddOptions {
+                                    sync: subduction_core::subduction::batch::WriteSync::Forward,
+                                },
+                            )
                             .await
                             .expect("add commit");
 
@@ -982,7 +1005,20 @@ fn bench_bidirectional_sync(c: &mut Criterion) {
                         let blob = blob_from_seed(&mut rng, 64);
                         server
                             .subduction()
-                            .add_commit(sed_id, head, BTreeSet::new(), blob)
+                            .add(
+                                sed_id,
+                                (
+                                    sedimentree_core::loose_commit::LooseCommit::new(
+                                        sed_id,
+                                        head,
+                                        BTreeSet::new(),
+                                        blob.meta(),
+                                    )
+                                    .expect("valid commit"),
+                                    blob,
+                                ),
+                                AddOptions::default(),
+                            )
                             .await
                             .expect("server add commit");
                     }
@@ -991,7 +1027,14 @@ fn bench_bidirectional_sync(c: &mut Criterion) {
                         let head = commit_id_from_rng(&mut rng);
                         let blob = blob_from_seed(&mut rng, 64);
                         client
-                            .add_commit(sed_id, head, BTreeSet::new(), blob)
+                            .add(
+                                sed_id,
+                                commit_record(sed_id, head, BTreeSet::new(), blob)
+                                    .expect("valid record fixture"),
+                                subduction_core::subduction::batch::AddOptions {
+                                    sync: subduction_core::subduction::batch::WriteSync::Forward,
+                                },
+                            )
                             .await
                             .expect("client add commit");
                     }
@@ -1028,12 +1071,25 @@ fn bench_incremental_sync(c: &mut Criterion) {
                 let blob = blob_from_seed(&mut rng, 64);
                 server
                     .subduction()
-                    .add_commit(sed_id, head, BTreeSet::new(), blob)
+                    .add(
+                        sed_id,
+                        (
+                            sedimentree_core::loose_commit::LooseCommit::new(
+                                sed_id,
+                                head,
+                                BTreeSet::new(),
+                                blob.meta(),
+                            )
+                            .expect("valid commit"),
+                            blob,
+                        ),
+                        AddOptions::default(),
+                    )
                     .await
                     .expect("server add commit");
             }
 
-            // The client has no local trees yet, and add_commit only pushes
+            // The client has no local trees yet, and add only pushes
             // to subscribers. Explicitly request this tree: full_sync would
             // enumerate the empty local store and do nothing.
             assert_sync(
@@ -1055,7 +1111,14 @@ fn bench_incremental_sync(c: &mut Criterion) {
                 let head = commit_id_from_rng(&mut rng);
                 let blob = blob_from_seed(&mut rng, 64);
                 client
-                    .add_commit(sed_id, head, BTreeSet::new(), blob)
+                    .add(
+                        sed_id,
+                        commit_record(sed_id, head, BTreeSet::new(), blob)
+                            .expect("valid record fixture"),
+                        subduction_core::subduction::batch::AddOptions {
+                            sync: subduction_core::subduction::batch::WriteSync::Forward,
+                        },
+                    )
                     .await
                     .expect("add commit");
 
@@ -1102,7 +1165,13 @@ fn bench_concurrent_clients(c: &mut Criterion) {
                                 let head = commit_id_from_rng(&mut rng);
                                 let blob = blob_from_seed(&mut rng, 64);
                                 client
-                                    .add_commit(sed_id, head, BTreeSet::new(), blob)
+                                    .add(
+                                        sed_id,
+                                        commit_record(sed_id, head, BTreeSet::new(), blob).expect("valid record fixture"),
+                                        subduction_core::subduction::batch::AddOptions {
+                                            sync: subduction_core::subduction::batch::WriteSync::Forward,
+                                        },
+                                    )
                                     .await
                                     .expect("add commit");
 
@@ -1173,7 +1242,13 @@ fn bench_concurrent_clients_fs(c: &mut Criterion) {
                                 let head = commit_id_from_rng(&mut rng);
                                 let blob = blob_from_seed(&mut rng, 64);
                                 client
-                                    .add_commit(sed_id, head, BTreeSet::new(), blob)
+                                    .add(
+                                        sed_id,
+                                        commit_record(sed_id, head, BTreeSet::new(), blob).expect("valid record fixture"),
+                                        subduction_core::subduction::batch::AddOptions {
+                                            sync: subduction_core::subduction::batch::WriteSync::Forward,
+                                        },
+                                    )
                                     .await
                                     .expect("add commit");
 

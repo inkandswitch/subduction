@@ -35,8 +35,8 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder, upstream_peers},
-    test_utils::subscribe_request,
+    subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder, upstream_peers},
+    test_utils::{commit_record, subscribe_request},
 };
 use subduction_crypto::{signed::Signed, signer::memory::MemorySigner};
 
@@ -145,9 +145,14 @@ fn prop_ingest_pushes_each_new_head_once() {
                 for h in &present {
                     let (_, blob) = &pool[*h];
                     let head = u8::try_from(*h).expect("pool index fits in u8");
-                    node.store_commit(id, CommitId::new([head; 32]), BTreeSet::new(), blob.clone())
-                        .await
-                        .expect("store");
+                    node.add(
+                        id,
+                        commit_record(id, CommitId::new([head; 32]), BTreeSet::new(), blob.clone())
+                            .expect("valid commit fixture"),
+                        AddOptions::default(),
+                    )
+                    .await
+                    .expect("store");
                 }
 
                 // A subscriber, established over the wire; its outbound side

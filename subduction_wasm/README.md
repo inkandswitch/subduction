@@ -21,7 +21,7 @@ const node = new Subduction({
   storage: createMemoryStorage(),
 });
 try {
-  await node.storeBatch(treeId, {
+  await node.add(treeId, {
     commits: [{ head: commitHash, parents: parentHashes, blob: changeBytes }],
   });
   const results = await node.syncWithAllPeers(treeId, { subscribe: true });
@@ -88,6 +88,16 @@ authenticates. If the service later presents a different key, the dial closes
 with `handshake rejected: InvalidAudience`; close it and dial again to accept
 the new peer. The `rediscoverOnReconnect` option has been removed.
 
+### Local writes
+
+`add(id, { commits, fragments })` accepts raw records or built metadata with blobs and returns after local persistence. An empty batch is a no-op, but any key other than `commits` and `fragments` is rejected, so a record passed without its `{ commits: [record] }` wrapper fails instead of storing nothing.
+
+`{ sync: "forward" }` schedules a best-effort push to existing authorized subscribers. Use an explicit sync to reach other peers or get per-peer results. A forwarded commit whose parent was written `localOnly` reaches subscribers without that parent; they hold two heads until an explicit sync fills the gap.
+
+`commitDepth(head)` identifies fragment boundaries: a depth above zero marks one.
+
+A rejected `add` is not proof that nothing was written. `close()` during a pending write rejects it with `SubductionClosedError` even if the records were already persisted, and a storage backend that is not transactional can persist part of a batch before failing. Adding the same records again is safe.
+
 ### Watching document synchronization
 
 `loadAndWatch(id, { signal })` replays local data, emits `storageChecked`, and
@@ -149,9 +159,12 @@ This is a breaking API change; there is no implicit legacy-wrapper conversion.
 | `WebCryptoSigner.setup()` | `createWebCryptoSigner()` |
 | `new CommitInput(new LooseCommit(...), blob)` | `{ head, parents, blob }` |
 | `new FragmentInput(new Fragment(...), blob)` | `{ head, boundary, checkpoints, blob }` |
-| `storeCommit(id, head, parents, blob)` | `storeCommit(id, { head, parents, blob })` |
-| `storeBuiltBatch(id, commits, fragments)` for ordinary publication | `storeBatch(id, { commits, fragments })` |
-| Precomputed metadata publication | `storeBuiltBatch(id, { commits: [{ metadata, blob }], fragments: [...] })` |
+| `storeCommit(id, head, parents, blob)` | `add(id, { commits: [{ head, parents, blob }] })` |
+| `storeBuiltBatch(id, commits, fragments)` for ordinary publication | `add(id, { commits, fragments })` |
+| Precomputed metadata publication | `add(id, { commits: [{ metadata, blob }], fragments: [...] })` |
+| `addCommit`, `addFragment`, `addBatch`, `addBuiltBatch`, `addCommitsBatch`, `addFragmentsBatch`, `addSedimentree` | `add(id, batch, { sync: "forward" })` pushes to existing subscribers; call `syncWithPeer` / `syncWithAllPeers` to reach other peers or get per-peer results |
+| `storeCommit`, `storeFragment`, `storeBatch`, `storeCommitsBatch`, `storeFragmentsBatch`, `storeSedimentree` | `add(id, batch)` (local only, the default) |
+| `FragmentRequested` returned from `storeCommit` / `addCommit` | `commitDepth(head)`; a depth above zero marks a fragment boundary |
 | Positional sync boolean/timeout | `{ subscribe, timeoutMilliseconds }` options |
 | `PeerResultMap.getResult(peer)` / `.entries()` | `results[peer]` / `Object.entries(results)` |
 | `Depth.value` | Numeric depth |
@@ -175,7 +188,8 @@ still require a valid signature/public key and a nonthrowing valid depth metric;
 this representation change does not make those traits fallible.
 
 The detailed boundary design is in [POJO_API.md](../POJO_API.md). Synchronization,
-authorization, cancellation, and partial-write guarantees are unchanged.
+authorization, and cancellation guarantees are unchanged. A storage backend that
+is not transactional can persist part of a batch before reporting an error.
 
 ## Build package
 

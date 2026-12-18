@@ -45,7 +45,7 @@ The protocol does not implement journaling or write-ahead logging. Durability gu
 A commit and its associated blob must be stored together or not at all. Partial writes should not occur:
 
 ```
-store_commit(commit, blob)
+add(id, (commit, blob), options)
   → Either both stored
   → Or neither stored (on failure)
 ```

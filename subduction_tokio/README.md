@@ -9,6 +9,8 @@ Enable `websocket` for the bundled outbound connector (Rustls). The default
 feature set does not depend on WebSockets.
 
 ```rust,ignore
+// The write vocabulary comes from `subduction_core`, which Tokio users also depend on.
+use subduction_core::subduction::batch::{AddOptions, Batch};
 use subduction_tokio::{ExpectedPeer, ReconnectPolicy, Node};
 use subduction_tokio::websocket::WebSocketConnector;
 
@@ -24,7 +26,9 @@ let connection = handle
     .reconnect(ReconnectPolicy::exponential_backoff())
     .await?;
 
-handle.store_built_batch(tree_id, commits, fragments).await?;
+handle
+    .add(tree_id, Batch::new(commits, fragments), AddOptions::default())
+    .await?;
 let result = handle
     .sync_with_peer(server_id, tree_id, true, subduction_tokio::CallTimeout::Default)
     .await?;

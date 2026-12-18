@@ -22,7 +22,7 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::Subduction,
+    subduction::{Subduction, batch::AddOptions},
     watch::{LoadError, StoredItem, WatchEvent, WatchStream},
 };
 use subduction_crypto::{signed::Signed, signer::memory::MemorySigner};
@@ -41,14 +41,19 @@ fn node() -> Arc<Node> {
     let (node, _listener, _manager) = new_test_subduction();
     node
 }
-async fn store(node: &Node, n: u64, size: usize) {
+async fn store(node: &Arc<Node>, n: u64, size: usize) {
     let mut head = [1; 32];
     head[..8].copy_from_slice(&n.to_le_bytes());
-    node.store_commit(
+    node.add(
         ID,
-        CommitId::new(head),
-        BTreeSet::new(),
-        Blob::new(vec![1; size]),
+        subduction_core::test_utils::commit_record(
+            ID,
+            CommitId::new(head),
+            BTreeSet::new(),
+            Blob::new(vec![1; size]),
+        )
+        .expect("valid record fixture"),
+        AddOptions::default(),
     )
     .await
     .expect("store");

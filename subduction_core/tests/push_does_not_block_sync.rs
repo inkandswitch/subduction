@@ -16,7 +16,8 @@ use std::{collections::BTreeSet, time::Duration};
 use sedimentree_core::id::SedimentreeId;
 use subduction_core::{
     connection::test_utils::TokioTimeout,
-    test_utils::{dial_pausable, make_blob, make_head, spawn_node},
+    subduction::batch::AddOptions,
+    test_utils::{commit_record, dial_pausable, make_blob, make_head, spawn_node},
     timeout::call::CallTimeout,
 };
 use testresult::TestResult;
@@ -46,8 +47,12 @@ async fn wedged_subscriber_does_not_block_relay_sync() -> TestResult {
 
     // X appears upstream. R pulls it as a requester and must push it to A;
     // that push must not hold R's sync round open.
-    b.store_commit(x, make_head(1), BTreeSet::new(), make_blob(1))
-        .await?;
+    b.add(
+        x,
+        commit_record(x, make_head(1), BTreeSet::new(), make_blob(1))?,
+        AddOptions::default(),
+    )
+    .await?;
     let round = tokio::time::timeout(BOUND, r.sync_with_peer(&b_peer, x, true, SYNC_TIMEOUT)).await;
     assert!(
         round.is_ok(),
@@ -76,8 +81,12 @@ async fn wedged_subscriber_does_not_block_sync_with_all_peers() -> TestResult {
     a.sync_with_peer(&r_peer, x, true, SYNC_TIMEOUT).await?;
     r_to_a.pause();
 
-    b.store_commit(x, make_head(1), BTreeSet::new(), make_blob(1))
-        .await?;
+    b.add(
+        x,
+        commit_record(x, make_head(1), BTreeSet::new(), make_blob(1))?,
+        AddOptions::default(),
+    )
+    .await?;
     let round = tokio::time::timeout(BOUND, r.sync_with_all_peers(x, true, SYNC_TIMEOUT)).await;
     assert!(
         round.is_ok(),

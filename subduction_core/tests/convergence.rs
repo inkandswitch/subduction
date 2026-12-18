@@ -26,7 +26,8 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
+    test_utils::{commit_record, fragment_record},
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -116,42 +117,62 @@ async fn multi_round_convergence_with_fragments() -> TestResult {
     // ── Phase 1: initial data (no connection yet, no broadcasts) ──
 
     alice
-        .add_commit(
+        .add(
             sed_id,
-            CommitId::new([1; 32]),
-            BTreeSet::new(),
-            make_blob(1),
+            commit_record(
+                sed_id,
+                CommitId::new([1; 32]),
+                BTreeSet::new(),
+                make_blob(1),
+            )?,
+            AddOptions::default(),
         )
         .await?; // A1
     alice
-        .add_commit(
+        .add(
             sed_id,
-            CommitId::new([2; 32]),
-            BTreeSet::new(),
-            make_blob(2),
+            commit_record(
+                sed_id,
+                CommitId::new([2; 32]),
+                BTreeSet::new(),
+                make_blob(2),
+            )?,
+            AddOptions::default(),
         )
         .await?; // A2
     alice
-        .add_commit(
+        .add(
             sed_id,
-            CommitId::new([3; 32]),
-            BTreeSet::new(),
-            make_blob(3),
+            commit_record(
+                sed_id,
+                CommitId::new([3; 32]),
+                BTreeSet::new(),
+                make_blob(3),
+            )?,
+            AddOptions::default(),
         )
         .await?; // A3
 
-    bob.add_commit(
+    bob.add(
         sed_id,
-        CommitId::new([4; 32]),
-        BTreeSet::new(),
-        make_blob(4),
+        commit_record(
+            sed_id,
+            CommitId::new([4; 32]),
+            BTreeSet::new(),
+            make_blob(4),
+        )?,
+        AddOptions::default(),
     )
     .await?; // B1
-    bob.add_commit(
+    bob.add(
         sed_id,
-        CommitId::new([5; 32]),
-        BTreeSet::new(),
-        make_blob(5),
+        commit_record(
+            sed_id,
+            CommitId::new([5; 32]),
+            BTreeSet::new(),
+            make_blob(5),
+        )?,
+        AddOptions::default(),
     )
     .await?; // B2
 
@@ -192,11 +213,15 @@ async fn multi_round_convergence_with_fragments() -> TestResult {
     // Give a short sleep after each to let the listen loops drain.
 
     alice
-        .add_commit(
+        .add(
             sed_id,
-            CommitId::new([6; 32]),
-            BTreeSet::new(),
-            make_blob(6),
+            commit_record(
+                sed_id,
+                CommitId::new([6; 32]),
+                BTreeSet::new(),
+                make_blob(6),
+            )?,
+            AddOptions::default(),
         )
         .await?; // A4
 
@@ -214,20 +239,28 @@ async fn multi_round_convergence_with_fragments() -> TestResult {
         b
     })]);
     alice
-        .add_fragment(
+        .add(
             sed_id,
-            alice_frag_head,
-            alice_frag_boundary,
-            &[],
-            make_blob(7),
+            fragment_record(
+                sed_id,
+                alice_frag_head,
+                alice_frag_boundary,
+                &[],
+                make_blob(7),
+            )?,
+            AddOptions::default(),
         )
         .await?;
 
-    bob.add_commit(
+    bob.add(
         sed_id,
-        CommitId::new([8; 32]),
-        BTreeSet::new(),
-        make_blob(8),
+        commit_record(
+            sed_id,
+            CommitId::new([8; 32]),
+            BTreeSet::new(),
+            make_blob(8),
+        )?,
+        AddOptions::default(),
     )
     .await?; // B3
 
@@ -243,8 +276,12 @@ async fn multi_round_convergence_with_fragments() -> TestResult {
         b[1] = 0xBB;
         b
     })]);
-    bob.add_fragment(sed_id, bob_frag_head, bob_frag_boundary, &[], make_blob(9))
-        .await?;
+    bob.add(
+        sed_id,
+        fragment_record(sed_id, bob_frag_head, bob_frag_boundary, &[], make_blob(9))?,
+        AddOptions::default(),
+    )
+    .await?;
 
     // Let broadcasts settle before syncing
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -305,18 +342,26 @@ async fn multi_round_convergence_with_fragments() -> TestResult {
     // ── Phase 6: new data breaks convergence (liveness proof) ──
 
     alice
-        .add_commit(
+        .add(
             sed_id,
-            CommitId::new([10; 32]),
-            BTreeSet::new(),
-            make_blob(10),
+            commit_record(
+                sed_id,
+                CommitId::new([10; 32]),
+                BTreeSet::new(),
+                make_blob(10),
+            )?,
+            AddOptions::default(),
         )
         .await?; // A5
-    bob.add_commit(
+    bob.add(
         sed_id,
-        CommitId::new([11; 32]),
-        BTreeSet::new(),
-        make_blob(11),
+        commit_record(
+            sed_id,
+            CommitId::new([11; 32]),
+            BTreeSet::new(),
+            make_blob(11),
+        )?,
+        AddOptions::default(),
     )
     .await?; // B4
 
@@ -463,27 +508,39 @@ async fn sync_with_real_minimize_pruning() -> TestResult {
     // ── Alice adds 3 commits (no connection, no broadcasts) ──
 
     alice
-        .add_commit(
+        .add(
             sed_id,
-            CommitId::new([20; 32]),
-            BTreeSet::new(),
-            make_blob(20),
+            commit_record(
+                sed_id,
+                CommitId::new([20; 32]),
+                BTreeSet::new(),
+                make_blob(20),
+            )?,
+            AddOptions::default(),
         )
         .await?;
     alice
-        .add_commit(
+        .add(
             sed_id,
-            CommitId::new([21; 32]),
-            BTreeSet::new(),
-            make_blob(21),
+            commit_record(
+                sed_id,
+                CommitId::new([21; 32]),
+                BTreeSet::new(),
+                make_blob(21),
+            )?,
+            AddOptions::default(),
         )
         .await?;
     alice
-        .add_commit(
+        .add(
             sed_id,
-            CommitId::new([22; 32]),
-            BTreeSet::new(),
-            make_blob(22),
+            commit_record(
+                sed_id,
+                CommitId::new([22; 32]),
+                BTreeSet::new(),
+                make_blob(22),
+            )?,
+            AddOptions::default(),
         )
         .await?;
 
@@ -505,8 +562,12 @@ async fn sync_with_real_minimize_pruning() -> TestResult {
     // With AlwaysDeep, every commit heads its own range. Minimize prunes
     // d0/d1 via head/checkpoint matching, but must keep excluded boundary d2.
 
-    bob.add_fragment(sed_id, d0, BTreeSet::from([d2]), &[d1], make_blob(23))
-        .await?;
+    bob.add(
+        sed_id,
+        fragment_record(sed_id, d0, BTreeSet::from([d2]), &[d1], make_blob(23))?,
+        AddOptions::default(),
+    )
+    .await?;
 
     // ── Connect and sync ──
 
@@ -613,11 +674,15 @@ async fn full_sync_with_peer_includes_evicted_documents() -> TestResult {
         commit_bytes[..4].copy_from_slice(&n.to_le_bytes());
         commit_bytes[4] = 0x01;
         alice
-            .add_commit(
+            .add(
                 sed_id,
-                CommitId::new(commit_bytes),
-                BTreeSet::new(),
-                make_blob(u8::try_from(n).unwrap_or(0)),
+                commit_record(
+                    sed_id,
+                    CommitId::new(commit_bytes),
+                    BTreeSet::new(),
+                    make_blob(u8::try_from(n).unwrap_or(0)),
+                )?,
+                AddOptions::default(),
             )
             .await?;
         doc_ids.push(sed_id);

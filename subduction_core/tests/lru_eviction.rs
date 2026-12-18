@@ -22,7 +22,8 @@ use subduction_core::{
     minimized_tree_store::memory::MemoryMinimizedTreeStore,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
+    test_utils::commit_record,
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use testresult::TestResult;
@@ -76,8 +77,12 @@ async fn store_one_commit(
     head_seed: u32,
 ) -> TestResult<CommitId> {
     let head_id = commit_id(head_seed);
-    sd.store_commit(id, head_id, BTreeSet::new(), blob(head_seed))
-        .await?;
+    sd.add(
+        id,
+        commit_record(id, head_id, BTreeSet::new(), blob(head_seed))?,
+        AddOptions::default(),
+    )
+    .await?;
     // Ensure the eviction tests fill the cache even though writes no longer do.
     assert!(sd.get_commits(id).await.is_some());
     Ok(head_id)
@@ -209,8 +214,8 @@ async fn sedimentree_ids_complete_across_eviction() -> TestResult {
 /// Writing to a tree *after it has been evicted* must preserve its prior
 /// history: the write path has to hydrate the full tree from storage before
 /// adding, not start from an empty default. Otherwise the resident tree
-/// becomes a partial view (only the latest commit) and `add_commit` would
-/// broadcast wrong heads.
+/// becomes a partial view (only the latest commit) and a forwarded `add`
+/// would push wrong heads.
 ///
 /// This is the regression test for the write-path partial-tree bug.
 #[tokio::test]

@@ -6,6 +6,7 @@ use std::{collections::BTreeSet, time::Duration};
 use subduction_core::{
     peer::id::PeerId,
     storage::memory::MemoryStorage,
+    subduction::batch::{AddOptions, WriteSync},
     watch::{PeerState, PeerSyncState, WatchEvent, WatchStream},
 };
 
@@ -32,11 +33,16 @@ async fn states(stream: &mut WatchStream, expected: &[(PeerId, PeerSyncState)]) 
 async fn seed(node: &Node, n: u64) {
     let mut head = [0; 32];
     head[..8].copy_from_slice(&n.to_le_bytes());
-    node.store_commit(
+    node.add(
         ID,
-        CommitId::new(head),
-        BTreeSet::new(),
-        Blob::new(n.to_le_bytes().to_vec()),
+        subduction_core::test_utils::commit_record(
+            ID,
+            CommitId::new(head),
+            BTreeSet::new(),
+            Blob::new(n.to_le_bytes().to_vec()),
+        )
+        .expect("valid record fixture"),
+        AddOptions::default(),
     )
     .await
     .expect("seed");
@@ -63,11 +69,18 @@ async fn initial_empty_snapshot_then_arrival_empty_check_disconnect_and_reconnec
     assert!(a.get_blobs(ID).await.expect("read").is_none());
 
     // Later pushes supply data but do not restart completed checks.
-    b.add_commit(
+    b.add(
         ID,
-        CommitId::new([7; 32]),
-        BTreeSet::new(),
-        Blob::new(vec![7]),
+        subduction_core::test_utils::commit_record(
+            ID,
+            CommitId::new([7; 32]),
+            BTreeSet::new(),
+            Blob::new(vec![7]),
+        )
+        .expect("valid record fixture"),
+        AddOptions {
+            sync: WriteSync::Forward,
+        },
     )
     .await
     .expect("push");

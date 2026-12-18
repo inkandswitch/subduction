@@ -84,7 +84,8 @@ A _push_ is a `LooseCommit` / `Fragment` message sent on the strength of a
 subscription rather than in reply to a request. Three things trigger one:
 data pushed to us by a peer (`recv_commit` / `recv_fragment`), data returned
 to us in a `BatchSyncResponse` to our own request, and data authored locally
-(`add_commit` / `add_fragment`). All three use one recipient set:
+(`add` with `WriteSync::Forward`; the default `LocalOnly` pushes nothing). All
+three use one recipient set:
 
 > A push for sedimentree _T_ from origin _O_ goes to exactly
 > `(wants(T) ∩ may_fetch(T)) \ {O}`, where `wants(T) = subscriptions[T]` and

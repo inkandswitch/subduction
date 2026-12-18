@@ -28,8 +28,13 @@ use core::time::Duration;
 
 use future_form::Sendable;
 use sedimentree_core::{
-    blob::Blob, crypto::fingerprint::FingerprintSeed, depth::CountLeadingZeroBytes,
-    id::SedimentreeId, loose_commit::id::CommitId, sedimentree::FingerprintSummary,
+    blob::Blob,
+    crypto::fingerprint::FingerprintSeed,
+    depth::CountLeadingZeroBytes,
+    fragment::{Fragment, InvalidFragment},
+    id::SedimentreeId,
+    loose_commit::{InvalidLooseCommit, LooseCommit, id::CommitId},
+    sedimentree::FingerprintSummary,
     test_utils::commit_id_with_depth,
 };
 use subduction_crypto::signer::memory::MemorySigner;
@@ -72,6 +77,38 @@ pub type TestNode<Conn, Timer> = Arc<
         SyncHandler<Sendable, TestEffects<Timer>, Conn, CountLeadingZeroBytes>,
     >,
 >;
+
+/// Construct a loose commit and blob pair for a test write.
+///
+/// # Errors
+/// Returns [`InvalidLooseCommit`] if the parent count exceeds the wire-format
+/// limit.
+pub fn commit_record(
+    id: SedimentreeId,
+    head: CommitId,
+    parents: BTreeSet<CommitId>,
+    blob: Blob,
+) -> Result<(LooseCommit, Blob), InvalidLooseCommit> {
+    Ok((LooseCommit::new(id, head, parents, blob.meta())?, blob))
+}
+
+/// Construct a fragment and blob pair for a test write.
+///
+/// # Errors
+/// Returns [`InvalidFragment`] if the boundary or checkpoint count exceeds a
+/// wire-format limit.
+pub fn fragment_record(
+    id: SedimentreeId,
+    head: CommitId,
+    boundary: BTreeSet<CommitId>,
+    checkpoints: &[CommitId],
+    blob: Blob,
+) -> Result<(Fragment, Blob), InvalidFragment> {
+    Ok((
+        Fragment::new(id, head, boundary, checkpoints, blob.meta())?,
+        blob,
+    ))
+}
 
 /// A deterministic signer for `seed`.
 #[must_use]

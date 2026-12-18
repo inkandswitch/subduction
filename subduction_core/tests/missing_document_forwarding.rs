@@ -17,10 +17,10 @@ use subduction_core::{
     policy::open::OpenPolicy,
     remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
-    subduction::builder::SubductionBuilder,
+    subduction::{batch::AddOptions, builder::SubductionBuilder},
     test_utils::{
-        ChannelConn, MockConn, TestNode, attach_mock, dial, make_blob, make_head, make_signer,
-        spawn_channel_node, spawn_mock_node, subscribe_request, wait_until,
+        ChannelConn, MockConn, TestNode, attach_mock, commit_record, dial, make_blob, make_head,
+        make_signer, spawn_channel_node, spawn_mock_node, subscribe_request, wait_until,
     },
     timeout::call::CallTimeout,
 };
@@ -231,8 +231,12 @@ async fn local_document_and_non_subscribing_requests_do_not_wait() -> TestResult
     let client = attach_mock(&hub, peer, Direction::Accepted).await;
     let up = attach_mock(&hub, PeerId::new([2; 32]), Direction::Dialed).await;
     let id = SedimentreeId::new([12; 32]);
-    hub.store_commit(id, make_head(1), BTreeSet::new(), make_blob(1))
-        .await?;
+    hub.add(
+        id,
+        commit_record(id, make_head(1), BTreeSet::new(), make_blob(1))?,
+        AddOptions::default(),
+    )
+    .await?;
     client.inbound_tx.send(subscribe_request(peer, id)).await?;
     assert_eq!(commit_count(response(&client).await), 1);
     let _unanswered = request(&up).await;
@@ -363,7 +367,11 @@ async fn multi_hop_response_contains_document() -> TestResult {
     dial(&b, bp, &source, sp).await;
     let id = SedimentreeId::new([17; 32]);
     source
-        .store_commit(id, make_head(1), BTreeSet::new(), make_blob(1))
+        .add(
+            id,
+            commit_record(id, make_head(1), BTreeSet::new(), make_blob(1))?,
+            AddOptions::default(),
+        )
         .await?;
     let (success, _, _) = tokio::time::timeout(
         DEADLINE,

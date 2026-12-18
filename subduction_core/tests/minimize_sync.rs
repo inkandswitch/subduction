@@ -26,10 +26,19 @@ use subduction_core::{
     handler::sync::SyncHandler,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{
+        Subduction,
+        batch::{AddOptions, WriteSync},
+        builder::SubductionBuilder,
+    },
+    test_utils::{commit_record, fragment_record},
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use testresult::TestResult;
+
+const FORWARD: AddOptions = AddOptions {
+    sync: WriteSync::Forward,
+};
 
 /// Create a `CommitId` with `n` leading zero bytes.
 ///
@@ -87,10 +96,10 @@ fn make_subduction() -> TestSubduction {
     subduction
 }
 
-/// After `add_fragment`, a deep fragment that dominates a shallower one
+/// After `add`, a deep fragment that dominates a shallower one
 /// should cause the shallow fragment to be pruned from the in-memory tree.
 ///
-/// This tests that `minimize_tree` is called within `add_fragment`.
+/// This tests that `minimize_tree` is called within `add`.
 #[tokio::test]
 async fn add_fragment_prunes_dominated_shallow_fragment() -> TestResult {
     let subduction = make_subduction();
@@ -102,12 +111,16 @@ async fn add_fragment_prunes_dominated_shallow_fragment() -> TestResult {
     let shallow_boundary = digest_with_leading_zeros(1, 100);
 
     subduction
-        .add_fragment(
+        .add(
             sed_id,
-            shallow_head,
-            BTreeSet::from([shallow_boundary]),
-            &[],
-            make_unique_blob(10),
+            fragment_record(
+                sed_id,
+                shallow_head,
+                BTreeSet::from([shallow_boundary]),
+                &[],
+                make_unique_blob(10),
+            )?,
+            FORWARD,
         )
         .await?;
 
@@ -126,12 +139,16 @@ async fn add_fragment_prunes_dominated_shallow_fragment() -> TestResult {
     let deep_boundary = digest_with_leading_zeros(1, 101);
 
     subduction
-        .add_fragment(
+        .add(
             sed_id,
-            deep_head,
-            BTreeSet::from([deep_boundary]),
-            &[shallow_head, shallow_boundary],
-            make_unique_blob(20),
+            fragment_record(
+                sed_id,
+                deep_head,
+                BTreeSet::from([deep_boundary]),
+                &[shallow_head, shallow_boundary],
+                make_unique_blob(20),
+            )?,
+            FORWARD,
         )
         .await?;
 
@@ -159,7 +176,7 @@ async fn add_fragment_prunes_dominated_shallow_fragment() -> TestResult {
     Ok(())
 }
 
-/// After `add_commit`, the in-memory tree should reflect the minimized state.
+/// After `add`, the in-memory tree should reflect the minimized state.
 /// With only loose commits (no fragments), minimize is a no-op —
 /// all commits survive. This test confirms the call doesn't lose data.
 #[tokio::test]
@@ -170,11 +187,15 @@ async fn add_commit_preserves_all_commits_without_fragments() -> TestResult {
 
     for i in 0..5u8 {
         subduction
-            .add_commit(
+            .add(
                 sed_id,
-                CommitId::new([i + 100; 32]),
-                BTreeSet::new(),
-                make_unique_blob(i),
+                commit_record(
+                    sed_id,
+                    CommitId::new([i + 100; 32]),
+                    BTreeSet::new(),
+                    make_unique_blob(i),
+                )?,
+                FORWARD,
             )
             .await?;
     }
@@ -190,7 +211,7 @@ async fn add_commit_preserves_all_commits_without_fragments() -> TestResult {
 }
 
 /// The fingerprint summary computed from the in-memory tree after
-/// `add_fragment` should only include non-dominated fragments.
+/// `add` should only include non-dominated fragments.
 ///
 /// This is the integration-level version of the unit test
 /// `fingerprint_summarize_on_minimized_excludes_dominated_fragments`.
@@ -204,33 +225,43 @@ async fn fingerprint_summary_excludes_dominated_fragments() -> TestResult {
     let shallow_head = digest_with_leading_zeros(2, 1);
     let shallow_boundary = digest_with_leading_zeros(1, 100);
     subduction
-        .add_fragment(
+        .add(
             sed_id,
-            shallow_head,
-            BTreeSet::from([shallow_boundary]),
-            &[],
-            make_unique_blob(10),
+            fragment_record(
+                sed_id,
+                shallow_head,
+                BTreeSet::from([shallow_boundary]),
+                &[],
+                make_unique_blob(10),
+            )?,
+            FORWARD,
         )
         .await?;
 
     let deep_head = digest_with_leading_zeros(3, 2);
     let deep_boundary = digest_with_leading_zeros(1, 101);
     subduction
-        .add_fragment(
+        .add(
             sed_id,
-            deep_head,
-            BTreeSet::from([deep_boundary]),
-            &[shallow_head, shallow_boundary],
-            make_unique_blob(20),
+            fragment_record(
+                sed_id,
+                deep_head,
+                BTreeSet::from([deep_boundary]),
+                &[shallow_head, shallow_boundary],
+                make_unique_blob(20),
+            )?,
+            FORWARD,
         )
         .await?;
 
-    // Get the in-memory tree and compute fingerprint summary
+    // Writes merge only into a resident tree, so read once to hydrate it,
+    // then compute the fingerprint summary from the in-memory tree.
+    subduction.get_heads(sed_id).await?;
     let tree = subduction
         .minimized_tree_store()
         .get_cloned(sed_id)
         .await
-        .expect("sedimentree should exist");
+        .ok_or("sedimentree should exist")?;
 
     let seed = FingerprintSeed::new(42, 99);
     let summary = tree.fingerprint_summarize(&seed);
@@ -264,24 +295,32 @@ async fn independent_fragments_both_survive_minimize() -> TestResult {
     // Fragment 1: depth 2
     let frag1_head = digest_with_leading_zeros(2, 1);
     subduction
-        .add_fragment(
+        .add(
             sed_id,
-            frag1_head,
-            BTreeSet::from([digest_with_leading_zeros(1, 100)]),
-            &[],
-            make_unique_blob(10),
+            fragment_record(
+                sed_id,
+                frag1_head,
+                BTreeSet::from([digest_with_leading_zeros(1, 100)]),
+                &[],
+                make_unique_blob(10),
+            )?,
+            FORWARD,
         )
         .await?;
 
     // Fragment 2: depth 2, different range (no overlap)
     let frag2_head = digest_with_leading_zeros(2, 2);
     subduction
-        .add_fragment(
+        .add(
             sed_id,
-            frag2_head,
-            BTreeSet::from([digest_with_leading_zeros(1, 101)]),
-            &[],
-            make_unique_blob(20),
+            fragment_record(
+                sed_id,
+                frag2_head,
+                BTreeSet::from([digest_with_leading_zeros(1, 101)]),
+                &[],
+                make_unique_blob(20),
+            )?,
+            FORWARD,
         )
         .await?;
 

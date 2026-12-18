@@ -39,7 +39,13 @@ export interface SubductionOptions {
 }
 export interface SyncOptions { subscribe?: boolean; timeoutMilliseconds?: number }
 export interface TimeoutOptions { timeoutMilliseconds?: number }
-export interface FragmentRequested { head: CommitId; depth: number }
+/** `forward` schedules background publication after a successful local write. */
+export type WriteSync = "localOnly" | "forward";
+export interface AddOptions { sync?: WriteSync }
+export interface AddBatch {
+    readonly commits?: readonly (CommitInput | BuiltCommitInput)[];
+    readonly fragments?: readonly (FragmentInput | BuiltFragmentInput)[];
+}
 export interface ErrorInfo { name: string; message: string }
 export interface SyncStats {
     commitsReceived: number; fragmentsReceived: number;
@@ -98,20 +104,12 @@ export class Subduction {
     free(): void;
     close(): Promise<void>;
     readonly storage: SedimentreeStorage;
-    storeCommit(id: SedimentreeId, commit: CommitInput): Promise<FragmentRequested | undefined>;
-    addCommit(id: SedimentreeId, commit: CommitInput): Promise<FragmentRequested | undefined>;
-    storeFragment(id: SedimentreeId, fragment: FragmentInput): Promise<void>;
-    addFragment(id: SedimentreeId, fragment: FragmentInput): Promise<void>;
-    storeBatch(id: SedimentreeId, batch: BatchInput): Promise<void>;
-    addBatch(id: SedimentreeId, batch: BatchInput, options?: TimeoutOptions): Promise<PeerResults>;
-    storeBuiltBatch(id: SedimentreeId, batch: BuiltBatchInput): Promise<void>;
-    addBuiltBatch(id: SedimentreeId, batch: BuiltBatchInput, options?: TimeoutOptions): Promise<PeerResults>;
-    storeCommitsBatch(id: SedimentreeId, commits: readonly CommitInput[]): Promise<void>;
-    addCommitsBatch(id: SedimentreeId, commits: readonly CommitInput[], options?: TimeoutOptions): Promise<PeerResults>;
-    storeFragmentsBatch(id: SedimentreeId, fragments: readonly FragmentInput[]): Promise<void>;
-    addFragmentsBatch(id: SedimentreeId, fragments: readonly FragmentInput[], options?: TimeoutOptions): Promise<PeerResults>;
-    storeSedimentree(id: SedimentreeId, tree: SedimentreeData, blobs: readonly Uint8Array[]): Promise<void>;
-    addSedimentree(id: SedimentreeId, tree: SedimentreeData, blobs: readonly Uint8Array[], options?: TimeoutOptions): Promise<PeerResults>;
+    /**
+     * Write a batch locally, optionally pushing to existing subscribers. Keys other
+     * than `commits` and `fragments` are rejected. A rejection does not prove
+     * nothing was written; adding the same records again is safe.
+     */
+    add(id: SedimentreeId, batch: AddBatch, options?: AddOptions): Promise<void>;
     removeSedimentree(id: SedimentreeId): Promise<void>;
     getBlob(id: SedimentreeId, digest: Digest): Promise<Uint8Array | undefined>;
     getBlobs(id: SedimentreeId): Promise<Uint8Array[]>;
@@ -122,6 +120,7 @@ export class Subduction {
     getAllHeads(): Promise<SedimentreeHeads[]>;
     sedimentreeIds(): Promise<SedimentreeId[]>;
     getConnectedPeerIds(): Promise<PeerId[]>;
+    /** The commit's depth under the node's hash metric; above zero marks a fragment boundary. */
     commitDepth(id: CommitId): number;
     loadAndWatch(id: SedimentreeId, options?: LoadAndWatchOptions): WatchStream;
     syncWithPeer(peer: PeerId, id: SedimentreeId, options?: SyncOptions): Promise<PeerSyncResult>;

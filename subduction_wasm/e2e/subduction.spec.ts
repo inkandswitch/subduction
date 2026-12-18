@@ -25,8 +25,8 @@ for (const backend of ['memory', 'indexeddb'] as const) {
       const tree = 'ab'.repeat(32), head = 'cd'.repeat(32), child = 'ef'.repeat(32);
       try {
         const unknown = await b.getHeads('00'.repeat(32));
-        await a.storeCommit(tree.toUpperCase(), { head, parents: [], blob: Uint8Array.of(1, 2) });
-        await a.storeCommit(tree, { head: child, parents: [head], blob: Uint8Array.of(3, 4) });
+        await a.add(tree.toUpperCase(), { commits: [{ head, parents: [], blob: Uint8Array.of(1, 2) }] });
+        await a.add(tree, { commits: [{ head: child, parents: [head], blob: Uint8Array.of(3, 4) }] });
         const heads = await b.getHeads(tree);
         const commits = await b.getCommits(tree);
         const decoded = commits!.find(c => c.head === child)!;
@@ -54,7 +54,7 @@ test('mixed batches snapshot input, accept frozen records, and expose plain stre
     const bytes = Uint8Array.of(4, 5);
     try {
       const commit = { head, parents: [] as string[], blob: bytes };
-      const promise = n.storeBatch(tree, { commits: [commit], fragments: [
+      const promise = n.add(tree, { commits: [commit], fragments: [
         Object.freeze({ head: '33'.repeat(32), boundary: Object.freeze([]), checkpoints: Object.freeze(['AA'.repeat(12)]), blob: Uint8Array.of(6) })
       ] });
       bytes.fill(0); commit.head = '44'.repeat(32); commit.parents.push('55'.repeat(32));
@@ -89,9 +89,9 @@ test('validation, duplicate publication, unknown queries and lifecycle errors', 
     try {
       const unknown = [await n.getCommits(tree), await n.getFragments(tree), await n.getBlob(tree, head)];
       for (const invalid of ['bad', '0x' + tree]) {
-        try { await n.storeCommit(invalid, commit); } catch (e) { errors.push(String(e)); }
+        try { await n.add(invalid, { commits: [commit] }); } catch (e) { errors.push(String(e)); }
       }
-      await n.addCommit(tree, commit); await n.addCommit(tree, commit);
+      await n.add(tree, { commits: [commit] }, { sync: "forward" }); await n.add(tree, { commits: [commit] }, { sync: "forward" });
       const count = (await n.getCommits(tree))!.length;
       const empty = await n.syncWithAllPeers(tree);
       const depth = n.commitDepth(head);
