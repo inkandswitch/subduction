@@ -732,12 +732,12 @@ where
         while self.session.begin_attempt() {
             let mut resources = Owned::Nothing;
             let failure = match self.connect(&mut resources).await {
-                Ok(peer) => {
+                Ok(link) => {
                     // Later attempts must reach the identity discovery first found.
-                    self.audience = Audience::known(peer);
+                    self.audience = Audience::known(link.connection().peer_id());
                     if let Some(node) = self.node.upgrade() {
                         let _ = select(
-                            pin!(node.onboard(peer)),
+                            pin!(node.onboard(link.connection())),
                             pin!(self.session.wait_until(|s| s.stopping || s.lost)),
                         )
                         .await;
@@ -758,7 +758,10 @@ where
         }
     }
 
-    async fn connect(&self, owned: &mut Owned<F, T>) -> Result<PeerId, Failure> {
+    async fn connect(
+        &self,
+        owned: &mut Owned<F, T>,
+    ) -> Result<Arc<Link<MessageTransport<T>, F>>, Failure> {
         let deadline = self
             .session
             .now()
@@ -774,7 +777,7 @@ where
         &self,
         owned: &mut Owned<F, T>,
         deadline: Duration,
-    ) -> Result<PeerId, Failure> {
+    ) -> Result<Arc<Link<MessageTransport<T>, F>>, Failure> {
         let wire = self.dialer.connect().await.map_err(|error| Failure {
             retryable: D::is_retryable(&error),
             cause: DialFailure::Open(report(&error)),
@@ -818,9 +821,8 @@ where
 
         *owned = Owned::Registered(entry.clone());
         node.handoff(&entry, reader).await.map_err(admission)?;
-        let peer = auth.peer_id();
         node.links.confirm_dial(&entry, deadline).await?;
-        Ok(peer)
+        Ok(entry)
     }
 
     async fn clean_up(&self, owned: Owned<F, T>, terminal: bool) {

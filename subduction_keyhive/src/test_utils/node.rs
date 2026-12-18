@@ -238,8 +238,9 @@ impl<T: NodeTransport> Node<T> {
         self.keyhive.id().into()
     }
 
-    /// Register an authenticated connection with Subduction and keyhive, as
-    /// a server does when a peer connects.
+    /// Register an authenticated connection with Subduction, as a server
+    /// does when a peer connects. The keyhive handler registers the peer
+    /// itself, from [`Handler::on_connection_ready`].
     ///
     /// # Errors
     ///
@@ -248,9 +249,7 @@ impl<T: NodeTransport> Node<T> {
         &self,
         auth: Authenticated<NodeConn<T>, Sendable>,
     ) -> Result<(), AddConnectionError<keyhive_crypto::identifier::InvalidIdentifier>> {
-        let peer = auth.peer_id();
         self.subduction.add_connection(auth).await?;
-        self.keyhive_handler.add_peer(peer).await;
         Ok(())
     }
 
@@ -526,6 +525,13 @@ impl<T: NodeTransport> Handler<Sendable, NodeConn<T>> for NodeHandler<T> {
             Handler::<Sendable, NodeConn<T>>::on_peer_connect(&self.keyhive, peer).await;
         }
         .boxed()
+    }
+
+    fn on_connection_ready<'a>(
+        &'a self,
+        conn: &'a Authenticated<NodeConn<T>, Sendable>,
+    ) -> Option<BoxFuture<'a, ()>> {
+        Handler::<Sendable, NodeConn<T>>::on_connection_ready(&self.keyhive, conn)
     }
 
     fn on_peer_disconnect(&self, peer: PeerId) -> BoxFuture<'_, ()> {

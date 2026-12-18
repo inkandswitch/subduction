@@ -142,7 +142,17 @@ pub trait Handler<Async: FutureForm, Conn: Clone> {
     /// Unlike `on_peer_connect`, work here may require a responsive peer.
     /// A dial reports `Connected` before this runs, and the attempt timeout
     /// does not cover it.
-    fn on_connection_ready(&self, _peer: PeerId) -> Option<Async::Future<'_, ()>> {
+    ///
+    /// Fires for every admitted connection, including each redial of a
+    /// supervised dial, with that connection: what to do can depend on it,
+    /// such as on its [`Direction`]. Wrapping handlers must forward it to
+    /// the inner handlers that implement it.
+    ///
+    /// [`Direction`]: crate::authenticated::Direction
+    fn on_connection_ready<'a>(
+        &'a self,
+        _conn: &'a Authenticated<Conn, Async>,
+    ) -> Option<Async::Future<'a, ()>> {
         None
     }
 
