@@ -57,7 +57,8 @@ use nonempty::nonempty;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use sedimentree_core::loose_commit::id::CommitId;
 use subduction_keyhive::{
-    KeyhiveConnection, KeyhivePeerId, KeyhiveProtocol, MemoryKeyhiveStorage, SignedMessage,
+    KeyhiveConnection, KeyhivePeerId, KeyhiveProtocol, MemoryKeyhiveStorage, RoundStart,
+    SignedMessage, SyncMode,
     change_id::ChangeId,
     refresh::{RefreshOnIngest, RefreshSchedule, refresh_loop},
     runtime::{SendableRuntimeKeyhive, init_sendable_keyhive},
@@ -176,6 +177,7 @@ fn probe(accounts: usize) {
     let (proto, kh, peers, persons) = block_on(build(accounts));
     let peer = peers[accounts / 2].clone();
     block_on(proto.add_peer(peer.clone(), Sink(peer.clone())));
+    block_on(proto.mark_speaking_for_test(&peer));
     block_on(proto.refresh_cache()).expect("warm refresh");
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -211,7 +213,8 @@ fn probe(accounts: usize) {
     let end = Instant::now() + RUN_FOR;
     while Instant::now() < end {
         let start = Instant::now();
-        block_on(proto.sync_keyhive(Some(&peer))).expect("round start");
+        let started = block_on(proto.sync_with_peer(&peer, SyncMode::Full)).expect("round start");
+        assert_eq!(started, RoundStart::Started);
         frames.push(start.elapsed());
         thread::sleep(FRAME_EVERY);
     }
@@ -347,7 +350,11 @@ fn tokio_probe(
                     due += FRAME_EVERY;
                     tokio::time::sleep_until(due.into()).await;
                     lateness.push(Instant::now().saturating_duration_since(due));
-                    proto.sync_keyhive(Some(&peer)).await.expect("round start");
+                    let started = proto
+                        .sync_with_peer(&peer, SyncMode::Full)
+                        .await
+                        .expect("round start");
+                    assert_eq!(started, RoundStart::Started);
                     frames.push(Instant::now().saturating_duration_since(due));
                     due = Instant::now();
                 }
@@ -427,6 +434,7 @@ fn main() {
                     .0
                     .add_peer(peers_peer(&built, n), Sink(peers_peer(&built, n))),
             );
+            block_on(built.0.mark_speaking_for_test(&peers_peer(&built, n)));
             block_on(built.0.refresh_cache()).expect("warm refresh");
             for &w in &workers {
                 for rebuild_blocking in [false, true] {

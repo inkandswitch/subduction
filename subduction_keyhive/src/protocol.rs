@@ -27,7 +27,8 @@
 //! Replies go to whoever asked. A round this side starts on its own goes only
 //! to a peer that speaks Keyhive: one that has sent this side a Keyhive frame,
 //! or one this side dialed and opened sync with
-//! ([`KeyhiveProtocol::open_with_peer`]). A peer that never speaks Keyhive,
+//! ([`KeyhiveHandler::add_peer`](crate::handler::KeyhiveHandler::add_peer)
+//! opens when it sees a dialed connection). A peer that never speaks Keyhive,
 //! such as a client with Keyhive off, is never sent a frame.
 //!
 //! This side opens once when it dials a peer. After that, rounds it starts
@@ -301,10 +302,9 @@ where
     /// the peer is owed a round whether or not its pair changed.
     ///
     /// A new peer is [`Standing::Silent`]: this side answers it but starts no
-    /// round with it until it speaks Keyhive or [`open_with_peer`] opens one.
+    /// round with it until it speaks Keyhive or this side dials it (see
+    /// [`KeyhiveHandler::add_peer`](crate::handler::KeyhiveHandler::add_peer)).
     /// Re-registering a peer replaces its connection and keeps its standing.
-    ///
-    /// [`open_with_peer`]: Self::open_with_peer
     pub async fn add_peer(&self, peer_id: KeyhivePeerId, conn: Conn) {
         let mut peers = self.peers.lock().await;
         self.synced_digests.lock().await.remove(&peer_id);
@@ -316,6 +316,13 @@ where
     /// include it.
     pub(crate) async fn mark_speaking(&self, peer_id: &KeyhivePeerId) {
         self.peers.lock().await.mark_speaking(peer_id);
+    }
+
+    /// Mark a registered peer as speaking Keyhive without a frame from it, for
+    /// tests and benches whose peer has no live counterpart to speak.
+    #[cfg(feature = "test-utils")]
+    pub async fn mark_speaking_for_test(&self, peer_id: &KeyhivePeerId) {
+        self.mark_speaking(peer_id).await;
     }
 
     /// `peer_id`'s standing, or `None` if it is not registered.
@@ -463,15 +470,17 @@ where
 
     /// Initiate a keyhive sync with connected peers.
     ///
-    /// If `target` is `Some`, only that peer is synced, whatever its standing.
-    /// Otherwise every connected peer that speaks Keyhive is synced.
+    /// If `target` is `Some`, only that peer is synced, whatever its standing,
+    /// so this stays inside the crate: outside callers use
+    /// [`Self::sync_with_peer`], which checks standing first. Otherwise every
+    /// connected peer that speaks Keyhive is synced.
     ///
     /// # Errors
     ///
     /// Returns [`ProtocolError`] if peer ID conversion, message signing, or
     /// sending fails.
     #[tracing::instrument(name = "keyhive_sync", level = "debug", skip_all, fields(target = ?target))]
-    pub async fn sync_keyhive(
+    pub(crate) async fn sync_keyhive(
         &self,
         target: Option<&KeyhivePeerId>,
     ) -> Result<(), KeyhiveProtocolError<K, Conn, Async>> {
@@ -542,8 +551,8 @@ where
 
     /// Send a lightweight sync check to a peer.
     ///
-    /// This is called instead of [`sync_keyhive`](Self::sync_keyhive)
-    /// when there is an established syncpoint for the target. Computes the local
+    /// This is called instead of a full round when there is an established
+    /// syncpoint for the target. Computes the local
     /// total and sends a [`Message::SyncCheck`]. If keyhive does not know the
     /// target, there is nothing to check, so it starts a full round instead,
     /// which requests the target's contact card.
@@ -1440,13 +1449,16 @@ where
     /// Marks the peer as speaking Keyhive and starts the first round, which
     /// is what lets the acceptor know this side speaks it too. Only the dialer
     /// opens: an acceptor that opened would send frames to every client,
-    /// including ones with Keyhive off.
+    /// including ones with Keyhive off. Nothing here checks which side
+    /// dialed, so only [`KeyhiveHandler::add_peer`], which does, calls it.
     ///
     /// # Errors
     ///
     /// Returns [`ProtocolError::UnknownPeer`] if `peer` is not registered, and
     /// [`ProtocolError`] if the opening round cannot be sent.
-    pub async fn open_with_peer(
+    ///
+    /// [`KeyhiveHandler::add_peer`]: crate::handler::KeyhiveHandler::add_peer
+    pub(crate) async fn open_with_peer(
         &self,
         peer: &KeyhivePeerId,
     ) -> Result<(), KeyhiveProtocolError<K, Conn, Async>> {

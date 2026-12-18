@@ -44,6 +44,7 @@ use subduction_core::{
 };
 use subduction_crypto::signer::memory::MemorySigner;
 use subduction_keyhive::{
+    KeyhivePeerId, RoundStart, Standing, SyncMode,
     change_id::ChangeId,
     protocol::is_known_agent,
     refresh::{RefreshOnIngest, RefreshSchedule, refresh_loop},
@@ -611,6 +612,100 @@ impl TestNodeExt for TestNode {
     async fn commit_count(&self, id: SedimentreeId) -> usize {
         self.subduction.get_commits(id).await.map_or(0, |c| c.len())
     }
+}
+
+/// Dialing opens Keyhive sync: the two sides learn each other with no
+/// explicit round, and the acceptor, having heard the dialer, counts it as
+/// speaking, so its own rounds reach the dialer too.
+#[tokio::test]
+async fn dialing_opens_keyhive_sync_without_an_explicit_round() -> TestResult {
+    let alice = TestNode::new(1).await?;
+    let bob = TestNode::new(2).await?;
+    alice.connect(&bob).await?;
+
+    eventually("alice learns bob", CONVERGENCE_TIMEOUT, knows(&alice, &bob)).await?;
+    eventually("bob learns alice", CONVERGENCE_TIMEOUT, knows(&bob, &alice)).await?;
+
+    let acceptor = bob.keyhive_handler.protocol();
+    assert_eq!(
+        acceptor.standing(&keyhive_id(&alice)).await,
+        Some(Standing::Speaking)
+    );
+    assert_eq!(
+        acceptor
+            .sync_with_peer(&keyhive_id(&alice), SyncMode::Check)
+            .await?,
+        RoundStart::Started
+    );
+    Ok(())
+}
+
+/// The Patchwork outage, the other way round: a relay that ingests Keyhive
+/// changes and starts rounds must send nothing to a client without Keyhive.
+/// Such a client cannot decode a `SUK` frame, and on a base that drops a
+/// link on an undecodable frame, one frame would disconnect it.
+#[tokio::test]
+async fn a_relay_sends_no_keyhive_frames_to_a_client_without_keyhive() -> TestResult {
+    let server = TestNode::new(0x5e).await?;
+    let client = outsider(0x0c, &server).await?;
+    let alice = TestNode::new(1).await?;
+    alice.connect(&server).await?;
+    let _setup_wake = server.refresh_on_ingest.woken().now_or_never();
+    let refresh = tokio::spawn(refresh_loop(
+        Arc::clone(server.keyhive_handler.protocol()),
+        AN_HOUR.ok_or("an hour is non-zero")?,
+        server.refresh_on_ingest.clone(),
+    ));
+
+    // Keyhive traffic the server ingests, refreshes over, and answers.
+    eventually(
+        "alice learns the server",
+        CONVERGENCE_TIMEOUT,
+        knows(&alice, &server),
+    )
+    .await?;
+    let group = alice.keyhive.generate_group(vec![]).await?;
+    alice
+        .keyhive
+        .add_member(server.identifier(), group, Power::Read)
+        .await?;
+    alice.sync_keyhive().await?;
+    eventually(
+        "the server learns alice",
+        CONVERGENCE_TIMEOUT,
+        knows(&server, &alice),
+    )
+    .await?;
+    server.sync_keyhive().await?;
+
+    let (server_side, client_side) = (server.peer_id(), client.peer_id());
+    let held = stays("the client stays connected", SETTLE_WINDOW, || {
+        let (server, client) = (&server, &client);
+        async move {
+            client.connected_peer_ids().await.contains(&server_side)
+                && server
+                    .subduction
+                    .connected_peer_ids()
+                    .await
+                    .contains(&client_side)
+        }
+    })
+    .await;
+    refresh.abort();
+    held?;
+
+    let relay = server.keyhive_handler.protocol();
+    let silent = KeyhivePeerId::from_bytes(*client_side.as_bytes());
+    assert_eq!(relay.standing(&silent).await, Some(Standing::Silent));
+    assert_eq!(
+        relay.sync_with_peer(&silent, SyncMode::Full).await?,
+        RoundStart::PeerSilent
+    );
+    Ok(())
+}
+
+fn keyhive_id(node: &TestNode) -> KeyhivePeerId {
+    KeyhivePeerId::from_bytes(*node.peer_id().as_bytes())
 }
 
 /// Connect an [`Outsider`] with signing key `[seed; 32]` to `server`.
