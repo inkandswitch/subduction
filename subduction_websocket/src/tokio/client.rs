@@ -18,7 +18,10 @@ use subduction_core::{
     connection::{Connection, message::SyncMessage},
     handshake::{self, AuthenticateError, audience::Audience},
     timestamp::TimestampSeconds,
-    transport::Transport,
+    transport::{
+        Transport,
+        message::{MessageRecvError, MessageTransport},
+    },
 };
 use subduction_crypto::{nonce::Nonce, signer::Signer};
 use tungstenite::{http::Uri, protocol::WebSocketConfig};
@@ -231,11 +234,12 @@ impl Transport<Sendable> for TokioWebSocketClient {
     }
 }
 
-/// Typed sync messages over the byte transport. For other message types,
-/// wrap the client in a [`MessageTransport`](subduction_core::transport::message::MessageTransport).
+/// Typed sync messages over the byte transport, decoded by [`MessageTransport`]
+/// so undecodable frames follow the same policy as every other transport. For
+/// other message types, wrap the client in a [`MessageTransport`].
 impl Connection<Sendable, SyncMessage> for TokioWebSocketClient {
     type SendError = SendError;
-    type RecvError = RecvError;
+    type RecvError = MessageRecvError<RecvError>;
     type DisconnectionError = DisconnectionError;
 
     fn disconnect(&self) -> BoxFuture<'_, Result<(), Self::DisconnectionError>> {
@@ -249,20 +253,8 @@ impl Connection<Sendable, SyncMessage> for TokioWebSocketClient {
     }
 
     fn recv(&self) -> BoxFuture<'_, Result<SyncMessage, Self::RecvError>> {
-        let socket = self.socket.clone();
-        async move {
-            loop {
-                let bytes = Transport::<Sendable>::recv_bytes(&socket).await?;
-                match SyncMessage::try_decode(&bytes) {
-                    Ok(msg) => return Ok(msg),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "failed to decode inbound bytes as SyncMessage");
-                        // Skip non-decodable frames and keep reading
-                    }
-                }
-            }
-        }
-        .boxed()
+        let transport = MessageTransport::new(self.socket.clone());
+        async move { Connection::<Sendable, SyncMessage>::recv(&transport).await }.boxed()
     }
 }
 
