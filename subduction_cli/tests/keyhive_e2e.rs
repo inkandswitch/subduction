@@ -100,6 +100,10 @@ const SYNC_TIMEOUT: CallTimeout = CallTimeout::TimeoutMillis(3_000);
 /// Alice publishes a document through the server, admits Bob, then revokes
 /// him. Every change reaches the server over `SUK`.
 #[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one membership scenario, step by step"
+)]
 async fn the_server_enforces_membership_it_learns_over_suk() -> TestResult {
     let server = Server::spawn().await?;
     let (alice, bob) = (LpNode::new(0x11).await?, LpNode::new(0x12).await?);

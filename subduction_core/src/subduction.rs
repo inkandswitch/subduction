@@ -1263,10 +1263,10 @@ where
     /// await, so a concurrent caller skips a pair already claimed.
     ///
     /// The claim is kept only if `sync_with_peer` actually establishes
-    /// the subscription (`Ok((true, ..))`, which also calls
+    /// the subscription ([`SyncOutcome::Synced`], which also calls
     /// [`track_outgoing_subscription`](Self::track_outgoing_subscription)).
-    /// Any other outcome — `Err`, timeout, or `NotFound`/`Unauthorized`
-    /// (both `Ok((false, ..))`) — rolls the claim back so a later
+    /// Any other outcome — `Err`, timeout, refusal or exclusion — rolls the
+    /// claim back so a later
     /// subscribe retries, keeping [`outgoing_subscriptions`] limited to
     /// established subscriptions.
     ///
