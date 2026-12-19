@@ -31,7 +31,13 @@ use subduction_core::{
 use subduction_crypto::{nonce::Nonce, signer::memory::MemorySigner};
 use subduction_hyper::{axum::TungsteniteUpgrade, upgrade::HyperIo};
 use subduction_websocket::{
-    handshake::WebSocketHandshake, tokio::TokioSpawn, websocket::WebSocket,
+    counted::InboundProgress,
+    handshake::WebSocketHandshake,
+    tokio::{
+        TokioSpawn,
+        stream::{DialStream, dial},
+    },
+    websocket::WebSocket,
 };
 use tokio::{net::TcpListener, sync::mpsc};
 use tower::ServiceExt as _;
@@ -109,21 +115,21 @@ async fn serve(
     (addr, rx)
 }
 
-/// Connect an `async_tungstenite` client to `/ws`, passing the gate.
+/// Connect a client to `/ws`, passing the gate. `dial` fails unless the
+/// server switched protocols.
 async fn connect(
     addr: SocketAddr,
-) -> async_tungstenite::WebSocketStream<async_tungstenite::tokio::ConnectStream> {
+) -> (
+    async_tungstenite::WebSocketStream<DialStream>,
+    InboundProgress,
+) {
     let mut req =
         tungstenite::client::IntoClientRequest::into_client_request(format!("ws://{addr}/ws"))
             .expect("client request");
     req.headers_mut()
         .insert(GATE_HEADER, HeaderValue::from_static("1"));
 
-    let (ws, resp) = async_tungstenite::tokio::connect_async(req)
-        .await
-        .expect("connect");
-    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
-    ws
+    dial(req, None).await.expect("connect")
 }
 
 /// Frames flow both ways through the upgraded stream, and the tower middleware
@@ -132,7 +138,7 @@ async fn connect(
 async fn upgrade_yields_working_stream_behind_middleware() {
     let (addr, mut accepted) = serve(WebSocketConfig::default()).await;
 
-    let mut client = connect(addr).await;
+    let (mut client, _) = connect(addr).await;
     let mut server = accepted.recv().await.expect("server side of the upgrade");
 
     client
@@ -156,15 +162,16 @@ async fn upgrade_yields_working_stream_behind_middleware() {
 async fn subduction_handshake_and_transport_over_axum_upgrade() {
     let (addr, mut accepted) = serve(WebSocketConfig::default()).await;
 
-    let client_ws = connect(addr).await;
+    let (client_ws, client_inbound) = connect(addr).await;
     let server_ws = accepted.recv().await.expect("server side of the upgrade");
+    let server_inbound = server_ws.get_ref().progress();
 
     let server_signer = signer(SERVER_SEED);
     let nonce_cache = NonceCache::default();
     let server_task = tokio::spawn(async move {
         let (auth, sender_fut) = handshake::respond::<Sendable, _, _, _, _>(
             WebSocketHandshake::new(server_ws),
-            |hs, peer_id| WebSocket::<_, Sendable>::new(hs.into_inner(), peer_id),
+            |hs, peer_id| WebSocket::<_, Sendable>::new(hs.into_inner(), &server_inbound, peer_id),
             &server_signer,
             &nonce_cache,
             peer_id(SERVER_SEED),
@@ -181,7 +188,7 @@ async fn subduction_handshake_and_transport_over_axum_upgrade() {
     let client_signer = signer(CLIENT_SEED);
     let (client_auth, client_sender) = handshake::initiate::<Sendable, _, _, _, _>(
         WebSocketHandshake::new(client_ws),
-        |hs, peer_id| WebSocket::<_, Sendable>::new(hs.into_inner(), peer_id),
+        |hs, peer_id| WebSocket::<_, Sendable>::new(hs.into_inner(), &client_inbound, peer_id),
         &client_signer,
         Audience::known(peer_id(SERVER_SEED)),
         TimestampSeconds::now(),
@@ -220,7 +227,7 @@ async fn config_caps_are_applied() {
         .max_frame_size(Some(CAP));
     let (addr, mut accepted) = serve(config).await;
 
-    let mut client = connect(addr).await;
+    let (mut client, _) = connect(addr).await;
     let mut server = accepted.recv().await.expect("server side of the upgrade");
 
     client
@@ -390,4 +397,61 @@ async fn first_frame_pipelined_with_request_is_not_lost() {
         .expect("server recv")
         .expect("frame");
     assert_eq!(got, Message::Binary(payload.as_slice().into()));
+}
+
+/// Before the handshake lifts it, the upgraded stream caps what the peer may
+/// send at the handshake budget. A frame declared at 1 MiB fails the read once
+/// the budget has arrived, instead of being buffered under the configured
+/// message limit while the server waits for the rest.
+#[tokio::test]
+async fn unauthenticated_upload_is_cut_off_at_the_handshake_budget() {
+    use subduction_websocket::counted::{HANDSHAKE_READ_BUDGET, HandshakeBudgetExceeded};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (addr, mut accepted) = serve(WebSocketConfig::default()).await;
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+
+    let req = format!(
+        "GET /ws HTTP/1.1\r\nHost: {addr}\r\n{GATE_HEADER}: 1\r\n\
+         Connection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    tcp.write_all(req.as_bytes()).await.expect("write request");
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(tcp.read_u8().await.expect("read response"));
+    }
+
+    // One masked binary frame (zero key) declaring 1 MiB, then twice the
+    // budget of its payload. Writes may fail once the server hangs up.
+    let declared: u64 = 1 << 20;
+    let mut header = vec![0x82, 0x80 | 127];
+    header.extend_from_slice(&declared.to_be_bytes());
+    header.extend_from_slice(&[0; 4]);
+    let writer = tokio::spawn(async move {
+        let chunk = vec![0u8; 16 * 1024];
+        let mut sent = 0u64;
+        let mut open = tcp.write_all(&header).await.is_ok();
+        while open && sent < 2 * HANDSHAKE_READ_BUDGET {
+            open = tcp.write_all(&chunk).await.is_ok();
+            sent += chunk.len() as u64;
+        }
+        tcp
+    });
+
+    let mut server = accepted.recv().await.expect("server side of the upgrade");
+    let read = tokio::time::timeout(Duration::from_secs(5), server.next())
+        .await
+        .expect("the read fails at the budget instead of waiting for the frame")
+        .expect("an item");
+    let budget_hit = matches!(
+        &read,
+        Err(tungstenite::Error::Io(err))
+            if err
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<HandshakeBudgetExceeded>())
+                .is_some()
+    );
+    assert!(budget_hit, "expected the budget's I/O error, got {read:?}");
+    drop(writer.await);
 }

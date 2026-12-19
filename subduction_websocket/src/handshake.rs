@@ -13,13 +13,16 @@
 //! use subduction_core::handshake;
 //! use subduction_websocket::handshake::WebSocketHandshake;
 //!
-//! // After WebSocket upgrade, perform Subduction handshake
-//! // The transport is consumed and passed back to build_connection
-//! let (authenticated, ()) = handshake::initiate(
+//! // Upgrade, keeping the socket's inbound progress handle
+//! let (ws_stream, inbound) = dial(uri, Some(config)).await?;
+//!
+//! // Perform the Subduction handshake. The transport is consumed and passed
+//! // back to build_connection, which frames it once the peer is verified.
+//! let (authenticated, (sender_fut, ())) = handshake::initiate(
 //!     WebSocketHandshake::new(ws_stream),  // consumed
 //!     |ws_handshake, peer_id| {
-//!         let ws_stream = ws_handshake.into_inner();
-//!         (WebSocket::new(ws_stream, timeout, default_timeout, peer_id), ())
+//!         let (ws, sender_fut) = WebSocket::new(ws_handshake.into_inner(), &inbound, peer_id);
+//!         (ws, (sender_fut, ()))
 //!     },
 //!     &signer,
 //!     audience,
