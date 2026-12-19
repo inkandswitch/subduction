@@ -295,8 +295,8 @@ impl<
 
     fn on_peer_disconnect(&self, peer: PeerId) -> Async::Future<'_, ()> {
         // The send counter survives (see `PeerCounter`); notifier entries are
-        // per-session.
-        Async::from_future(async move { self.heads_notifier.reset_peer(peer).await })
+        // per-session, and dropped once the peer has gone.
+        Async::from_future(async move { self.heads_notifier.forget_peer(peer).await })
     }
 }
 

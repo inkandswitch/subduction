@@ -182,6 +182,12 @@ struct PeerFilter {
     /// Source of [`Reported::touched`]; rises with every recorded report.
     clock: u64,
 
+    /// The highest counter among evicted entries. A report for an untracked
+    /// tree at or below it is refused, so an evicted tree can't take an old
+    /// report as new: the peer's counter rises across all its trees, so its
+    /// current reports always clear the floor.
+    evicted_floor: u64,
+
     /// Set once eviction has been logged for this session.
     eviction_logged: bool,
 }
@@ -231,10 +237,10 @@ fn canonicalize(heads: &mut Vec<CommitId>) -> HeadsDigest {
 /// talks about more of our trees than this. The filter then forgets that
 /// peer's least recently reported tree to record the new one, rather than
 /// going silent for the session. A forgotten tree's next report counts as a
-/// change, so an observer may be called again for heads it has seen, and is
-/// checked against no counter, so a report older than the forgotten one would
-/// be delivered too; reports for a tree that has gone quiet are rarely in
-/// flight.
+/// change, so an observer may be called again for heads it has seen. A
+/// report at or below the highest evicted counter is refused, so a delayed
+/// report can't bring back heads older than the ones forgotten; the cost is
+/// that a delayed first report for a tree never seen before is refused too.
 ///
 /// A stalled subscriber holding the cap drops reports for further trees from
 /// that peer; the filter has already recorded them, so that subscriber sees
@@ -290,6 +296,7 @@ impl FilteredHeadsNotifier {
             reported,
             recency,
             clock,
+            evicted_floor,
             eviction_logged,
         } = &mut *filter;
 
@@ -315,6 +322,11 @@ impl FilteredHeadsNotifier {
                 last.heads = digest;
             }
             Entry::Vacant(slot) => {
+                if heads.counter <= *evicted_floor {
+                    tracing::trace!(peer = %peer, tree = ?id, "heads report at or below the eviction floor; ignoring");
+                    return;
+                }
+
                 *clock += 1;
                 recency.insert(*clock, id);
                 slot.insert(Reported {
@@ -326,7 +338,9 @@ impl FilteredHeadsNotifier {
                 if reported.len() > MAX_TREES_PER_PEER
                     && let Some((_, oldest)) = recency.pop_first()
                 {
-                    reported.remove(&oldest);
+                    if let Some(evicted) = reported.remove(&oldest) {
+                        *evicted_floor = (*evicted_floor).max(evicted.counter);
+                    }
                     if *eviction_logged {
                         tracing::trace!(peer = %peer, evicted = ?oldest, "heads notifier at cap; forgot the least recent tree");
                     } else {
@@ -348,10 +362,11 @@ impl FilteredHeadsNotifier {
 
     /// Forget everything recorded for `peer`.
     ///
-    /// Entries are per-session; call from both [`Handler::on_peer_connect`]
-    /// and [`Handler::on_peer_disconnect`] so a reconnecting peer's first
-    /// report is delivered, even if it restarted unobserved and its counter
-    /// started over. Reports already queued for subscribers are kept.
+    /// Entries are per-session; call from [`Handler::on_peer_connect`] (and
+    /// [`forget_peer`](Self::forget_peer) from
+    /// [`Handler::on_peer_disconnect`]) so a reconnecting peer's first report
+    /// is delivered, even if it restarted unobserved and its counter started
+    /// over. Reports already queued for subscribers are kept.
     ///
     /// Clears the peer's filter in place, under its lock, rather than
     /// replacing it: a `notify` still running for the peer's old connection
@@ -359,11 +374,8 @@ impl FilteredHeadsNotifier {
     /// two cannot publish out of order. With a sender whose counter keeps
     /// rising across restarts (seeded, see [`PeerCounter`]), a report from
     /// the old connection that arrives after one from the new connection is
-    /// then filtered as stale. The emptied entry stays (removing it would let
-    /// an old and a new `notify` run under different locks again), so the map
-    /// grows by one small entry per distinct peer seen, as [`PeerCounter`]'s
-    /// does. Under an open connection policy, a client that cycles through
-    /// fresh keypairs adds one entry per identity.
+    /// then filtered as stale. The emptied entry stays; once the peer has
+    /// disconnected, [`forget_peer`](Self::forget_peer) removes it.
     ///
     /// [`Handler::on_peer_connect`]: crate::handler::Handler::on_peer_connect
     /// [`Handler::on_peer_disconnect`]: crate::handler::Handler::on_peer_disconnect
@@ -376,6 +388,37 @@ impl FilteredHeadsNotifier {
         let mut filter = filter.lock().await;
         filter.reported.clear();
         filter.recency.clear();
+        filter.evicted_floor = 0;
+        filter.eviction_logged = false;
+    }
+
+    /// Forget `peer` after its last connection closed.
+    ///
+    /// Removes the peer's entry when no `notify` holds it, so a peer that
+    /// leaves costs nothing (under an open connection policy, a client can
+    /// cycle through fresh identities). While a `notify` for the peer is
+    /// still running it holds the entry, which is then cleared in place
+    /// instead, as [`reset_peer`](Self::reset_peer) does, keeping that report
+    /// ordered before any from a later session.
+    pub async fn forget_peer(&self, peer: PeerId) {
+        let mut peers = self.peers.lock().await;
+        let Some(filter) = peers.get(&peer) else {
+            return;
+        };
+
+        // `notify` clones the entry under this lock, so with the lock held
+        // nothing can start using it.
+        if Arc::strong_count(filter) == 1 {
+            peers.remove(&peer);
+            return;
+        }
+
+        let filter = Arc::clone(filter);
+        drop(peers);
+        let mut filter = filter.lock().await;
+        filter.reported.clear();
+        filter.recency.clear();
+        filter.evicted_floor = 0;
         filter.eviction_logged = false;
     }
 }
@@ -650,6 +693,11 @@ impl Stream for RemoteHeadsStream {
         }
 
         if queue.shutdown.is_closed() {
+            // Stay ended: a push that raced with close must not surface after
+            // `None`.
+            drop(state);
+            this.queue = None;
+            this.shutdown = None;
             return Poll::Ready(None);
         }
 
@@ -892,8 +940,15 @@ mod tests {
         };
         assert_eq!(recorded(&notifier), (MAX_TREES_PER_PEER, true));
 
-        // Tree 0 was the least recent, so it was forgotten: the same heads
-        // again count as a change.
+        // Tree 0 was the least recent, so it was forgotten. A delayed report
+        // at or below the evicted counter is refused rather than taken as new.
+        notifier.notify(tree_from(0), p, heads(1, &[9])).await;
+        assert!(
+            drain(&mut stream).is_empty(),
+            "stale report for an evicted tree"
+        );
+
+        // A current report clears the floor; the same heads count as a change.
         notifier.notify(tree_from(0), p, heads(2, &[1])).await;
         assert_eq!(drain(&mut stream).len(), 1, "an evicted tree reports again");
 
@@ -908,9 +963,57 @@ mod tests {
         assert_eq!(drain(&mut stream).len(), 1);
         assert_eq!(recorded(&notifier), (MAX_TREES_PER_PEER, true));
 
+        // A new session may count from 1 again, so the floor resets too.
         notifier.reset_peer(p).await;
-        notifier.notify(tree_from(5), p, heads(5, &[1])).await;
+        notifier.notify(tree_from(5), p, heads(1, &[1])).await;
+        assert_eq!(drain(&mut stream).len(), 1);
         assert_eq!(recorded(&notifier), (1, false), "reset with the session");
+    }
+
+    /// A peer that has gone leaves no entry behind, and its next session
+    /// starts fresh.
+    #[tokio::test]
+    async fn forget_peer_removes_the_entry() {
+        let notifier = FilteredHeadsNotifier::new();
+        let mut stream = notifier.subscribe();
+        let p = peer(3);
+
+        notifier.notify(tree(1), p, heads(5, &[1])).await;
+        assert_eq!(drain(&mut stream).len(), 1);
+        notifier.forget_peer(p).await;
+        assert!(
+            !notifier
+                .peers
+                .try_lock()
+                .expect("uncontended")
+                .contains_key(&p),
+            "no entry for a peer that has gone"
+        );
+
+        notifier.notify(tree(1), p, heads(1, &[1])).await;
+        assert_eq!(drain(&mut stream).len(), 1, "a new session starts fresh");
+    }
+
+    /// Once a stream has returned `None`, it stays ended: a push that raced
+    /// with close does not surface afterwards.
+    #[tokio::test]
+    async fn an_ended_stream_stays_ended() {
+        let notifier = FilteredHeadsNotifier::new();
+        let mut stream = notifier.subscribe();
+        let queue = Arc::clone(stream.queue.as_ref().expect("subscribed"));
+
+        notifier.close();
+        assert_eq!(stream.next().await, None);
+
+        // A push from a `notify` that passed the closed check before close.
+        queue
+            .push(&RemoteHeadsEvent {
+                id: tree(1),
+                peer: peer(1),
+                heads: heads(1, &[1]),
+            })
+            .await;
+        assert_eq!(stream.next().await, None);
     }
 
     /// A subscriber that stops reading holds at most one report per pair,

@@ -20,10 +20,11 @@ use subduction_tokio::{CallTimeout, ExpectedPeer, Node, websocket::WebSocketConn
 use subduction_websocket::tokio::{
     TimeoutTokio, client::TokioWebSocketClient, server::TokioWebSocketServer,
 };
+use testresult::TestResult;
 
 const BUDGET: Duration = Duration::from_secs(5);
 #[tokio::test]
-async fn managed_websocket_receives_history_and_drains() {
+async fn managed_websocket_receives_history_and_drains() -> TestResult {
     let signer = MemorySigner::from_bytes(&[11; 32]);
     let peer = PeerId::from(signer.verifying_key());
     let mut server = TokioWebSocketServer::setup(
@@ -38,8 +39,7 @@ async fn managed_websocket_receives_history_and_drains() {
         NonceCache::default(),
         CountLeadingZeroBytes,
     )
-    .await
-    .unwrap();
+    .await?;
     let id = SedimentreeId::new([1; 32]);
     let blob = Blob::new(b"websocket".to_vec());
     let commit = LooseCommit::new(
@@ -47,48 +47,41 @@ async fn managed_websocket_receives_history_and_drains() {
         CommitId::new([2; 32]),
         std::collections::BTreeSet::new(),
         BlobMeta::new(&blob),
-    )
-    .expect("valid metadata");
+    )?;
     server
         .subduction()
         .add(id, (commit, blob.clone()), AddOptions::default())
-        .await
-        .unwrap();
+        .await?;
     let node = Node::builder()
         .storage(MemoryStorage::default())
         .policy(OpenPolicy)
         .signer(MemorySigner::from_bytes(&[12; 32]))
-        .start()
-        .unwrap();
+        .start()?;
     let connection = node
         .handle()
         .connect(
             WebSocketConnector::new(format!("ws://{}", server.address())),
             ExpectedPeer::Known(peer),
         )
-        .await
-        .unwrap();
-    let mut heads = node.handle().remote_heads().await.unwrap();
+        .await?;
+    let mut heads = node.handle().remote_heads().await?;
     let result = node
         .handle()
         .sync_with_peer(peer, id, false, CallTimeout::Default)
-        .await
-        .unwrap();
+        .await?;
     assert!(result.success);
-    assert_eq!(node.handle().get_blobs(id).await.unwrap(), vec![blob]);
+    assert_eq!(node.handle().get_blobs(id).await?, vec![blob]);
     let event = tokio::time::timeout(BUDGET, heads.next())
-        .await
-        .unwrap()
-        .expect("the sync reports the server's heads");
+        .await?
+        .ok_or("the sync reports the server's heads")?;
     assert_eq!((event.id, event.peer), (id, peer));
     assert_eq!(event.heads.heads, vec![CommitId::new([2; 32])]);
-    connection.close().await.unwrap();
-    let report = tokio::time::timeout(BUDGET, node.close()).await.unwrap();
+    connection.close().await?;
+    let report = tokio::time::timeout(BUDGET, node.close()).await?;
     assert!(!report.forced, "{report:?}");
     assert!(report.failure.is_none(), "{report:?}");
-    tokio::time::timeout(BUDGET, server.stop_and_drain())
-        .await
-        .unwrap();
+    tokio::time::timeout(BUDGET, server.stop_and_drain()).await?;
+    Ok(())
 }
 
 #[tokio::test]
