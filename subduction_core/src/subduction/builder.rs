@@ -22,7 +22,6 @@
 //! |-------|--------|---------|
 //! | `discovery_id` | [`.discovery_id()`] | `None` |
 //! | `depth_metric` | [`.depth_metric()`] | [`CountLeadingZeroBytes`] |
-//! | `heads_observer` | [`.heads_observer()`] | [`NoRemoteHeadsObserver`] (discards updates) |
 //! | `nonce_cache` | [`.nonce_cache()`] | [`NonceCache::default()`] |
 //! | `minimized_tree_store` | [`.minimized_tree_store()`] | Unbounded [`MemoryMinimizedTreeStore`], keyed from the node's entropy |
 //! | `entropy` | [`.entropy_source()`] | The platform's RNG ([`OsEntropySource`]), with the `getrandom` feature |
@@ -59,8 +58,6 @@
 //! [`.spawner()`]: SubductionBuilder::spawner
 //! [`.storage()`]: SubductionBuilder::storage
 //! [`.timer()`]: SubductionBuilder::timer
-//! [`.heads_observer()`]: SubductionBuilder::heads_observer
-//! [`NoRemoteHeadsObserver`]: crate::remote_heads::NoRemoteHeadsObserver
 //! [`.discovery_id()`]: SubductionBuilder::discovery_id
 //! [`.depth_metric()`]: SubductionBuilder::depth_metric
 //! [`.nonce_cache()`]: SubductionBuilder::nonce_cache
@@ -93,7 +90,7 @@ use crate::{
     nonce_cache::NonceCache,
     peer::{counter::PeerCounter, id::PeerId},
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
-    remote_heads::{NoRemoteHeadsObserver, RemoteHeadsNotifier, RemoteHeadsObserver},
+    remote_heads::RemoteHeadsNotifier,
     spawn::Spawn,
     storage::traits::Storage,
     timeout::{Timeout, call::DEFAULT_ROUNDTRIP_TIMEOUT},
@@ -168,7 +165,6 @@ pub struct SubductionBuilder<
     Store = Unset,
     Timer = Unset,
     Metric = CountLeadingZeroBytes,
-    HeadsObserver = NoRemoteHeadsObserver,
     Trees = DefaultTreeStore,
     Ent = OsEntropySource,
 > {
@@ -176,7 +172,6 @@ pub struct SubductionBuilder<
     spawner: Sp,
     storage: Store,
     timer: Timer,
-    heads_observer: HeadsObserver,
 
     discovery_id: Option<DiscoveryId>,
     default_roundtrip_timeout: Option<Duration>,
@@ -198,7 +193,6 @@ impl
         Unset,
         Unset,
         CountLeadingZeroBytes,
-        NoRemoteHeadsObserver,
         DefaultTreeStore,
         OsEntropySource,
     >
@@ -220,7 +214,6 @@ impl
             spawner: Unset,
             storage: Unset,
             timer: Unset,
-            heads_observer: NoRemoteHeadsObserver,
             discovery_id: None,
             default_roundtrip_timeout: None,
             depth_metric: CountLeadingZeroBytes,
@@ -239,7 +232,6 @@ impl Default
         Unset,
         Unset,
         CountLeadingZeroBytes,
-        NoRemoteHeadsObserver,
         DefaultTreeStore,
         OsEntropySource,
     >
@@ -249,8 +241,8 @@ impl Default
     }
 }
 
-impl<Sp, Store, Timer, Metric, HeadsObserver, Trees, Ent>
-    SubductionBuilder<Unset, Sp, Store, Timer, Metric, HeadsObserver, Trees, Ent>
+impl<Sp, Store, Timer, Metric, Trees, Ent>
+    SubductionBuilder<Unset, Sp, Store, Timer, Metric, Trees, Ent>
 {
     /// Set the signer for peer identity and handshake authentication.
     ///
@@ -258,13 +250,12 @@ impl<Sp, Store, Timer, Metric, HeadsObserver, Trees, Ent>
     pub fn signer<Sign>(
         self,
         signer: Sign,
-    ) -> SubductionBuilder<Sign, Sp, Store, Timer, Metric, HeadsObserver, Trees, Ent> {
+    ) -> SubductionBuilder<Sign, Sp, Store, Timer, Metric, Trees, Ent> {
         let Self {
             signer: Unset,
             spawner,
             storage,
             timer,
-            heads_observer,
             discovery_id,
             default_roundtrip_timeout,
             depth_metric,
@@ -279,7 +270,6 @@ impl<Sp, Store, Timer, Metric, HeadsObserver, Trees, Ent>
             spawner,
             storage,
             timer,
-            heads_observer,
             discovery_id,
             default_roundtrip_timeout,
             depth_metric,
@@ -291,8 +281,8 @@ impl<Sp, Store, Timer, Metric, HeadsObserver, Trees, Ent>
     }
 }
 
-impl<Sign, Store, Timer, Metric, HeadsObserver, Trees, Ent>
-    SubductionBuilder<Sign, Unset, Store, Timer, Metric, HeadsObserver, Trees, Ent>
+impl<Sign, Store, Timer, Metric, Trees, Ent>
+    SubductionBuilder<Sign, Unset, Store, Timer, Metric, Trees, Ent>
 {
     /// Set the task spawner for background work.
     ///
@@ -302,13 +292,12 @@ impl<Sign, Store, Timer, Metric, HeadsObserver, Trees, Ent>
     pub fn spawner<Sp>(
         self,
         spawner: Sp,
-    ) -> SubductionBuilder<Sign, Sp, Store, Timer, Metric, HeadsObserver, Trees, Ent> {
+    ) -> SubductionBuilder<Sign, Sp, Store, Timer, Metric, Trees, Ent> {
         let Self {
             signer,
             spawner: Unset,
             storage,
             timer,
-            heads_observer,
             discovery_id,
             default_roundtrip_timeout,
             depth_metric,
@@ -323,7 +312,6 @@ impl<Sign, Store, Timer, Metric, HeadsObserver, Trees, Ent>
             spawner,
             storage,
             timer,
-            heads_observer,
             discovery_id,
             default_roundtrip_timeout,
             depth_metric,
@@ -335,8 +323,8 @@ impl<Sign, Store, Timer, Metric, HeadsObserver, Trees, Ent>
     }
 }
 
-impl<Sign, Sp, Timer, Metric, HeadsObserver, Trees, Ent>
-    SubductionBuilder<Sign, Sp, Unset, Timer, Metric, HeadsObserver, Trees, Ent>
+impl<Sign, Sp, Timer, Metric, Trees, Ent>
+    SubductionBuilder<Sign, Sp, Unset, Timer, Metric, Trees, Ent>
 {
     /// Set the storage backend and authorization policy.
     ///
@@ -347,14 +335,12 @@ impl<Sign, Sp, Timer, Metric, HeadsObserver, Trees, Ent>
         self,
         storage: Store,
         policy: Arc<Policy>,
-    ) -> SubductionBuilder<Sign, Sp, (Store, Arc<Policy>), Timer, Metric, HeadsObserver, Trees, Ent>
-    {
+    ) -> SubductionBuilder<Sign, Sp, (Store, Arc<Policy>), Timer, Metric, Trees, Ent> {
         let Self {
             signer,
             spawner,
             storage: Unset,
             timer,
-            heads_observer,
             discovery_id,
             default_roundtrip_timeout,
             depth_metric,
@@ -369,7 +355,6 @@ impl<Sign, Sp, Timer, Metric, HeadsObserver, Trees, Ent>
             spawner,
             storage: (storage, policy),
             timer,
-            heads_observer,
             discovery_id,
             default_roundtrip_timeout,
             depth_metric,
@@ -381,24 +366,20 @@ impl<Sign, Sp, Timer, Metric, HeadsObserver, Trees, Ent>
     }
 }
 
-impl<Sign, Sp, Store, Metric, HeadsObserver, Trees, Ent>
-    SubductionBuilder<Sign, Sp, Store, Unset, Metric, HeadsObserver, Trees, Ent>
+impl<Sign, Sp, Store, Metric, Trees, Ent>
+    SubductionBuilder<Sign, Sp, Store, Unset, Metric, Trees, Ent>
 {
     /// Set the timeout strategy for roundtrip calls.
     ///
     /// This is a required field. Common implementations:
     /// - `TokioTimeout` for native async
     /// - `JsTimeout` for browser environments
-    pub fn timer<O>(
-        self,
-        timer: O,
-    ) -> SubductionBuilder<Sign, Sp, Store, O, Metric, HeadsObserver, Trees, Ent> {
+    pub fn timer<O>(self, timer: O) -> SubductionBuilder<Sign, Sp, Store, O, Metric, Trees, Ent> {
         let Self {
             signer,
             spawner,
             storage,
             timer: Unset,
-            heads_observer,
             discovery_id,
             default_roundtrip_timeout,
             depth_metric,
@@ -413,7 +394,6 @@ impl<Sign, Sp, Store, Metric, HeadsObserver, Trees, Ent>
             spawner,
             storage,
             timer,
-            heads_observer,
             discovery_id,
             default_roundtrip_timeout,
             depth_metric,
@@ -425,63 +405,8 @@ impl<Sign, Sp, Store, Metric, HeadsObserver, Trees, Ent>
     }
 }
 
-impl<Sign, Sp, Store, Timer, Metric, OldHeadsObserver, Trees, Ent>
-    SubductionBuilder<Sign, Sp, Store, Timer, Metric, OldHeadsObserver, Trees, Ent>
-{
-    /// Set the [`RemoteHeadsObserver`] invoked when a remote peer's heads for
-    /// a sedimentree change. Heads arrive on `HeadsUpdate`, `sender_heads`,
-    /// and `responder_heads`; the observer is called only when they differ
-    /// from the last report for that `(peer, sedimentree)`. See
-    /// [`RemoteHeadsObserver`] for the callback's obligations.
-    ///
-    /// Defaults to [`NoRemoteHeadsObserver`], which discards all
-    /// notifications.
-    ///
-    /// Only consumed by [`build`](Self::build) and
-    /// [`build_composed`](Self::build_composed), which construct the
-    /// [`SyncHandler`] internally.
-    /// [`build_with_handler`](Self::build_with_handler) takes a pre-built
-    /// handler, so it is only available while the observer is unset;
-    /// attach an observer to the handler directly (e.g. via
-    /// [`SyncHandler::with_remote_heads_observer`]).
-    pub fn heads_observer<NewHeadsObserver>(
-        self,
-        heads_observer: NewHeadsObserver,
-    ) -> SubductionBuilder<Sign, Sp, Store, Timer, Metric, NewHeadsObserver, Trees, Ent> {
-        let Self {
-            signer,
-            spawner,
-            storage,
-            timer,
-            heads_observer: _replaced,
-            discovery_id,
-            default_roundtrip_timeout,
-            depth_metric,
-            nonce_cache,
-            send_counter,
-            minimized_tree_store,
-            entropy,
-        } = self;
-
-        SubductionBuilder {
-            signer,
-            spawner,
-            storage,
-            timer,
-            heads_observer,
-            discovery_id,
-            default_roundtrip_timeout,
-            depth_metric,
-            nonce_cache,
-            send_counter,
-            minimized_tree_store,
-            entropy,
-        }
-    }
-}
-
-impl<Sign, Sp, Store, Timer, Met, HeadsObserver, Trees, Ent>
-    SubductionBuilder<Sign, Sp, Store, Timer, Met, HeadsObserver, Trees, Ent>
+impl<Sign, Sp, Store, Timer, Met, Trees, Ent>
+    SubductionBuilder<Sign, Sp, Store, Timer, Met, Trees, Ent>
 {
     /// Set the discovery ID for discovery-mode connections.
     ///
@@ -524,13 +449,12 @@ impl<Sign, Sp, Store, Timer, Met, HeadsObserver, Trees, Ent>
     pub fn depth_metric<Metric: DepthMetric>(
         self,
         metric: Metric,
-    ) -> SubductionBuilder<Sign, Sp, Store, Timer, Metric, HeadsObserver, Trees, Ent> {
+    ) -> SubductionBuilder<Sign, Sp, Store, Timer, Metric, Trees, Ent> {
         let Self {
             signer,
             spawner,
             storage,
             timer,
-            heads_observer,
             discovery_id,
             default_roundtrip_timeout,
             depth_metric: _replaced,
@@ -545,7 +469,6 @@ impl<Sign, Sp, Store, Timer, Met, HeadsObserver, Trees, Ent>
             spawner,
             storage,
             timer,
-            heads_observer,
             discovery_id,
             default_roundtrip_timeout,
             depth_metric: metric,
@@ -566,8 +489,11 @@ impl<Sign, Sp, Store, Timer, Met, HeadsObserver, Trees, Ent>
     }
 
     /// Override the shared per-peer send counter. Defaults to an unseeded
-    /// counter, which is sufficient: receivers reset their per-peer state
-    /// on each new connection (see the `peer::counter` module docs).
+    /// counter. Embedders with a clock should pass a seeded one
+    /// ([`PeerCounter::with_seed`]): receivers reset their per-peer state on
+    /// each new connection, but only a seeded counter keeps a report in
+    /// flight from a previous process from overriding newer ones (see the
+    /// `peer::counter` module docs).
     #[must_use]
     pub fn send_counter(mut self, counter: PeerCounter) -> Self {
         self.send_counter = Some(counter);
@@ -586,14 +512,12 @@ impl<Sign, Sp, Store, Timer, Met, HeadsObserver, Trees, Ent>
     pub fn minimized_tree_store<NewTrees>(
         self,
         store: NewTrees,
-    ) -> SubductionBuilder<Sign, Sp, Store, Timer, Met, HeadsObserver, Supplied<NewTrees>, Ent>
-    {
+    ) -> SubductionBuilder<Sign, Sp, Store, Timer, Met, Supplied<NewTrees>, Ent> {
         let Self {
             signer,
             spawner,
             storage,
             timer,
-            heads_observer,
             discovery_id,
             default_roundtrip_timeout,
             depth_metric,
@@ -608,7 +532,6 @@ impl<Sign, Sp, Store, Timer, Met, HeadsObserver, Trees, Ent>
             spawner,
             storage,
             timer,
-            heads_observer,
             discovery_id,
             default_roundtrip_timeout,
             depth_metric,
@@ -630,13 +553,12 @@ impl<Sign, Sp, Store, Timer, Met, HeadsObserver, Trees, Ent>
     pub fn entropy_source<NewEnt: EntropySource>(
         self,
         entropy: NewEnt,
-    ) -> SubductionBuilder<Sign, Sp, Store, Timer, Met, HeadsObserver, Trees, NewEnt> {
+    ) -> SubductionBuilder<Sign, Sp, Store, Timer, Met, Trees, NewEnt> {
         let Self {
             signer,
             spawner,
             storage,
             timer,
-            heads_observer,
             discovery_id,
             default_roundtrip_timeout,
             depth_metric,
@@ -651,7 +573,6 @@ impl<Sign, Sp, Store, Timer, Met, HeadsObserver, Trees, Ent>
             spawner,
             storage,
             timer,
-            heads_observer,
             discovery_id,
             default_roundtrip_timeout,
             depth_metric,
@@ -667,17 +588,8 @@ impl<Sign, Sp, Store, Timer, Met, HeadsObserver, Trees, Ent>
 // Build methods (only available when all required fields are set)
 // -----------------------------------------------------------------------
 
-impl<
-    Sign,
-    Sp,
-    Store,
-    Policy,
-    Timer,
-    Metric: DepthMetric,
-    HeadsObserver: RemoteHeadsObserver,
-    Trees: TreeStoreSlot,
-    Ent,
-> SubductionBuilder<Sign, Sp, (Store, Arc<Policy>), Timer, Metric, HeadsObserver, Trees, Ent>
+impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees: TreeStoreSlot, Ent>
+    SubductionBuilder<Sign, Sp, (Store, Arc<Policy>), Timer, Metric, Trees, Ent>
 {
     /// Build a [`Subduction`] instance with the default [`SyncHandler`].
     ///
@@ -686,6 +598,13 @@ impl<
     /// [`Subduction::listen`].
     ///
     /// Returns `(subduction, handler, listener_future, manager_future)`.
+    ///
+    /// To follow remote peers' heads, read [`Subduction::remote_heads`], or
+    /// drive an async observer from it on its own task:
+    ///
+    /// ```ignore
+    /// tokio::spawn(Sendable::run_remote_heads_observer(sd.remote_heads(), my_observer));
+    /// ```
     ///
     /// # Type Parameters
     ///
@@ -718,7 +637,6 @@ impl<
                     Config<Store, Policy, Sign, Timer, Sp, Trees::Store, Ent>,
                     Conn,
                     Metric,
-                    HeadsObserver,
                 >,
                 Metric,
             >,
@@ -729,7 +647,6 @@ impl<
                 Config<Store, Policy, Sign, Timer, Sp, Trees::Store, Ent>,
                 Conn,
                 Metric,
-                HeadsObserver,
             >,
         >,
         ListenerFuture<'a, Async>,
@@ -747,7 +664,6 @@ impl<
                     Config<Store, Policy, Sign, Timer, Sp, Trees::Store, Ent>,
                     Conn,
                     Metric,
-                    HeadsObserver,
                 >,
                 Metric,
             >,
@@ -766,14 +682,12 @@ impl<
             Config<Store, Policy, Sign, Timer, Sp, Trees::Store, Ent>,
             Conn,
             Metric,
-            HeadsObserver,
         >: Handler<Async, Conn, Message = SyncMessage> + RemoteHeadsNotifier<Async>,
         <SyncHandler<
             Async,
             Config<Store, Policy, Sign, Timer, Sp, Trees::Store, Ent>,
             Conn,
             Metric,
-            HeadsObserver,
         > as Handler<Async, Conn>>::HandlerError:
             Into<ListenError<Async, Store, Conn, SyncMessage>>,
         ManagedConnection<Conn, Async, Timer>: ManagedCall<
@@ -781,7 +695,7 @@ impl<
                 SyncMessage,
                 SendError = <Conn as Connection<Async, SyncMessage>>::SendError,
             >,
-    {
+{
         let minimized_tree_store = self.minimized_tree_store.into_store(&self.entropy);
 
         let connections = LinkRegistry::default();
@@ -795,13 +709,12 @@ impl<
             minimized_tree_store.clone(),
             self.spawner.clone(),
         );
-        let mut handler = SyncHandler::with_remote_heads_observer(
+        let mut handler = SyncHandler::new(
             minimized_tree_store.clone(),
             connections.view(),
             subscriptions.clone(),
             storage.clone(),
             self.depth_metric.clone(),
-            self.heads_observer,
             self.spawner.clone(),
         );
         if let Some(counter) = self.send_counter {
@@ -833,16 +746,7 @@ impl<
 }
 
 impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees: TreeStoreSlot, Ent>
-    SubductionBuilder<
-        Sign,
-        Sp,
-        (Store, Arc<Policy>),
-        Timer,
-        Metric,
-        NoRemoteHeadsObserver,
-        Trees,
-        Ent,
-    >
+    SubductionBuilder<Sign, Sp, (Store, Arc<Policy>), Timer, Metric, Trees, Ent>
 {
     /// Build a [`Subduction`] instance with a custom [`Handler`].
     ///
@@ -850,12 +754,6 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees: TreeStoreSlot, 
     /// custom handler implementation.
     ///
     /// Returns `(subduction, listener_future, manager_future)`.
-    ///
-    /// Only available while no [`heads_observer`](Self::heads_observer)
-    /// has been set: this method takes a pre-built handler, so a
-    /// builder-held observer would be silently discarded. Attach an
-    /// observer to the handler itself instead (e.g. via
-    /// [`SyncHandler::with_remote_heads_observer`]).
     ///
     /// The [`PeerCounter`] passed via [`send_counter`](Self::send_counter)
     /// (or a fresh default) is used for `Subduction`. If your custom
@@ -958,17 +856,8 @@ impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees: TreeStoreSlot, 
     }
 }
 
-impl<
-    Sign,
-    Sp,
-    Store,
-    Policy,
-    Timer,
-    Metric: DepthMetric,
-    HeadsObserver: RemoteHeadsObserver,
-    Trees: TreeStoreSlot,
-    Ent,
-> SubductionBuilder<Sign, Sp, (Store, Arc<Policy>), Timer, Metric, HeadsObserver, Trees, Ent>
+impl<Sign, Sp, Store, Policy, Timer, Metric: DepthMetric, Trees: TreeStoreSlot, Ent>
+    SubductionBuilder<Sign, Sp, (Store, Arc<Policy>), Timer, Metric, Trees, Ent>
 {
     /// Build a [`Subduction`] instance with a composed [`Handler`].
     ///
@@ -1003,7 +892,6 @@ impl<
                     Config<Store, Policy, Sign, Timer, Sp, Trees::Store, Ent>,
                     Conn,
                     Metric,
-                    HeadsObserver,
                 >,
             >,
         ) -> (Arc<Hdl>, X),
@@ -1054,14 +942,12 @@ impl<
             Config<Store, Policy, Sign, Timer, Sp, Trees::Store, Ent>,
             Conn,
             Metric,
-            HeadsObserver,
         >: Handler<Async, Conn, Message = SyncMessage> + RemoteHeadsNotifier<Async>,
         <SyncHandler<
             Async,
             Config<Store, Policy, Sign, Timer, Sp, Trees::Store, Ent>,
             Conn,
             Metric,
-            HeadsObserver,
         > as Handler<Async, Conn>>::HandlerError:
             Into<ListenError<Async, Store, Conn, SyncMessage>>,
         ManagedConnection<Conn, Async, Timer>: ManagedCall<
@@ -1069,7 +955,7 @@ impl<
                 Hdl::Message,
                 SendError = <Conn as Connection<Async, Hdl::Message>>::SendError,
             >,
-    {
+{
         let minimized_tree_store = self.minimized_tree_store.into_store(&self.entropy);
 
         let connections = LinkRegistry::default();
@@ -1083,13 +969,12 @@ impl<
             minimized_tree_store.clone(),
             self.spawner.clone(),
         );
-        let mut sync_handler = SyncHandler::with_remote_heads_observer(
+        let mut sync_handler = SyncHandler::new(
             minimized_tree_store.clone(),
             connections.view(),
             subscriptions.clone(),
             storage.clone(),
             self.depth_metric.clone(),
-            self.heads_observer,
             self.spawner.clone(),
         );
         if let Some(counter) = self.send_counter {

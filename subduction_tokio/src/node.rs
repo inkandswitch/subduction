@@ -23,6 +23,7 @@ use subduction_core::{
     handshake::audience::Audience,
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
+    remote_heads::RemoteHeadsStream,
     storage::traits::Storage,
     subduction::batch::{AddOptions, Batch},
     timeout::call::CallTimeout,
@@ -466,6 +467,21 @@ impl NodeHandle {
         id: SedimentreeId,
     ) -> Result<subduction_core::watch::WatchStream, Error> {
         self.operation(move |core| Box::pin(async move { Ok(core.load_and_watch(id)) }))
+            .await
+    }
+
+    /// Follow changes to connected peers' heads, from now on.
+    ///
+    /// Each stream has its own bounded queue holding the latest unread heads
+    /// per `(peer, sedimentree)`, so a slow reader sees the newest heads and
+    /// never holds up sync. Drop the stream to unsubscribe; it ends when the
+    /// node shuts down. To drive an async callback instead, pass the stream to
+    /// [`RunRemoteHeadsObserver::run_remote_heads_observer`](crate::RunRemoteHeadsObserver::run_remote_heads_observer).
+    ///
+    /// # Errors
+    /// Returns a lifecycle error if admission is closed.
+    pub async fn remote_heads(&self) -> Result<RemoteHeadsStream, Error> {
+        self.operation(move |core| Box::pin(async move { Ok(core.remote_heads()) }))
             .await
     }
 

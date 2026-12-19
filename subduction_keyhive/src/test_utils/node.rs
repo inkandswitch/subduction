@@ -46,7 +46,7 @@ use subduction_core::{
     effects::config::Config,
     handler::{Handler, sync::SyncHandler},
     peer::id::PeerId,
-    remote_heads::{RemoteHeads, RemoteHeadsNotifier},
+    remote_heads::{RemoteHeads, RemoteHeadsNotifier, RemoteHeadsStream},
     storage::memory::MemoryStorage,
     subduction::{
         Subduction,
@@ -300,8 +300,8 @@ impl Node<ChannelTransport> {
         if accepted.is_err() {
             // Undo our half, so a refused connection leaves no live peer
             // behind that later syncs would send into and time out on.
+            // Fires `on_peer_disconnect`, which also cleans up keyhive.
             let Ok(_) = self.subduction.disconnect_from_peer(&other.peer_id()).await;
-            self.keyhive_handler.remove_peer(other.peer_id()).await;
         }
         accepted
     }
@@ -487,6 +487,14 @@ impl<T: NodeTransport> RemoteHeadsNotifier<Sendable> for NodeHandler<T> {
         heads: RemoteHeads,
     ) -> BoxFuture<'_, ()> {
         RemoteHeadsNotifier::<Sendable>::notify_remote_heads(self.sync.as_ref(), id, peer, heads)
+    }
+
+    fn subscribe_remote_heads(&self) -> RemoteHeadsStream {
+        RemoteHeadsNotifier::<Sendable>::subscribe_remote_heads(self.sync.as_ref())
+    }
+
+    fn close_remote_heads(&self) {
+        RemoteHeadsNotifier::<Sendable>::close_remote_heads(self.sync.as_ref());
     }
 }
 

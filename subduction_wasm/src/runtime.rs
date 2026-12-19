@@ -164,6 +164,10 @@ impl Runtime {
     pub(crate) fn spawner(&self) -> WasmSpawn {
         self.0.spawner.clone()
     }
+    /// Whether `close` has started.
+    pub(crate) fn is_closing(&self) -> bool {
+        self.0.closing.get()
+    }
     pub(crate) fn ensure_open(&self) -> Result<(), JsValue> {
         if self.0.closing.get() {
             Err(closed_error())

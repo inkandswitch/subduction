@@ -14,13 +14,20 @@
 //! ([`Handler::on_peer_connect`]) as well as when it leaves. The marks are
 //! therefore per-session: values need only increase within one process, and
 //! a restarted sender may start again from zero. Seeding
-//! ([`PeerCounter::with_seed`]) is optional.
+//! ([`PeerCounter::with_seed`]) is optional, but recommended: see below.
 //!
 //! A peer's counter is never reset, even on full disconnect: one process may
 //! hold several connections to a peer at once, and a counter shared across
-//! them keeps reports ordered between resets. A new connection still resets
-//! the receiver's marks, so a report on an older connection that arrives
-//! after the reset can be delivered out of order.
+//! them keeps reports ordered between resets.
+//!
+//! Seed the counter from a clock where one is available. A new connection
+//! resets the receiver's marks, and a report still in flight from the
+//! sender's previous process can arrive after that reset. With a seeded
+//! counter the new process starts above anything the old one sent, so the
+//! stale report is filtered out. With an unseeded counter (`default`) both
+//! processes count from zero: the stale report can be delivered after newer
+//! ones, and the new process's reports are dropped until its counter passes
+//! it. The CLI, Tokio and Wasm nodes all seed.
 //!
 //! [`Handler::on_peer_connect`]: crate::handler::Handler::on_peer_connect
 //! [`SyncHandler`]: crate::handler::sync::SyncHandler
@@ -64,8 +71,8 @@ impl PeerCounter {
     /// Create a counter whose fresh per-peer entries start from `seed()`,
     /// evaluated once per peer at its first stamp.
     ///
-    /// Receivers reset their marks per connection, so no particular seed is
-    /// required; see the module docs.
+    /// Seed from a clock where one is available, so a restarted process
+    /// starts above anything its previous run sent; see the module docs.
     #[must_use]
     pub fn with_seed(seed: fn() -> u64) -> Self {
         Self(Arc::new(Inner {
@@ -118,9 +125,11 @@ const fn zero_seed() -> u64 {
 /// Wall-clock counter seed: microseconds since the Unix epoch. Opt-in for
 /// embedders via [`PeerCounter::with_seed`]; core never reads the clock.
 ///
-/// Not required for correctness: receivers clear their marks on each new
-/// connection (see the module docs). Not available on
-/// `wasm32-unknown-unknown` (`SystemTime::now()` panics there).
+/// Recommended: receivers clear their marks on each new connection, so an
+/// unseeded counter still works across restarts, but only a seeded one keeps
+/// a report in flight from a previous process from overriding newer ones
+/// (see the module docs). Not available on `wasm32-unknown-unknown`
+/// (`SystemTime::now()` panics there); seed from `Date.now()` instead.
 #[cfg(all(
     feature = "system_time",
     not(all(target_family = "wasm", target_os = "unknown"))
@@ -142,7 +151,8 @@ pub fn wall_clock_seed() -> u64 {
             tracing::warn!(
                 error = %e,
                 "system clock is before the Unix epoch; send counters are \
-                 unseeded and may be dropped as stale by peers after restart"
+                 unseeded, so a report still in flight from this process's \
+                 previous run can override newer ones at peers"
             );
             0
         }

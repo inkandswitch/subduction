@@ -30,7 +30,7 @@ use subduction_core::{
     handler::sync::SyncHandler,
     peer::id::PeerId,
     policy::open::OpenPolicy,
-    remote_heads::{RemoteHeads, RemoteHeadsNotifier},
+    remote_heads::{RemoteHeads, RemoteHeadsNotifier, RemoteHeadsStream},
     storage::memory::MemoryStorage,
     subduction::builder::SubductionBuilder,
 };
@@ -110,6 +110,14 @@ impl RemoteHeadsNotifier<Sendable> for GatedHandler {
         heads: RemoteHeads,
     ) -> BoxFuture<'_, ()> {
         Box::pin(async move { self.inner.notify_remote_heads(id, peer, heads).await })
+    }
+
+    fn subscribe_remote_heads(&self) -> RemoteHeadsStream {
+        self.inner.subscribe_remote_heads()
+    }
+
+    fn close_remote_heads(&self) {
+        self.inner.close_remote_heads();
     }
 }
 

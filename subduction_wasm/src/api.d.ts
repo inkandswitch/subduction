@@ -8,10 +8,13 @@ export interface SubductionOptions {
     ephemeralPolicy?: EphemeralPolicy;
     /**
      * Called when a remote peer's heads for a sedimentree change, with `heads`
-     * sorted and deduplicated. Return quickly and do not call back into
-     * Subduction synchronously; schedule such calls (e.g. `queueMicrotask`).
+     * sorted and deduplicated. Calls are sequential: a returned Promise is
+     * awaited before the next call, and may call back into Subduction (e.g.
+     * `syncWithPeer`). While it runs, newer heads for the same peer and tree
+     * replace older pending ones. For a pull-based alternative, see
+     * `remoteHeads()`.
      */
-    onRemoteHeads?: (id: SedimentreeId, peer: PeerId, heads: CommitId[]) => void;
+    onRemoteHeads?: (id: SedimentreeId, peer: PeerId, heads: CommitId[]) => void | Promise<void>;
     onEphemeral?: (topic: Topic, sender: PeerId, payload: Uint8Array) => void;
     /**
      * A keyhive to run Subduction's keyhive sync protocol for. Keyhive frames
@@ -133,6 +136,8 @@ export class Subduction {
     /** The commit's depth under the node's hash metric; above zero marks a fragment boundary. */
     commitDepth(id: CommitId): number;
     loadAndWatch(id: SedimentreeId, options?: LoadAndWatchOptions): WatchStream;
+    /** Follow changes to remote peers' heads from now on; see `RemoteHeadsUpdates`. */
+    remoteHeads(options?: RemoteHeadsOptions): RemoteHeadsUpdates;
     syncWithPeer(peer: PeerId, id: SedimentreeId, options?: SyncOptions): Promise<PeerSyncResult>;
     syncWithAllPeers(id: SedimentreeId, options?: SyncOptions): Promise<PeerResults>;
     fullSyncWithPeer(peer: PeerId, options?: SyncOptions): Promise<PeerSyncResult>;

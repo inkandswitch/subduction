@@ -47,6 +47,7 @@ use crate::{
     },
     minimized_tree_store::MinimizedTreeStore,
     peer::id::PeerId,
+    policy::storage::StoragePolicy,
     spawn::Spawn,
     storage::{
         mutation::MutationError, powerbox::StoragePowerbox, putter::Putter, state::cache::Resident,
@@ -62,10 +63,7 @@ use crate::{
 use super::Handler;
 use crate::{
     peer::counter::PeerCounter,
-    remote_heads::{
-        FilteredHeadsNotifier, NoRemoteHeadsObserver, RemoteHeads, RemoteHeadsNotifier,
-        RemoteHeadsObserver,
-    },
+    remote_heads::{FilteredHeadsNotifier, RemoteHeads, RemoteHeadsNotifier, RemoteHeadsStream},
 };
 
 /// The default sync protocol handler for Subduction.
@@ -88,14 +86,13 @@ pub struct SyncHandler<
     E: HasMinimizedTreeStore<Async> + HasStoragePolicy<Async> + HasSpawner<Async> + HasStorage<Async>,
     Conn: Connection<Async, SyncMessage> + PartialEq + Clone + 'static,
     Metric: DepthMetric,
-    R: RemoteHeadsObserver = NoRemoteHeadsObserver,
 > {
     minimized_tree_store: E::MinimizedTreeStore,
     connections: LinkView<Conn, Async>,
     subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>>,
     storage: StoragePowerbox<E::Storage, E::Policy, Async>,
     depth_metric: Metric,
-    heads_notifier: FilteredHeadsNotifier<R>,
+    heads_notifier: FilteredHeadsNotifier,
     send_counter: PeerCounter,
     spawner: E::Spawner,
     /// Windowed per-peer counts of inbound `BatchSyncRequest`s; see
@@ -110,8 +107,7 @@ impl<
     E: HasMinimizedTreeStore<Async> + HasStoragePolicy<Async> + HasSpawner<Async> + HasStorage<Async>,
     Conn: Connection<Async, SyncMessage> + PartialEq + Clone + 'static,
     Metric: DepthMetric,
-    R: RemoteHeadsObserver,
-> Debug for SyncHandler<Async, E, Conn, Metric, R>
+> Debug for SyncHandler<Async, E, Conn, Metric>
 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SyncHandler").finish_non_exhaustive()
@@ -123,8 +119,7 @@ impl<
     E: HasMinimizedTreeStore<Async> + HasStoragePolicy<Async> + HasSpawner<Async> + HasStorage<Async>,
     Conn: Connection<Async, SyncMessage> + PartialEq + Clone + 'static,
     Metric: DepthMetric + Clone,
-    R: RemoteHeadsObserver + Clone,
-> Clone for SyncHandler<Async, E, Conn, Metric, R>
+> Clone for SyncHandler<Async, E, Conn, Metric>
 {
     fn clone(&self) -> Self {
         Self {
@@ -147,7 +142,7 @@ impl<
     E: HasMinimizedTreeStore<Async> + HasStoragePolicy<Async> + HasSpawner<Async> + HasStorage<Async>,
     Conn: Connection<Async, SyncMessage> + PartialEq + Clone + 'static,
     Metric: DepthMetric,
-> SyncHandler<Async, E, Conn, Metric, NoRemoteHeadsObserver>
+> SyncHandler<Async, E, Conn, Metric>
 {
     /// Create a new `SyncHandler` from shared state.
     ///
@@ -171,7 +166,7 @@ impl<
             subscriptions,
             storage,
             depth_metric,
-            heads_notifier: FilteredHeadsNotifier::new(NoRemoteHeadsObserver),
+            heads_notifier: FilteredHeadsNotifier::new(),
             send_counter: PeerCounter::default(),
             spawner,
             #[cfg(feature = "metrics")]
@@ -185,34 +180,14 @@ impl<
     E: HasMinimizedTreeStore<Async> + HasStoragePolicy<Async> + HasSpawner<Async> + HasStorage<Async>,
     Conn: Connection<Async, SyncMessage> + PartialEq + Clone + 'static,
     Metric: DepthMetric,
-    R: RemoteHeadsObserver,
-> SyncHandler<Async, E, Conn, Metric, R>
+> SyncHandler<Async, E, Conn, Metric>
 {
-    /// Create a new `SyncHandler` with a custom remote heads observer.
+    /// Subscribe to changes in remote peers' heads, from now on.
     ///
-    /// See [`RemoteHeadsObserver`] for the callback's obligations.
-    #[allow(clippy::type_complexity)]
-    pub fn with_remote_heads_observer(
-        minimized_tree_store: E::MinimizedTreeStore,
-        connections: LinkView<Conn, Async>,
-        subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>>,
-        storage: StoragePowerbox<E::Storage, E::Policy, Async>,
-        depth_metric: Metric,
-        remote_heads_observer: R,
-        spawner: E::Spawner,
-    ) -> Self {
-        Self {
-            minimized_tree_store,
-            connections,
-            subscriptions,
-            storage,
-            depth_metric,
-            heads_notifier: FilteredHeadsNotifier::new(remote_heads_observer),
-            send_counter: PeerCounter::default(),
-            spawner,
-            #[cfg(feature = "metrics")]
-            requestor_tally: Arc::default(),
-        }
+    /// See [`RemoteHeadsStream`].
+    #[must_use]
+    pub fn remote_heads(&self) -> RemoteHeadsStream {
+        self.heads_notifier.subscribe()
     }
 
     /// Replace the send counter (builder-style).
@@ -280,20 +255,17 @@ impl<
         Conn::RecvError: Send + 'static,
         Conn::DisconnectionError: Send + 'static,
         Metric: DepthMetric + Send + Sync,
-        R: RemoteHeadsObserver + Send + Sync,
     Local where
         E::Spawner: 'static,
         Conn: Connection<Local, SyncMessage> + PartialEq + Clone + Debug + 'static,
-        Metric: DepthMetric,
-        R: RemoteHeadsObserver
+        Metric: DepthMetric
 )]
 impl<
     Async: FutureForm,
     E: HasMinimizedTreeStore<Async> + HasStoragePolicy<Async> + HasSpawner<Async> + HasStorage<Async>,
     Conn,
     Metric,
-    R,
-> Handler<Async, Conn> for SyncHandler<Async, E, Conn, Metric, R>
+> Handler<Async, Conn> for SyncHandler<Async, E, Conn, Metric>
 {
     type Message = SyncMessage;
     type HandlerError = ListenError<Async, E::Storage, Conn, SyncMessage>;
@@ -318,13 +290,13 @@ impl<
     fn on_peer_connect(&self, peer: PeerId) -> Async::Future<'_, ()> {
         // A new connection may come from a restarted process whose counter
         // started over; its old marks would drop its reports as stale.
-        Async::from_future(async move { self.heads_notifier.remove_peer(peer).await })
+        Async::from_future(async move { self.heads_notifier.reset_peer(peer).await })
     }
 
     fn on_peer_disconnect(&self, peer: PeerId) -> Async::Future<'_, ()> {
         // The send counter survives (see `PeerCounter`); notifier entries are
-        // per-session.
-        Async::from_future(async move { self.heads_notifier.remove_peer(peer).await })
+        // per-session, and dropped once the peer has gone.
+        Async::from_future(async move { self.heads_notifier.forget_peer(peer).await })
     }
 }
 
@@ -348,20 +320,17 @@ impl<
         Conn::RecvError: Send + 'static,
         Conn::DisconnectionError: Send + 'static,
         Metric: DepthMetric + Send + Sync,
-        R: RemoteHeadsObserver + Send + Sync,
     Local where
         E::Spawner: 'static,
         Conn: Connection<Local, SyncMessage> + PartialEq + Clone + Debug + 'static,
-        Metric: DepthMetric,
-        R: RemoteHeadsObserver
+        Metric: DepthMetric
 )]
 impl<
     Async: FutureForm,
     E: HasMinimizedTreeStore<Async> + HasStoragePolicy<Async> + HasSpawner<Async> + HasStorage<Async>,
     Conn: Connection<Async, SyncMessage> + PartialEq + Clone + 'static,
     Metric: DepthMetric,
-    R: RemoteHeadsObserver,
-> RemoteHeadsNotifier<Async> for SyncHandler<Async, E, Conn, Metric, R>
+> RemoteHeadsNotifier<Async> for SyncHandler<Async, E, Conn, Metric>
 {
     fn notify_remote_heads(
         &self,
@@ -370,6 +339,14 @@ impl<
         heads: RemoteHeads,
     ) -> Async::Future<'_, ()> {
         Async::from_future(async move { self.heads_notifier.notify(id, peer, heads).await })
+    }
+
+    fn subscribe_remote_heads(&self) -> RemoteHeadsStream {
+        self.heads_notifier.subscribe()
+    }
+
+    fn close_remote_heads(&self) {
+        self.heads_notifier.close();
     }
 }
 
@@ -454,8 +431,7 @@ impl<
     E: HasMinimizedTreeStore<Async> + HasStoragePolicy<Async> + HasSpawner<Async> + HasStorage<Async>,
     Conn: Connection<Async, SyncMessage> + PartialEq + Clone + 'static,
     Metric: DepthMetric,
-    R: RemoteHeadsObserver,
-> SyncHandler<Async, E, Conn, Metric, R>
+> SyncHandler<Async, E, Conn, Metric>
 {
     #[allow(clippy::too_many_lines)]
     async fn dispatch(
@@ -571,8 +547,28 @@ impl<
                 None
             }
             SyncMessage::HeadsUpdate { id, heads } => {
-                tracing::debug!(peer = %from, tree = ?id, heads = heads.heads.len(), "peer reports heads");
-                self.heads_notifier.notify(id, from, heads).await;
+                // Unverified claims. A `HeadsUpdate` acknowledges commits or
+                // fragments we sent `from` for `id`, so a genuine one names a
+                // tree we hold; dropping the rest keeps a peer from filling
+                // the notifier with trees it made up. It must also come from
+                // a peer allowed to read the tree, since observers act on it
+                // (often by syncing with that peer, which needs the same
+                // permission): a peer allowed only to write gets its
+                // post-ingest ack dropped here.
+                if !self.holds(id).await {
+                    tracing::debug!(peer = %from, tree = ?id, "ignoring heads for a tree we don't hold");
+                } else if self
+                    .storage
+                    .policy()
+                    .authorize_fetch(from, id)
+                    .await
+                    .is_ok()
+                {
+                    tracing::debug!(peer = %from, tree = ?id, heads = heads.heads.len(), "peer reports heads");
+                    self.heads_notifier.notify(id, from, heads).await;
+                } else {
+                    tracing::debug!(peer = %from, tree = ?id, "ignoring heads from a peer not allowed to fetch the tree");
+                }
                 None
             }
         };
@@ -654,8 +650,9 @@ impl<
             .map_err(IoError::from)?;
 
         // Report heads only after the commit is verified, authorized, and
-        // stored. Other paths are weaker: `HeadsUpdate` reports without an
-        // authorization check, and `responder_heads` before ingest.
+        // stored. Other paths are weaker: `HeadsUpdate` is checked only that
+        // we hold the tree and the sender may read it, and `responder_heads`
+        // is reported before ingest.
         self.heads_notifier.notify(id, *from, sender_heads).await;
 
         let fanout = if was_new {
@@ -1237,6 +1234,23 @@ impl<
 
     async fn minimize_tree(&self, id: SedimentreeId) {
         ingest::minimize_tree(&self.minimized_tree_store, &self.depth_metric, id).await;
+    }
+
+    /// Whether this node holds tree `id`, even an empty one. A single storage
+    /// lookup: nothing is loaded into the tree store.
+    async fn holds(&self, id: SedimentreeId) -> bool {
+        match self
+            .storage
+            .local_fetcher(id)
+            .contains_sedimentree_id()
+            .await
+        {
+            Ok(held) => held,
+            Err(e) => {
+                tracing::warn!(tree = ?id, error = %e, "holds: storage lookup failed");
+                false
+            }
+        }
     }
 
     /// Compute the current heads for a sedimentree (without a counter).

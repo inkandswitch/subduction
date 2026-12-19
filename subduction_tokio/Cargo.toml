@@ -31,6 +31,7 @@ websocket = ["dep:subduction_websocket", "subduction_websocket/tokio_client_rust
 async-channel = { workspace = true, features = ["std"] }
 subduction_core = { workspace = true, features = ["test_utils"] }
 subduction_websocket = { workspace = true, features = ["tokio_server_rustls"] }
+testresult = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [[example]]

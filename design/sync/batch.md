@@ -24,8 +24,8 @@ sequenceDiagram
     Note right of B: Gather missing data
 
     B->>A: BatchSyncResponse { diff, requesting, responder_heads }
-    Note left of A: Store received data
     Note left of A: Notify heads observer (only on change)
+    Note left of A: Store received data
 
     A-->>B: LooseCommit / Fragment { sender_heads }
     Note right of B: Verify, authorize, store
@@ -219,9 +219,12 @@ WebRTC, relay).
 
 The `responder_heads` on `BatchSyncResponse` and the `sender_heads` on fire-and-forget
 `LooseCommit`/`Fragment` messages both carry `RemoteHeads`. The application receives
-heads notifications via `RemoteHeadsObserver::on_remote_heads(id, peer, heads)`,
+heads notifications through an async `RemoteHeadsObserver::on_remote_heads(id, peer, heads)`
+or a `RemoteHeadsStream` (`Subduction::remote_heads`, `remoteHeads()` in JS),
 filtered per `(peer, sedimentree)`: delivered only when the counter is newer
-*and* the heads differ from the last delivery.
+*and* the heads differ from the last delivery. Each consumer has its own queue
+holding the latest undelivered heads per `(peer, sedimentree)`, so a slow
+consumer sees the newest heads rather than a backlog and never delays sync.
 
 [`PeerCounter`]: ../../subduction_core/src/peer/counter.rs
 

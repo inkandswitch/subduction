@@ -43,7 +43,11 @@ export interface LoadAndWatchOptions {
     signal?: AbortSignal;
 }
 
-/** Async iterator over watch events, not a Web ReadableStream. */
+/**
+ * Async iterator over watch events, not a Web ReadableStream. Ends after
+ * `close()`, a `break`, or when the node closes (after the events already
+ * delivered to it).
+ */
 export interface WatchStream extends AsyncIterableIterator<WatchEvent> {
     /** Cancel observation. Started storage writes are not rolled back. */
     close(): void;
@@ -53,7 +57,12 @@ export interface WatchStream extends AsyncIterableIterator<WatchEvent> {
 #[wasm_bindgen(inline_js = r#"
 export function storedSignal(options) {
     const signal = options?.signal;
-    if (signal?.aborted) throw signal.reason;
+    if (signal == null) return undefined;
+    // Shape, not instanceof: a signal from another realm or a polyfill works too.
+    if (typeof signal.addEventListener !== 'function' || typeof signal.aborted !== 'boolean') {
+        throw new TypeError('signal: expected an AbortSignal');
+    }
+    if (signal.aborted) throw signal.reason;
     return signal;
 }
 export function storedIterator(driver, signal) {
@@ -116,6 +125,18 @@ extern "C" {
         driver: StoredUpdatesDriver,
         signal: JsValue,
     ) -> Result<JsStoredUpdates, JsValue>;
+
+    // The same iterator shell and signal check serve `remoteHeads`: they need
+    // only a driver with `next()` and `close()`.
+    #[wasm_bindgen(catch, js_name = storedSignal)]
+    pub(crate) fn heads_signal(
+        options: Option<crate::remote_heads::JsRemoteHeadsOptions>,
+    ) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = storedIterator)]
+    pub(crate) fn heads_iterator(
+        driver: crate::remote_heads::RemoteHeadsDriver,
+        signal: JsValue,
+    ) -> Result<crate::remote_heads::JsRemoteHeadsUpdates, JsValue>;
 }
 
 pub(crate) fn wrap(
@@ -154,6 +175,12 @@ impl core::fmt::Debug for StoredUpdatesDriver {
 #[wasm_bindgen]
 impl StoredUpdatesDriver {
     /// Serialize concurrent reads without retaining an exported-object borrow.
+    ///
+    /// Not run through the node's runtime, which would abort the read when
+    /// the node closes. Closing ends the core stream after the events still
+    /// buffered, with `LoadError::Closed`; while the node is closing that is
+    /// the end of iteration, not a failure. `Closed` from anything else (lost
+    /// storage observation) still rejects.
     pub fn next(&self) -> Promise {
         let stream = self.stream.clone();
         let runtime = self.runtime.clone();
@@ -162,28 +189,25 @@ impl StoredUpdatesDriver {
             if closed.get() {
                 return iterator_result(None);
             }
-            runtime
-                .run(async {
-                    let mut stream = stream.lock().await;
-                    let next = stream.next().await;
-                    if closed.get() {
-                        stream.close();
-                        return iterator_result(None);
-                    }
-                    let result = match next {
-                        Some(Ok(event)) => iterator_result(Some(event)),
-                        Some(Err(error)) => Err(load_error(&error)),
-                        None => iterator_result(None),
-                    };
-                    // Conversion may reenter close through JavaScript accessors.
-                    if closed.get() {
-                        stream.close();
-                        iterator_result(None)
-                    } else {
-                        result
-                    }
-                })
-                .await
+            let mut stream = stream.lock().await;
+            let next = stream.next().await;
+            if closed.get() {
+                stream.close();
+                return iterator_result(None);
+            }
+            let result = match next {
+                Some(Ok(event)) => iterator_result(Some(event)),
+                Some(Err(LoadError::Closed)) if runtime.is_closing() => iterator_result(None),
+                Some(Err(error)) => Err(load_error(&error)),
+                None => iterator_result(None),
+            };
+            // Conversion may reenter close through JavaScript accessors.
+            if closed.get() {
+                stream.close();
+                iterator_result(None)
+            } else {
+                result
+            }
         })
     }
 
