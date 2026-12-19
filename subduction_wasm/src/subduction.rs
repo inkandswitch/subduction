@@ -52,7 +52,9 @@ use sedimentree_core::{
 };
 use sedimentree_wasm::storage::{JsStorage, JsStorageError};
 use subduction_core::{
+    authenticated::Authenticated,
     collections::bounded_sharded_map::BoundedShardedMap,
+    connection::{managed::CallError, stats::SyncStats},
     effects::config::Config,
     handler::sync::SyncHandler,
     handshake::audience::DiscoveryId,
@@ -101,6 +103,16 @@ pub type NodeConnection = MessageTransport<ManagedTransport>;
 pub type PeerSyncResult = PeerSyncEntry<NodeConnection, Local, JsTransportError>;
 /// Core broadcast result, without a JS map wrapper.
 pub type PeerSyncResults = PerPeerSync<NodeConnection, Local, JsTransportError>;
+/// Core result of syncing every known tree: whether any tree synced, the
+/// combined stats, and every call error.
+pub type FullSyncResult = (
+    bool,
+    SyncStats,
+    Vec<(
+        Authenticated<NodeConnection, Local>,
+        CallError<JsTransportError>,
+    )>,
+);
 /// The effects every Wasm node is built from.
 pub(crate) type WasmEffects =
     Config<JsStorage, JsPolicy, JsSigner, JsTimeout, WasmSpawn, WasmTreeStore, WasmEntropySource>;
@@ -636,7 +648,7 @@ impl Node {
         peer: &PeerId,
         subscribe: Option<bool>,
         timeout: Option<u32>,
-    ) -> Result<PeerSyncResult, JsValue> {
+    ) -> Result<FullSyncResult, JsValue> {
         self.runtime
             .run_value(async {
                 let (success, stats, errors, io_errors) = self
@@ -658,7 +670,7 @@ impl Node {
     pub async fn full_sync_with_all_peers(
         &self,
         timeout: Option<u32>,
-    ) -> Result<PeerSyncResult, JsValue> {
+    ) -> Result<FullSyncResult, JsValue> {
         self.runtime
             .run_value(async {
                 let (success, stats, errors, io_errors) = self

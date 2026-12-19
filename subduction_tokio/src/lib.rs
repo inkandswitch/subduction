@@ -32,6 +32,7 @@ pub use subduction_core::{
         RemoteHeads, RemoteHeadsEvent, RemoteHeadsObserver, RemoteHeadsStream,
         RunRemoteHeadsObserver,
     },
+    subduction::per_peer_sync::SyncOutcome,
     timeout::call::CallTimeout,
     watch::{LoadError, PeerState, PeerSyncState, StoredItem, WatchEvent, WatchStream},
 };

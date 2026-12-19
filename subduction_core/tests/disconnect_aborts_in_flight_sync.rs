@@ -36,7 +36,9 @@ use subduction_core::{
     policy::open::OpenPolicy,
     spawn::Spawn,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
+    subduction::{
+        Subduction, batch::AddOptions, builder::SubductionBuilder, per_peer_sync::SyncOutcome,
+    },
     test_utils::commit_record,
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
@@ -142,8 +144,9 @@ async fn disconnect_one_of_two_connections_cancels_only_its_pending_calls() -> T
     tokio::time::sleep(Duration::from_millis(50)).await;
     a.disconnect(&first).await?;
     let (success, _, errors) = tokio::time::timeout(BOUND, sync).await???;
-    assert!(
+    assert_eq!(
         success,
+        SyncOutcome::Synced,
         "must fall back to the still-live physical connection"
     );
     assert!(matches!(
@@ -200,7 +203,11 @@ async fn disconnect_from_peer_cancels_in_flight_sync_with_all_peers() -> TestRes
     let (success, _stats, conn_errs) = result
         .get(&b_peer)
         .expect("wedged peer must be present in the result map");
-    assert!(!success, "peer should not have succeeded");
+    assert_eq!(
+        *success,
+        SyncOutcome::Unavailable,
+        "peer should not have synced"
+    );
     assert_eq!(
         conn_errs.len(),
         1,
@@ -258,7 +265,11 @@ async fn disconnect_single_conn_when_last_cancels_in_flight_sync() -> TestResult
     let (success, _stats, conn_errs) = map
         .get(&b_peer)
         .expect("wedged peer must be present in the result map");
-    assert!(!success, "peer should not have succeeded");
+    assert_eq!(
+        *success,
+        SyncOutcome::Unavailable,
+        "peer should not have synced"
+    );
     assert!(
         matches!(
             conn_errs.first().map(|e| &e.1),
@@ -575,7 +586,11 @@ async fn shutdown_cancels_in_flight_sync_for_every_peer() -> TestResult {
     // Every peer present in the snapshot must report ResponseDropped.
     for peer in [b_peer, c_peer] {
         if let Some((success, _stats, conn_errs)) = map.get(&peer) {
-            assert!(!success, "peer {peer:?} should not have succeeded");
+            assert_eq!(
+                *success,
+                SyncOutcome::Unavailable,
+                "peer {peer:?} should not have synced"
+            );
             assert!(
                 matches!(
                     conn_errs.first().map(|e| &e.1),
@@ -903,7 +918,11 @@ async fn uncapped_sync_stays_pending_then_resolves_on_disconnect() -> TestResult
     let (success, _stats, conn_errs) = result
         .get(&b_peer)
         .expect("wedged peer must be present in the result map");
-    assert!(!success, "peer should not have succeeded");
+    assert_eq!(
+        *success,
+        SyncOutcome::Unavailable,
+        "peer should not have synced"
+    );
     assert!(
         matches!(conn_errs[0].1, CallError::ResponseDropped),
         "uncapped call must resolve as ResponseDropped on disconnect, \

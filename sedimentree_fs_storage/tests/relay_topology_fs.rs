@@ -26,6 +26,7 @@ use subduction_core::{
         Subduction,
         batch::{AddOptions, WriteSync},
         builder::SubductionBuilder,
+        per_peer_sync::SyncOutcome,
     },
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
@@ -128,8 +129,9 @@ impl RelayHarness {
             .r
             .sync_with_peer(&client.peer_id(), id, true, SYNC_TIMEOUT)
             .await?;
-        assert!(
+        assert_eq!(
             subscribed,
+            SyncOutcome::Synced,
             "failed to subscribe client and relay: {errors:?}"
         );
         Ok(())

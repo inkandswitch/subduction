@@ -38,7 +38,7 @@ fn test_batch_sync_response(req_id: RequestId) -> BatchSyncResponse {
     BatchSyncResponse {
         req_id,
         id: SedimentreeId::new([1u8; 32]),
-        result: SyncResult::NotFound,
+        result: SyncResult::Unauthorized,
         responder_heads: RemoteHeads::default(),
     }
 }

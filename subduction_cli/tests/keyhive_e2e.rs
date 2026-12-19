@@ -47,6 +47,7 @@ use subduction_core::{
         Subduction,
         batch::{AddOptions, WriteSync},
         builder::SubductionBuilder,
+        per_peer_sync::SyncOutcome,
     },
     test_utils::commit_record,
     timeout::call::CallTimeout,
@@ -132,14 +133,18 @@ async fn the_server_enforces_membership_it_learns_over_suk() -> TestResult {
     let id = tree(doc);
     commit(alice, id, 1).await?;
 
-    let (authorized, _) = sync_tree(alice, server_peer, id).await?;
-    assert!(!authorized, "the server has not heard of the document yet");
+    let (outcome, _) = sync_tree(alice, server_peer, id).await?;
+    assert_eq!(
+        outcome,
+        SyncOutcome::Unauthorized,
+        "the server has not heard of the document yet"
+    );
 
     alice.sync_keyhive().await?;
     until("the server authorizes alice", move || async move {
         sync_tree(alice, server_peer, id)
             .await
-            .is_ok_and(|(authorized, _)| authorized)
+            .is_ok_and(|(outcome, _)| outcome.is_synced())
     })
     .await?;
 
@@ -147,8 +152,12 @@ async fn the_server_enforces_membership_it_learns_over_suk() -> TestResult {
     // without keyhive stands in for a non-member: its request reaches the
     // server.
     let (mallory, _) = server.connect_open(0x13).await?;
-    let (authorized, _) = open_push(&mallory, server_peer, id, 7).await?;
-    assert!(!authorized, "a non-member is refused");
+    let (outcome, _) = open_push(&mallory, server_peer, id, 7).await?;
+    assert_eq!(
+        outcome,
+        SyncOutcome::Unauthorized,
+        "a non-member is refused"
+    );
 
     commit(bob, id, 2).await?;
 
@@ -205,18 +214,18 @@ async fn the_server_enforces_membership_it_learns_over_suk() -> TestResult {
     until("the server stops authorizing bob", move || async move {
         sync_tree(bob, server_peer, id)
             .await
-            .is_ok_and(|(authorized, _)| !authorized)
+            .is_ok_and(|(outcome, _)| outcome == SyncOutcome::Unauthorized)
     })
     .await?;
 
     commit(alice, id, 3).await?;
-    let (authorized, stats) = sync_tree(alice, server_peer, id).await?;
+    let (outcome, stats) = sync_tree(alice, server_peer, id).await?;
     assert!(
-        authorized && stats.commits_sent == 1,
+        outcome.is_synced() && stats.commits_sent == 1,
         "alice still publishes"
     );
-    let (authorized, _) = sync_tree(bob, server_peer, id).await?;
-    assert!(!authorized);
+    let (outcome, _) = sync_tree(bob, server_peer, id).await?;
+    assert_eq!(outcome, SyncOutcome::Unauthorized);
     assert_eq!(commit_count(bob, id).await, 2, "bob misses the new commit");
 
     server.stop()
@@ -276,7 +285,7 @@ async fn a_peered_server_follows_membership_from_its_peer() -> TestResult {
     until("server A stores alice's commit", move || async move {
         sync_tree(alice, peer_a, id)
             .await
-            .is_ok_and(|(authorized, _)| authorized)
+            .is_ok_and(|(outcome, _)| outcome.is_synced())
     })
     .await?;
 
@@ -308,7 +317,7 @@ async fn a_peered_server_follows_membership_from_its_peer() -> TestResult {
     until("server B stops authorizing bob", move || async move {
         sync_tree(bob, peer_b, id)
             .await
-            .is_ok_and(|(authorized, _)| !authorized)
+            .is_ok_and(|(outcome, _)| outcome == SyncOutcome::Unauthorized)
     })
     .await?;
 
@@ -329,19 +338,19 @@ async fn legacy_documents_need_no_membership() -> TestResult {
     legacy[..16].copy_from_slice(&[7; 16]);
     let id = SedimentreeId::new(legacy);
 
-    let (authorized, stats) = open_push(&carol, server_peer, id, 1).await?;
+    let (outcome, stats) = open_push(&carol, server_peer, id, 1).await?;
     assert!(
-        authorized && stats.commits_sent == 1,
+        outcome.is_synced() && stats.commits_sent == 1,
         "carol pushes her commit"
     );
 
     let dave = &dave;
     until("dave gets carol's commit", move || async move {
-        let authorized = dave
+        let synced = dave
             .sync_with_peer(&server_peer, id, false, SYNC_TIMEOUT)
             .await
-            .is_ok_and(|(authorized, _, _)| authorized);
-        authorized && dave.get_commits(id).await.is_some_and(|c| c.len() == 1)
+            .is_ok_and(|(outcome, _, _)| outcome.is_synced());
+        synced && dave.get_commits(id).await.is_some_and(|c| c.len() == 1)
     })
     .await?;
 
@@ -538,28 +547,28 @@ async fn commit(node: &LpNode, id: SedimentreeId, seed: u8) -> TestResult {
     Ok(())
 }
 
-/// Sync one tree with the server, both ways: whether the server authorized
-/// it, and what moved.
+/// Sync one tree with the server, both ways: how the round ended, and what
+/// moved.
 async fn sync_tree(
     node: &LpNode,
     server: PeerId,
     id: SedimentreeId,
-) -> TestResult<(bool, SyncStats)> {
-    let (authorized, stats, _errors) = node
+) -> TestResult<(SyncOutcome, SyncStats)> {
+    let (outcome, stats, _errors) = node
         .subduction
         .sync_with_peer(&server, id, false, SYNC_TIMEOUT)
         .await?;
-    Ok((authorized, stats))
+    Ok((outcome, stats))
 }
 
 /// Author a commit of `id` on a keyhive-free `client` and sync the tree with
-/// the server: whether the server authorized it, and what moved.
+/// the server: how the round ended, and what moved.
 async fn open_push(
     client: &OpenClient,
     server: PeerId,
     id: SedimentreeId,
     seed: u8,
-) -> TestResult<(bool, SyncStats)> {
+) -> TestResult<(SyncOutcome, SyncStats)> {
     client
         .add(
             id,
@@ -574,10 +583,10 @@ async fn open_push(
             },
         )
         .await?;
-    let (authorized, stats, _errors) = client
+    let (outcome, stats, _errors) = client
         .sync_with_peer(&server, id, false, SYNC_TIMEOUT)
         .await?;
-    Ok((authorized, stats))
+    Ok((outcome, stats))
 }
 
 async fn commit_count(node: &LpNode, id: SedimentreeId) -> usize {

@@ -34,6 +34,7 @@ use subduction_core::{
     subduction::{
         batch::{AddOptions, Batch},
         builder::SubductionBuilder,
+        per_peer_sync::SyncOutcome,
     },
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
@@ -383,16 +384,22 @@ async fn main() -> Result<()> {
             .add(sed_id, batch, AddOptions::default())
             .await
             .map_err(|e| eyre!("upload failed: {e}"))?;
-        let (synced, _, errors) = subduction
+        let (outcome, _, errors) = subduction
             .sync_with_peer(&server_peer_id, sed_id, true, CallTimeout::Uncapped)
             .await
             .map_err(|e| eyre!("sync failed: {e}"))?;
-        match (synced, errors.first()) {
-            (true, _) => Ok(()),
-            (false, Some((_, error))) => Err(eyre!("sync failed: {error}")),
-            (false, None) => Err(eyre!(
-                "sync failed: no connection to the server, or it refused the document"
+        match (outcome, errors.first()) {
+            (SyncOutcome::Synced, _) => Ok(()),
+            (SyncOutcome::Unauthorized, _) => Err(eyre!(
+                "sync failed: the server doesn't authorize this client for the document"
             )),
+            (SyncOutcome::Excluded, _) => {
+                Err(eyre!("sync failed: local policy excludes the server"))
+            }
+            (SyncOutcome::Unavailable, Some((_, error))) => Err(eyre!("sync failed: {error}")),
+            (SyncOutcome::Unavailable, None) => {
+                Err(eyre!("sync failed: no connection to the server"))
+            }
         }
     })
     .await

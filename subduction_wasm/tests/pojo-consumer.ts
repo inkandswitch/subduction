@@ -57,7 +57,7 @@ async function read() {
                 peer.peerId.toLowerCase();
                 const status: PeerSyncState = peer.status;
                 switch (status.state) {
-                    case 'syncing': case 'synced': case 'unavailable': case 'excluded': break;
+                    case 'syncing': case 'synced': case 'unauthorized': case 'unavailable': case 'excluded': break;
                     default: { const exhaustive: never = status; void exhaustive; }
                 }
             });

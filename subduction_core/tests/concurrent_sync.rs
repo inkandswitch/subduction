@@ -42,6 +42,7 @@ use subduction_core::{
         Subduction,
         batch::{AddOptions, WriteSync},
         builder::SubductionBuilder,
+        per_peer_sync::SyncOutcome,
     },
     test_utils::commit_record,
     timeout::call::CallTimeout,
@@ -525,7 +526,7 @@ async fn many_independent_sync_with_peer_calls_are_concurrent() -> TestResult {
 
     let mut success_count = 0;
     while let Some(result) = StreamExt::next(&mut sync_futures).await {
-        if let Ok((true, _stats, _errs)) = result {
+        if let Ok((SyncOutcome::Synced, _stats, _errs)) = result {
             success_count += 1;
         }
     }

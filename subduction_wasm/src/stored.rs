@@ -17,9 +17,11 @@ const TYPES: &str = r#"
 /** Document-sync progress, not continuous replica equality. No built-in peer deadline. */
 export type PeerSyncState =
     | { state: "syncing" }
-    /** Accepted local processing completed, possibly with no data or an explicit
-     * missing-document response. Later data may still arrive. */
+    /** Accepted local processing completed, possibly with no data (the peer may
+     * not have the document). Later data may still arrive. */
     | { state: "synced" }
+    /** The peer doesn't authorize this node to fetch the document. */
+    | { state: "unauthorized" }
     | { state: "unavailable" }
     | { state: "excluded" };
 
@@ -268,6 +270,7 @@ fn iterator_result(event: Option<WatchEvent>) -> Result<JsValue, JsValue> {
                     let state = match peer.status {
                         PeerSyncState::Syncing => "syncing",
                         PeerSyncState::Synced => "synced",
+                        PeerSyncState::Unauthorized => "unauthorized",
                         PeerSyncState::Unavailable => "unavailable",
                         PeerSyncState::Excluded => "excluded",
                     };
@@ -299,6 +302,7 @@ mod tests {
         for (status, expected) in [
             (PeerSyncState::Syncing, "syncing"),
             (PeerSyncState::Synced, "synced"),
+            (PeerSyncState::Unauthorized, "unauthorized"),
             (PeerSyncState::Unavailable, "unavailable"),
             (PeerSyncState::Excluded, "excluded"),
         ] {

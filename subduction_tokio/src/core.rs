@@ -23,6 +23,7 @@ use subduction_core::{
         Subduction,
         batch::{AddOptions, Batch},
         builder::SubductionBuilder,
+        per_peer_sync::SyncOutcome,
     },
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
@@ -40,8 +41,8 @@ type Node<S, P> =
 /// Existing local-response sync result, not a remote acknowledgement.
 #[derive(Debug, Clone)]
 pub struct PeerSyncReport {
-    /// Whether the core completed an exchange. Rejected items may be skipped.
-    pub success: bool,
+    /// How the round ended. When synced, rejected items may still be skipped.
+    pub outcome: SyncOutcome,
     /// Core statistics; received counts are offered rather than accepted items.
     pub stats: SyncStats,
     /// Request/response call failures. The existing core may log other failures.
@@ -140,13 +141,13 @@ where
         timeout: CallTimeout,
     ) -> BoxFuture<'_, Result<PeerSyncReport, Error>> {
         Box::pin(async move {
-            let (success, stats, errors) = self
+            let (outcome, stats, errors) = self
                 .0
                 .sync_with_peer(&peer, id, subscribe, timeout)
                 .await
                 .map_err(|e| Error::with_source(ErrorKind::Operation, "sync", e))?;
             Ok(PeerSyncReport {
-                success,
+                outcome,
                 stats,
                 transport_errors: errors
                     .into_iter()

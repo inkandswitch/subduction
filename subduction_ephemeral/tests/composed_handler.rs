@@ -326,7 +326,7 @@ fn try_as_batch_sync_response_extracts_from_sync() {
     let resp = BatchSyncResponse {
         req_id,
         id: SedimentreeId::new([1; 32]),
-        result: SyncResult::NotFound,
+        result: SyncResult::Unauthorized,
         responder_heads: RemoteHeads::default(),
     };
 

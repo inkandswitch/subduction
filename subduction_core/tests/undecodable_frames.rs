@@ -41,6 +41,7 @@ use subduction_core::{
         Subduction,
         batch::{AddOptions, WriteSync},
         builder::SubductionBuilder,
+        per_peer_sync::SyncOutcome,
     },
     test_utils::{commit_record, make_signer},
     timeout::call::CallTimeout,
@@ -190,7 +191,7 @@ async fn sync_through_stale_frames() -> TestResult<Outcome> {
     let (synced, _, errors) = b
         .sync_with_peer(&peer_a, id, true, CallTimeout::Default)
         .await?;
-    assert!(synced, "sync failed: {errors:?}");
+    assert_eq!(synced, SyncOutcome::Synced, "sync failed: {errors:?}");
     assert_eq!(commit_count(&b, id).await, usize::from(COMMITS));
 
     // The link was never dropped: a forwarded write still crosses it.

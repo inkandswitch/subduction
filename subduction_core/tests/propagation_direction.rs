@@ -32,7 +32,7 @@ use subduction_core::{
     },
     peer::id::PeerId,
     remote_heads::RemoteHeads,
-    subduction::batch::AddOptions,
+    subduction::{batch::AddOptions, per_peer_sync::SyncOutcome},
     test_utils::{
         ChannelConn, TestNode, attach_mock, commit_record, dial, fragment_record, make_blob,
         make_head, make_signer, spawn_channel_node, spawn_mock_node, subscribe_request, wait_until,
@@ -302,7 +302,7 @@ async fn relay_forwards_data_it_pulled_from_upstream() -> TestResult {
 
     // The initial response must include X, not complete empty and push later.
     let (success, _, _) = a.sync_with_peer(&r_peer, x, true, SYNC_TIMEOUT).await?;
-    assert!(success);
+    assert_eq!(success, SyncOutcome::Synced);
     assert!(has(&r, x).await, "R should pull X from B");
     assert!(
         has(&a, x).await,
@@ -415,7 +415,7 @@ async fn relay_forwards_fragments_it_pulled_from_upstream() -> TestResult {
     .await?;
 
     let (success, _, _) = a.sync_with_peer(&r_peer, x, true, SYNC_TIMEOUT).await?;
-    assert!(success);
+    assert_eq!(success, SyncOutcome::Synced);
     assert!(
         has_fragment(&r, x).await,
         "R should pull the fragment from B"

@@ -17,7 +17,7 @@ use subduction_core::{
     policy::open::OpenPolicy,
     remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
-    subduction::{batch::AddOptions, builder::SubductionBuilder},
+    subduction::{batch::AddOptions, builder::SubductionBuilder, per_peer_sync::SyncOutcome},
     test_utils::{
         ChannelConn, MockConn, TestNode, attach_mock, commit_record, dial, make_blob, make_head,
         make_signer, spawn_channel_node, spawn_mock_node, subscribe_request, wait_until,
@@ -339,8 +339,9 @@ async fn directed_relay_cycle_does_not_deadlock() -> TestResult {
         client.sync_with_peer(&ap, id, true, CallTimeout::Default),
     )
     .await??;
-    assert!(
+    assert_eq!(
         success,
+        SyncOutcome::Synced,
         "cycle must yield a response, not a caller timeout: {errors:?}"
     );
     // The downstream response alone is not sufficient: all propagation calls
@@ -378,7 +379,7 @@ async fn multi_hop_response_contains_document() -> TestResult {
         client.sync_with_peer(&ap, id, true, CallTimeout::Default),
     )
     .await??;
-    assert!(success);
+    assert_eq!(success, SyncOutcome::Synced);
     assert_eq!(client.get_commits(id).await.map(|c| c.len()), Some(1));
     Ok(())
 }

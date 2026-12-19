@@ -42,7 +42,9 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::{memory::MemoryStorage, traits::Storage},
-    subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
+    subduction::{
+        Subduction, batch::AddOptions, builder::SubductionBuilder, per_peer_sync::SyncOutcome,
+    },
     test_utils::commit_record,
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
@@ -345,7 +347,7 @@ async fn responder_serves_resident_tree_without_bulk_scans() -> TestResult {
             CallTimeout::TimeoutMillis(2_000),
         )
         .await?;
-    assert!(synced, "sync should reach Bob");
+    assert_eq!(synced, SyncOutcome::Synced, "sync should reach Bob");
     assert!(send_errors.is_empty(), "no send errors expected");
 
     // Wait for convergence (Alice gains Bob's commit: 2 total).
@@ -429,7 +431,7 @@ async fn cold_clone_of_resident_tree_uses_bulk_scan() -> TestResult {
             CallTimeout::TimeoutMillis(5_000),
         )
         .await?;
-    assert!(synced, "sync should reach Bob");
+    assert_eq!(synced, SyncOutcome::Synced, "sync should reach Bob");
     assert!(send_errors.is_empty(), "no send errors expected");
 
     // Wait for the full clone to arrive.
@@ -505,7 +507,7 @@ async fn slow_path_warms_cache_for_subsequent_requests() -> TestResult {
             CallTimeout::TimeoutMillis(2_000),
         )
         .await?;
-    assert!(synced, "first sync should reach Bob");
+    assert_eq!(synced, SyncOutcome::Synced, "first sync should reach Bob");
     assert!(send_errors.is_empty(), "no send errors expected");
 
     // Wait for the clone to arrive (only ever poll Alice — polling Bob
@@ -529,7 +531,7 @@ async fn slow_path_warms_cache_for_subsequent_requests() -> TestResult {
             CallTimeout::TimeoutMillis(2_000),
         )
         .await?;
-    assert!(synced, "second sync should reach Bob");
+    assert_eq!(synced, SyncOutcome::Synced, "second sync should reach Bob");
     assert!(send_errors.is_empty(), "no send errors expected");
 
     // The responder's storage reads complete before its response is sent,
@@ -604,7 +606,11 @@ async fn cache_ahead_of_storage_omits_phantom_items() -> TestResult {
             CallTimeout::TimeoutMillis(2_000),
         )
         .await?;
-    assert!(synced, "sync must succeed despite the phantom item");
+    assert_eq!(
+        synced,
+        SyncOutcome::Synced,
+        "sync must succeed despite the phantom item"
+    );
     assert!(send_errors.is_empty(), "no send errors expected");
 
     // The kept commit arrives; the phantom never can.
@@ -694,7 +700,7 @@ async fn moderate_diff_on_large_tree_stays_on_point_reads() -> TestResult {
             CallTimeout::TimeoutMillis(5_000),
         )
         .await?;
-    assert!(synced, "sync should reach Bob");
+    assert_eq!(synced, SyncOutcome::Synced, "sync should reach Bob");
     assert!(send_errors.is_empty(), "no send errors expected");
 
     // Wait for Alice to converge to the full tree.

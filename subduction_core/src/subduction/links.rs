@@ -593,7 +593,7 @@ mod routing_tests {
         let response = BatchSyncResponse {
             id: SedimentreeId::new([0; 32]),
             req_id: request,
-            result: SyncResult::NotFound,
+            result: SyncResult::Unauthorized,
             responder_heads: crate::remote_heads::RemoteHeads::default(),
         };
 

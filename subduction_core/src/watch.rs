@@ -62,8 +62,11 @@ pub enum PeerSyncState {
     /// At least one attempt is pending and no current connection has synced.
     Syncing,
     /// A current connection completed accepted local processing, possibly with
-    /// no data, or explicitly reported the document missing. Later data may arrive.
+    /// no data (the peer may not have the document). Later data may arrive.
     Synced,
+    /// No attempt remains pending or synced, and the peer refused at least one:
+    /// it doesn't authorize this node to fetch the document.
+    Unauthorized,
     /// No attempt remains pending or synced, and at least one failed or was
     /// refused remotely. This does not establish absence.
     Unavailable,

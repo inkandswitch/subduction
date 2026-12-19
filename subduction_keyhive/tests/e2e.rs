@@ -37,6 +37,7 @@ use subduction_core::{
         batch::{AddOptions, WriteSync},
         builder::SubductionBuilder,
         error::AddConnectionError,
+        per_peer_sync::SyncOutcome,
     },
     test_utils::commit_record,
     timeout::call::CallTimeout,
@@ -138,8 +139,12 @@ async fn the_server_admits_what_alice_grants() -> TestResult {
     let id = tree(*doc);
 
     alice.commit(id, 1).await?;
-    let authorized = alice.sync_tree(server, id).await?;
-    assert!(!authorized, "the server has not heard of the document yet");
+    let outcome = alice.sync_tree(server, id).await?;
+    assert_eq!(
+        outcome,
+        SyncOutcome::Unauthorized,
+        "the server has not heard of the document yet"
+    );
     stays(
         "the server stores nothing of a document it hasn't heard of",
         SETTLE_WINDOW,
@@ -150,8 +155,12 @@ async fn the_server_admits_what_alice_grants() -> TestResult {
     scene.alice_publishes().await?;
 
     let mallory = outsider(13, server).await?;
-    let authorized = outsider_syncs(&mallory, server, id, 7).await?;
-    assert!(!authorized, "a non-member is refused");
+    let outcome = outsider_syncs(&mallory, server, id, 7).await?;
+    assert_eq!(
+        outcome,
+        SyncOutcome::Unauthorized,
+        "a non-member is refused"
+    );
     assert_eq!(
         mallory.get_commits(id).await.map_or(0, |c| c.len()),
         1,
@@ -218,8 +227,12 @@ async fn the_server_refuses_bob_once_alice_revokes_him() -> TestResult {
     .await?;
 
     bob.commit(id, 4).await?;
-    let authorized = bob.sync_tree(server, id).await?;
-    assert!(!authorized, "the server refuses bob once revoked");
+    let outcome = bob.sync_tree(server, id).await?;
+    assert_eq!(
+        outcome,
+        SyncOutcome::Unauthorized,
+        "the server refuses bob once revoked"
+    );
     assert_eq!(
         bob.commit_count(id).await,
         2,
@@ -429,8 +442,8 @@ async fn strangers_connect_but_unrelayed_documents_stay_refused() -> TestResult 
     // pushes it without keyhive, under the same key.
     let id = tree(doc);
     let carol_unchecked = outsider(21, &server).await?;
-    let authorized = outsider_syncs(&carol_unchecked, &server, id, 1).await?;
-    assert!(!authorized);
+    let outcome = outsider_syncs(&carol_unchecked, &server, id, 1).await?;
+    assert_eq!(outcome, SyncOutcome::Unauthorized);
     assert_eq!(server.commit_count(id).await, 0);
     assert!(!server.keyhive.has_document(doc).await);
     Ok(())
@@ -575,7 +588,7 @@ impl Scene {
 
 trait TestNodeExt {
     async fn commit(&self, id: SedimentreeId, seed: u8) -> TestResult;
-    async fn sync_tree(&self, peer: &TestNode, id: SedimentreeId) -> TestResult<bool>;
+    async fn sync_tree(&self, peer: &TestNode, id: SedimentreeId) -> TestResult<SyncOutcome>;
     async fn commit_count(&self, id: SedimentreeId) -> usize;
 }
 
@@ -600,13 +613,12 @@ impl TestNodeExt for TestNode {
     }
 
     /// Sync one tree with `peer`, both ways.
-    /// Sync one tree with `peer`: whether `peer` authorized it.
-    async fn sync_tree(&self, peer: &TestNode, id: SedimentreeId) -> TestResult<bool> {
-        let (authorized, _stats, _errors) = self
+    async fn sync_tree(&self, peer: &TestNode, id: SedimentreeId) -> TestResult<SyncOutcome> {
+        let (outcome, _stats, _errors) = self
             .subduction
             .sync_with_peer(&peer.peer_id(), id, false, SYNC_TIMEOUT)
             .await?;
-        Ok(authorized)
+        Ok(outcome)
     }
 
     async fn commit_count(&self, id: SedimentreeId) -> usize {
@@ -739,14 +751,13 @@ async fn outsider(seed: u8, server: &TestNode) -> TestResult<Outsider> {
     Ok(client)
 }
 
-/// Author a commit of `id` on `client` and sync the tree with `server`:
-/// whether the server authorized the sync.
+/// Author a commit of `id` on `client` and sync the tree with `server`.
 async fn outsider_syncs(
     client: &Outsider,
     server: &TestNode,
     id: SedimentreeId,
     seed: u8,
-) -> TestResult<bool> {
+) -> TestResult<SyncOutcome> {
     client
         .add(
             id,
@@ -761,10 +772,10 @@ async fn outsider_syncs(
             },
         )
         .await?;
-    let (authorized, _, _) = client
+    let (outcome, _, _) = client
         .sync_with_peer(&server.peer_id(), id, false, SYNC_TIMEOUT)
         .await?;
-    Ok(authorized)
+    Ok(outcome)
 }
 
 const fn change(seed: u8) -> ChangeId {

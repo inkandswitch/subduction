@@ -15,6 +15,7 @@ use crate::{
         state::{Next, RecordKind, RecordRef, Watch, record_digest},
         traits::Storage,
     },
+    subduction::per_peer_sync::SyncOutcome,
     watch::{LoadError, PeerState, PeerSyncState, StoredItem, WatchEvent},
 };
 use alloc::{boxed::Box, string::ToString, sync::Arc, vec::Vec};
@@ -129,17 +130,28 @@ where
 /// sync APIs or the collecting loader's supplier readiness.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum RoundOutcome {
+    /// Whether the round stored content the node didn't have.
     Synced(bool),
-    NotFound,
+    Unauthorized,
     Unavailable,
     Excluded,
 }
 impl RoundOutcome {
     const fn status(self) -> PeerSyncState {
         match self {
-            Self::Synced(_) | Self::NotFound => PeerSyncState::Synced,
+            Self::Synced(_) => PeerSyncState::Synced,
+            Self::Unauthorized => PeerSyncState::Unauthorized,
             Self::Unavailable => PeerSyncState::Unavailable,
             Self::Excluded => PeerSyncState::Excluded,
+        }
+    }
+
+    pub(super) const fn outcome(self) -> SyncOutcome {
+        match self {
+            Self::Synced(_) => SyncOutcome::Synced,
+            Self::Unauthorized => SyncOutcome::Unauthorized,
+            Self::Unavailable => SyncOutcome::Unavailable,
+            Self::Excluded => SyncOutcome::Excluded,
         }
     }
 }
@@ -167,10 +179,11 @@ fn peer_states<Key>(known: &[Generation<Key>]) -> Vec<PeerState> {
 }
 
 const fn combine_status(a: PeerSyncState, b: PeerSyncState) -> PeerSyncState {
-    use PeerSyncState::{Excluded, Synced, Syncing, Unavailable};
+    use PeerSyncState::{Excluded, Synced, Syncing, Unauthorized, Unavailable};
     match (a, b) {
         (Synced, _) | (_, Synced) => Synced,
         (Syncing, _) | (_, Syncing) => Syncing,
+        (Unauthorized, _) | (_, Unauthorized) => Unauthorized,
         (Unavailable, _) | (_, Unavailable) => Unavailable,
         (Excluded, Excluded) => Excluded,
     }

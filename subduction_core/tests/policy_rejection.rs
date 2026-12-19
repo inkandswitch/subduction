@@ -35,7 +35,7 @@ use subduction_core::{
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
     storage::memory::MemoryStorage,
-    subduction::{batch::AddOptions, builder::SubductionBuilder},
+    subduction::{batch::AddOptions, builder::SubductionBuilder, per_peer_sync::SyncOutcome},
     test_utils::commit_record,
     timeout::call::CallTimeout,
 };
@@ -468,7 +468,11 @@ async fn requested_data_rejection(all_peers: bool) -> TestResult {
             node.sync_with_peer(&peer, id, false, CallTimeout::Default)
                 .await?
         };
-        assert!(success, "intentional rejection still completes the round");
+        assert_eq!(
+            success,
+            SyncOutcome::Synced,
+            "intentional rejection still completes the round"
+        );
         assert!(errors.is_empty());
         assert_eq!(stats.commits_sent + stats.fragments_sent, 0);
         Ok::<_, Box<dyn std::error::Error>>(())
