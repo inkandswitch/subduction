@@ -2,7 +2,8 @@
 use crate::{
     Error, ErrorKind,
     connector::{
-        AttemptGuard, AttemptScope, AuthenticationContext, Connector, RetryDecision, SharedSigner,
+        AttemptGuard, AttemptScope, AuthenticationContext, Connector, RetryDecision,
+        SharedEntropySource, SharedSigner,
     },
     core::{self, Core, PeerSyncReport},
     reconnect::{ConnectionHandle, ConnectionStatus, Logical, ReconnectPolicy},
@@ -27,7 +28,10 @@ use subduction_core::{
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
-use subduction_crypto::signer::Signer;
+use subduction_crypto::{
+    entropy::{EntropySource, OsEntropySource},
+    signer::Signer,
+};
 use tokio::{
     sync::{broadcast, oneshot, watch},
     time::Instant,
@@ -95,37 +99,54 @@ pub struct Unset;
 /// Type-state builder: storage, policy, and signer must all be explicitly set.
 #[derive(Debug)]
 #[must_use]
-pub struct NodeBuilder<S = Unset, P = Unset, G = Unset> {
+pub struct NodeBuilder<S = Unset, P = Unset, G = Unset, E = OsEntropySource> {
     storage: S,
     policy: P,
     signer: G,
+    entropy: E,
     config: Config,
 }
-impl<S, P, G> NodeBuilder<S, P, G> {
+impl<S, P, G, E> NodeBuilder<S, P, G, E> {
     /// Choose the local storage backend.
-    pub fn storage<T>(self, storage: T) -> NodeBuilder<T, P, G> {
+    pub fn storage<T>(self, storage: T) -> NodeBuilder<T, P, G, E> {
         NodeBuilder {
             storage,
             policy: self.policy,
             signer: self.signer,
+            entropy: self.entropy,
             config: self.config,
         }
     }
     /// Choose authorization; no open policy is selected implicitly.
-    pub fn policy<T>(self, policy: T) -> NodeBuilder<S, T, G> {
+    pub fn policy<T>(self, policy: T) -> NodeBuilder<S, T, G, E> {
         NodeBuilder {
             storage: self.storage,
             policy,
             signer: self.signer,
+            entropy: self.entropy,
             config: self.config,
         }
     }
     /// Choose a persistent or explicitly ephemeral identity.
-    pub fn signer<T>(self, signer: T) -> NodeBuilder<S, P, T> {
+    pub fn signer<T>(self, signer: T) -> NodeBuilder<S, P, T, E> {
         NodeBuilder {
             storage: self.storage,
             policy: self.policy,
             signer,
+            entropy: self.entropy,
+            config: self.config,
+        }
+    }
+    /// Draw the node's random bytes (handshake nonces, request ids, hash keys,
+    /// and reconnect jitter) from `entropy` instead of the platform's RNG.
+    ///
+    /// Pass a seeded `DeterministicEntropySource` to make a test reproducible.
+    pub fn entropy_source<T: EntropySource>(self, entropy: T) -> NodeBuilder<S, P, G, T> {
+        NodeBuilder {
+            storage: self.storage,
+            policy: self.policy,
+            signer: self.signer,
+            entropy,
             config: self.config,
         }
     }
@@ -166,6 +187,7 @@ struct Inner {
     tasks: Tasks,
     stop: CancellationToken,
     signer: SharedSigner,
+    entropy: SharedEntropySource,
     config: Config,
     status: watch::Sender<NodeStatus>,
     events: broadcast::Sender<NodeEvent>,
@@ -199,6 +221,7 @@ impl Node {
             storage: Unset,
             policy: Unset,
             signer: Unset,
+            entropy: OsEntropySource,
             config: Config::default(),
         }
     }
@@ -234,8 +257,9 @@ impl Drop for Node {
     }
 }
 
-impl<S, P, G> NodeBuilder<S, P, G>
+impl<S, P, G, E> NodeBuilder<S, P, G, E>
 where
+    E: EntropySource + Send + Sync + 'static,
     S: Storage<Sendable> + Send + Sync + fmt::Debug + 'static,
     S::Error: Send + Sync + 'static,
     P: ConnectionPolicy<Sendable> + StoragePolicy<Sendable> + Send + Sync + 'static,
@@ -279,10 +303,12 @@ where
         let stop = CancellationToken::new();
         let tasks = Tasks::new(stop.clone());
         let signer = SharedSigner::new(self.signer);
+        let entropy = SharedEntropySource::new(self.entropy);
         let core = core::build(
             self.storage,
             self.policy,
             signer.clone(),
+            entropy.clone(),
             &tasks,
             stop.clone(),
             self.config.roundtrip_timeout,
@@ -296,6 +322,7 @@ where
             tasks,
             stop,
             signer,
+            entropy,
             config: self.config,
             status: watch::channel(NodeStatus::Running).0,
             events: broadcast::channel(128).0,
@@ -685,6 +712,7 @@ async fn run_connection(
         let _attempt_guard = AttemptGuard(scope.clone());
         let auth = AuthenticationContext {
             signer: inner.signer.clone(),
+            entropy: inner.entropy.clone(),
             audience,
         };
         let attempt = async {
@@ -811,7 +839,7 @@ async fn run_connection(
             break Err(failure);
         }
         let delay = policy
-            .delay(failures)
+            .delay(failures, u32::from_le_bytes(inner.entropy.bytes()))
             .min(policy.max_elapsed.saturating_sub(start.elapsed()));
         failures += 1;
         generation += 1;

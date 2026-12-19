@@ -6,6 +6,7 @@
   wasm-bodge,
 }: let
   cargo = "${pkgs.cargo}/bin/cargo";
+  grep = "${pkgs.gnugrep}/bin/grep";
   # Grafana 13 replaced the `grafana-server` binary with a `server`
   # subcommand on the unified `grafana` binary.
   grafana-bin = "${pkgs.grafana}/bin/grafana";
@@ -725,22 +726,36 @@
       echo "========================================"
       echo ""
 
-      echo "===> [1/4] Checking sedimentree_core (no_std)..."
+      echo "===> [1/5] Checking sedimentree_core (no_std)..."
       ${cargo} check --package sedimentree_core --no-default-features
       echo "✓ sedimentree_core OK"
       echo ""
 
-      echo "===> [2/4] Checking subduction_core (no_std)..."
+      echo "===> [2/5] Checking subduction_core (no_std)..."
       ${cargo} check --package subduction_core --no-default-features
       echo "✓ subduction_core OK"
       echo ""
 
-      echo "===> [3/4] Checking sedimentree_wasm (wasm32)..."
+      echo "===> [3/5] Checking the core crates take no ambient randomness..."
+      ${cargo} check --package subduction_crypto --no-default-features
+      for pkg in sedimentree_core subduction_core subduction_crypto; do
+        # Capture first: a failed `cargo tree` must fail the check, not
+        # hand grep an empty input that reads as "no getrandom".
+        tree=$(${cargo} tree --package "$pkg" --no-default-features --edges normal)
+        if ${grep} -q getrandom <<<"$tree"; then
+          echo "$pkg depends on getrandom with its default features off" >&2
+          exit 1
+        fi
+      done
+      echo "✓ no getrandom without the feature"
+      echo ""
+
+      echo "===> [4/5] Checking sedimentree_wasm (wasm32)..."
       ${cargo} check --package sedimentree_wasm --target wasm32-unknown-unknown
       echo "✓ sedimentree_wasm OK"
       echo ""
 
-      echo "===> [4/4] Checking subduction_wasm (wasm32)..."
+      echo "===> [5/5] Checking subduction_wasm (wasm32)..."
       ${cargo} check --package subduction_wasm --target wasm32-unknown-unknown
       echo "✓ subduction_wasm OK"
       echo ""

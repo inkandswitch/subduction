@@ -2,8 +2,10 @@ use super::*;
 use crate::{
     authenticated::{Authenticated, Direction},
     connection::test_utils::{ChannelClosed, ChannelTransport, TokioSpawn, TokioTimeout},
+    effects::config::Config,
     handler::sync::SyncHandler,
-    handshake::rejection::RejectionReason,
+    handshake::{HandshakeMessage, rejection::RejectionReason},
+    minimized_tree_store::memory::MemoryMinimizedTreeStore,
     nonce_cache::NonceCache,
     policy::{connection::ConnectionPolicy, open::OpenPolicy, storage::StoragePolicy},
     remote_heads::RemoteHeads,
@@ -18,7 +20,10 @@ use std::{
     cell::OnceCell,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-use subduction_crypto::verified_author::VerifiedAuthor;
+use subduction_crypto::{
+    entropy::DeterministicEntropySource, signer::memory::MemorySigner,
+    verified_author::VerifiedAuthor,
+};
 use testresult::TestResult;
 
 std::thread_local! {
@@ -699,5 +704,78 @@ async fn cancelled_add_connection_does_not_leave_an_unread_link() -> TestResult 
     })
     .await?;
     assert!(local.connected_peer_ids().await.is_empty());
+    Ok(())
+}
+
+type SeededEffects = Config<
+    MemoryStorage,
+    OpenPolicy,
+    MemorySigner,
+    TokioTimeout,
+    TokioSpawn,
+    MemoryMinimizedTreeStore,
+    DeterministicEntropySource,
+>;
+
+type SeededNode = Arc<
+    Subduction<
+        'static,
+        Sendable,
+        SeededEffects,
+        ChannelConn,
+        SyncHandler<Sendable, SeededEffects, ChannelConn, CountLeadingZeroBytes>,
+    >,
+>;
+
+fn seeded_node(seed: u8) -> SeededNode {
+    let (node, _handler, listener, manager) = SubductionBuilder::new()
+        .signer(make_signer(1))
+        .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
+        .spawner(TokioSpawn)
+        .timer(TokioTimeout)
+        .entropy_source(DeterministicEntropySource::new([seed; 32]))
+        .build::<Sendable, ChannelConn>();
+    tokio::spawn(listener);
+    tokio::spawn(manager);
+    node
+}
+
+/// The random values of a supervised dial, from a node seeded with `seed`:
+/// the backoff after a failed open (as the time until the retry), and the
+/// nonce of the challenge the retry then sends.
+async fn dial_randomness(seed: u8) -> TestResult<(Duration, Nonce)> {
+    let node = seeded_node(seed);
+    let (script, open, attempts) = script();
+    let dial = node.dial(script, Audience::known(make_peer_id(2)), options()?)?;
+
+    open.try_send(Err(ChannelClosed))?;
+    attempts.recv().await?;
+    state(&dial, DialState::Backoff).await?;
+    let failed = tokio::time::Instant::now();
+    attempts.recv().await?;
+    let backoff = failed.elapsed();
+
+    let (ours, theirs) = ChannelTransport::pair();
+    open.try_send(Ok(ours))?;
+    let sent = theirs.recv_bytes().await?;
+    let HandshakeMessage::SignedChallenge(challenge) = HandshakeMessage::try_decode(&sent)? else {
+        return Err("expected a challenge".into());
+    };
+    let nonce = challenge.try_decode_trusted_payload()?.nonce;
+
+    dial.close().await;
+    Ok((backoff, nonce))
+}
+
+/// A dial's backoff jitter and handshake nonce come from the node's entropy:
+/// the same seed reproduces both, another seed changes both.
+#[tokio::test(start_paused = true)]
+async fn a_seeded_dial_backs_off_and_challenges_reproducibly() -> TestResult {
+    let (backoff, nonce) = dial_randomness(3).await?;
+    assert_eq!((backoff, nonce), dial_randomness(3).await?);
+
+    let (other_backoff, other_nonce) = dial_randomness(4).await?;
+    assert_ne!(other_backoff, backoff, "backoff jitter");
+    assert_ne!(other_nonce, nonce, "challenge nonce");
     Ok(())
 }

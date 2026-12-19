@@ -14,6 +14,7 @@ use subduction_core::{
     timestamp::TimestampSeconds,
     transport::Transport,
 };
+use subduction_crypto::nonce::Nonce;
 use subduction_http_longpoll::{
     client::HttpLongPollClient, session::SessionId, transport::HttpLongPollTransport,
 };
@@ -188,10 +189,11 @@ pub(crate) async fn connect_authenticated(
     url: &str,
     signer: &JsSigner,
     peer: &PeerId,
+    nonce: Nonce,
     spawner: &crate::runtime::WasmSpawn,
 ) -> Result<(Authenticated<HttpLongPollTransport, Local>, SessionId), LongPollTransportError> {
     let result = make_client(url)
-        .connect(signer, *peer, js_now())
+        .connect(signer, *peer, js_now(), nonce)
         .await
         .map_err(|e| LongPollTransportError::Connection(e.to_string()))?;
     spawner.spawn(result.poll_task);
@@ -202,11 +204,12 @@ pub(crate) async fn connect_discover_authenticated(
     url: &str,
     signer: &JsSigner,
     service: Option<String>,
+    nonce: Nonce,
     spawner: &crate::runtime::WasmSpawn,
 ) -> Result<(Authenticated<HttpLongPollTransport, Local>, SessionId), LongPollTransportError> {
     let service = service.unwrap_or_else(|| host_from_url(url));
     let result = make_client(url)
-        .connect_discover(signer, &service, js_now())
+        .connect_discover(signer, &service, js_now(), nonce)
         .await
         .map_err(|e| LongPollTransportError::Connection(e.to_string()))?;
     spawner.spawn(result.poll_task);

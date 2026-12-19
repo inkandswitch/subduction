@@ -20,7 +20,6 @@ crate-type = ["cdylib", "rlib"]
 futures = { workspace = true }
 future_form = { workspace = true }
 # Enable the Wasm backend even when this crate is built without subduction_wasm.
-getrandom = { workspace = true, features = ["js"] }
 js-sys = { workspace = true }
 sedimentree_core = { workspace = true }
 subduction_core = { workspace = true }

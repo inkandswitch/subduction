@@ -1,7 +1,7 @@
 //! Private typed core adapter. No unrestricted core handle escapes the runtime.
 use crate::{
     Error, ErrorKind,
-    connector::SharedSigner,
+    connector::{SharedEntropySource, SharedSigner},
     tasks::{ManagedSpawn, Tasks, Timer},
     transport::ErasedTransport,
 };
@@ -14,6 +14,7 @@ use subduction_core::{
     connection::stats::SyncStats,
     effects::config::Config,
     handler::sync::SyncHandler,
+    minimized_tree_store::memory::MemoryMinimizedTreeStore,
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
     storage::traits::Storage,
@@ -28,7 +29,8 @@ use subduction_core::{
 };
 
 pub(crate) type Connection = Authenticated<MessageTransport<ErasedTransport>, Sendable>;
-type Cfg<S, P> = Config<S, P, SharedSigner, Timer, ManagedSpawn>;
+type Cfg<S, P> =
+    Config<S, P, SharedSigner, Timer, ManagedSpawn, MemoryMinimizedTreeStore, SharedEntropySource>;
 type Handler<S, P> =
     SyncHandler<Sendable, Cfg<S, P>, MessageTransport<ErasedTransport>, CountLeadingZeroBytes>;
 type Node<S, P> =
@@ -154,6 +156,7 @@ pub(crate) fn build<S, P>(
     storage: S,
     policy: P,
     signer: SharedSigner,
+    entropy: SharedEntropySource,
     tasks: &Tasks,
     stop: tokio_util::sync::CancellationToken,
     timeout: Duration,
@@ -172,6 +175,7 @@ where
         .spawner(ManagedSpawn(tasks.clone()))
         .timer(Timer)
         .roundtrip_timeout(timeout)
+        .entropy_source(entropy)
         .send_counter(subduction_core::peer::counter::PeerCounter::with_seed(
             subduction_core::peer::counter::wall_clock_seed,
         ))

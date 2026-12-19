@@ -23,7 +23,7 @@ use subduction_core::{
         message::{MessageRecvError, MessageTransport},
     },
 };
-use subduction_crypto::{nonce::Nonce, signer::Signer};
+use subduction_crypto::{entropy::Random, nonce::Nonce, signer::Signer};
 use tungstenite::{http::Uri, protocol::WebSocketConfig};
 
 /// Error type for client connection.
@@ -72,6 +72,7 @@ impl TokioWebSocketClient {
             address,
             signer,
             audience,
+            Nonce::random(),
             DEFAULT_MAX_MESSAGE_SIZE,
             KeepAlive::balanced(),
         )
@@ -102,6 +103,7 @@ impl TokioWebSocketClient {
             address,
             signer,
             audience,
+            Nonce::random(),
             max_message_size,
             KeepAlive::balanced(),
         )
@@ -132,6 +134,7 @@ impl TokioWebSocketClient {
             address,
             signer,
             audience,
+            Nonce::random(),
             DEFAULT_MAX_MESSAGE_SIZE,
             keepalive,
         )
@@ -140,6 +143,10 @@ impl TokioWebSocketClient {
 
     /// Full constructor exposing every option in one call.
     ///
+    /// `nonce` is the handshake challenge's nonce. Draw it from the caller's
+    /// entropy source with [`Nonce::from_entropy`]; the other constructors
+    /// draw one from the platform's RNG.
+    ///
     /// # Errors
     ///
     /// Returns an error if the connection could not be established or handshake fails.
@@ -147,6 +154,7 @@ impl TokioWebSocketClient {
         address: Uri,
         signer: S,
         audience: Audience,
+        nonce: Nonce,
         max_message_size: usize,
         keepalive: KeepAlive,
     ) -> Result<
@@ -165,7 +173,6 @@ impl TokioWebSocketClient {
         let (ws_stream, inbound) = dial(address.clone(), Some(ws_config)).await?;
 
         let now = TimestampSeconds::now();
-        let nonce = Nonce::random();
 
         let (authenticated, (sender_fut, keepalive_task)) =
             handshake::initiate::<Sendable, _, _, _, _>(

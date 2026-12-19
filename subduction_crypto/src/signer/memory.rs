@@ -4,8 +4,15 @@ use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use future_form::{FutureForm, Local, Sendable, future_form};
 
 use super::Signer;
+use crate::entropy::EntropySource;
+#[cfg(feature = "getrandom")]
+use crate::entropy::OsEntropySource;
 
 /// An in-memory signer that holds an ed25519 signing key.
+///
+/// Make a key with [`generate_with`](Self::generate_with), or load one with
+/// [`from_bytes`](Self::from_bytes). `generate`, from the platform's RNG,
+/// needs the `getrandom` feature.
 #[derive(Clone)]
 pub struct MemorySigner {
     signing_key: SigningKey,
@@ -18,17 +25,22 @@ impl MemorySigner {
         Self { signing_key }
     }
 
-    /// Create a new local signer with a randomly generated key.
+    /// Create a new local signer with a key drawn from `entropy`.
+    #[must_use]
+    pub fn generate_with<E: EntropySource>(entropy: &E) -> Self {
+        Self::new(SigningKey::from_bytes(&entropy.bytes()))
+    }
+
+    /// Create a new local signer with a key from the platform's RNG
+    /// ([`OsEntropySource`]).
     ///
     /// # Panics
     ///
-    /// Panics if the system random number generator fails.
-    #[allow(clippy::expect_used)]
+    /// Panics if the platform's random number generator is unavailable.
+    #[cfg(feature = "getrandom")]
     #[must_use]
     pub fn generate() -> Self {
-        let mut bytes = [0u8; 32];
-        getrandom::getrandom(&mut bytes).expect("getrandom failed");
-        Self::new(SigningKey::from_bytes(&bytes))
+        Self::generate_with(&OsEntropySource)
     }
 
     /// Create a local signer from raw key bytes.

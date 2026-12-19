@@ -30,9 +30,17 @@ use testresult::TestResult;
 const ID: SedimentreeId = SedimentreeId::new([0x10; 32]);
 
 /// A memory store behind an `Rc`, so it is neither `Send` nor `Sync`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct NotSendStore {
     inner: Rc<MemoryMinimizedTreeStore>,
+}
+
+impl Default for NotSendStore {
+    fn default() -> Self {
+        Self {
+            inner: Rc::new(MemoryMinimizedTreeStore::new()),
+        }
+    }
 }
 
 type Inner = MemoryMinimizedTreeStore;

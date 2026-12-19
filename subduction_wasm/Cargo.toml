@@ -31,7 +31,7 @@ keyhive_crypto = { workspace = true }
 nonempty = { workspace = true }
 sedimentree_core = { workspace = true }
 sedimentree_wasm = { workspace = true }
-subduction_core = { workspace = true }
+subduction_core = { workspace = true, features = ["getrandom"] }
 subduction_crypto = { workspace = true }
 subduction_ephemeral = { workspace = true }
 subduction_keyhive = { workspace = true, features = ["std"] }
@@ -79,9 +79,6 @@ features = [
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 blake3 = { workspace = true, features = ["wasm32_simd"] }
-getrandom_03 = { package = "getrandom", version = "0.3", features = [
-  "wasm_js",
-] }
 # Pulled in by rand 0.10 (via keyhive); needs explicit wasm_js opt-in.
 getrandom_04 = { package = "getrandom", version = "0.4", features = [
   "wasm_js",

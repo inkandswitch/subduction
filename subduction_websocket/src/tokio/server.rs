@@ -1,6 +1,9 @@
 //! # Subduction WebSocket server for Tokio
 
-use subduction_core::{effects::config::Config, timeout::Timeout};
+use subduction_core::{
+    effects::config::Config, minimized_tree_store::memory::MemoryMinimizedTreeStore,
+    timeout::Timeout,
+};
 
 use crate::{
     counted::{Counted, HANDSHAKE_READ_BUDGET, InboundProgress},
@@ -41,7 +44,11 @@ use subduction_core::{
     timestamp::TimestampSeconds,
     transport::message::MessageTransport,
 };
-use subduction_crypto::{nonce::Nonce, signer::Signer};
+use subduction_crypto::{
+    entropy::{EntropySource, FromEntropy, OsEntropySource},
+    nonce::Nonce,
+    signer::Signer,
+};
 use tracing::Instrument;
 
 use tokio::{
@@ -63,13 +70,14 @@ pub struct TokioWebSocketServer<
     Sig: 'static + Send + Sync + Signer<Sendable>,
     M: 'static + Send + Sync + DepthMetric,
     O: 'static + Send + Sync + Timeout<Sendable> + core::fmt::Debug,
+    Ent: 'static + Send + Sync + EntropySource = OsEntropySource,
 > where
     S::Error: 'static + Send + Sync,
     P::PutDisallowed: Send + 'static,
     P::FetchDisallowed: Send + 'static,
     P::ConnectionDisallowed: Send + 'static,
 {
-    subduction: TokioWebSocketSubduction<S, P, Sig, O, M>,
+    subduction: TokioWebSocketSubduction<S, P, Sig, O, M, Ent>,
     address: SocketAddr,
     cancellation_token: CancellationToken,
     /// Set by [`Self::stop`] (or the first supervisor to fire) before any
@@ -97,8 +105,9 @@ pub struct TokioWebSocketServer<
     keepalive: KeepAlive,
 }
 
-impl<S, P, Sig, M, O> Clone for TokioWebSocketServer<S, P, Sig, M, O>
+impl<S, P, Sig, M, O, Ent> Clone for TokioWebSocketServer<S, P, Sig, M, O, Ent>
 where
+    Ent: 'static + Send + Sync + EntropySource,
     S: 'static + Send + Sync + Storage<Sendable> + core::fmt::Debug,
     P: 'static + Send + Sync + ConnectionPolicy<Sendable> + StoragePolicy<Sendable>,
     P::PutDisallowed: Send + 'static,
@@ -128,7 +137,8 @@ impl<
     Sig: 'static + Send + Sync + Signer<Sendable> + Clone,
     M: 'static + Send + Sync + DepthMetric,
     O: 'static + Send + Sync + Timeout<Sendable> + core::fmt::Debug,
-> TokioWebSocketServer<S, P, Sig, M, O>
+    Ent: 'static + Send + Sync + EntropySource,
+> TokioWebSocketServer<S, P, Sig, M, O, Ent>
 where
     S::Error: 'static + Send + Sync,
     P::PutDisallowed: Send + 'static,
@@ -156,7 +166,7 @@ where
         address: SocketAddr,
         handshake_max_drift: Duration,
         max_message_size: usize,
-        subduction: TokioWebSocketSubduction<S, P, Sig, O, M>,
+        subduction: TokioWebSocketSubduction<S, P, Sig, O, M, Ent>,
     ) -> Result<Self, tungstenite::Error> {
         Self::new_with_keepalive(
             address,
@@ -180,7 +190,7 @@ where
         handshake_max_drift: Duration,
         max_message_size: usize,
         keepalive: KeepAlive,
-        subduction: TokioWebSocketSubduction<S, P, Sig, O, M>,
+        subduction: TokioWebSocketSubduction<S, P, Sig, O, M, Ent>,
         tasks: TaskTracker,
     ) -> Result<Self, tungstenite::Error> {
         Self::new_with_tracker_and_keepalive(
@@ -210,7 +220,7 @@ where
         address: SocketAddr,
         handshake_max_drift: Duration,
         max_message_size: usize,
-        subduction: TokioWebSocketSubduction<S, P, Sig, O, M>,
+        subduction: TokioWebSocketSubduction<S, P, Sig, O, M, Ent>,
         tasks: TaskTracker,
     ) -> Result<Self, tungstenite::Error> {
         Self::new_with_tracker_and_keepalive(
@@ -236,7 +246,7 @@ where
         handshake_max_drift: Duration,
         max_message_size: usize,
         keepalive: KeepAlive,
-        subduction: TokioWebSocketSubduction<S, P, Sig, O, M>,
+        subduction: TokioWebSocketSubduction<S, P, Sig, O, M, Ent>,
         tasks: TaskTracker,
     ) -> Result<Self, tungstenite::Error> {
         let server_peer_id = subduction.peer_id();
@@ -339,7 +349,7 @@ where
     #[allow(clippy::too_many_arguments)]
     async fn accept_connection(
         tcp: TcpStream,
-        subduction: TokioWebSocketSubduction<S, P, Sig, O, M>,
+        subduction: TokioWebSocketSubduction<S, P, Sig, O, M, Ent>,
         server_peer_id: PeerId,
         discovery_audience: Option<Audience>,
         handshake_max_drift: Duration,
@@ -409,62 +419,22 @@ where
         }
     }
 
-    /// Create a new [`TokioWebSocketServer`] with storage and policy.
-    ///
-    /// This is a convenience method that creates the Subduction instance
-    /// and spawns the background tasks. Defaults to [`KeepAlive::balanced`]
-    /// keepalive; use [`Self::setup_with_keepalive`] to customise or
-    /// disable.
+    /// Like [`setup_with_keepalive`](TokioWebSocketServer::setup_with_keepalive),
+    /// with the server node's entropy source: the nonces it draws when it
+    /// dials peers, and its other random values. The other constructors use
+    /// the platform's RNG.
     ///
     /// # Errors
     ///
     /// Returns an error if the socket could not be bound.
     #[allow(clippy::too_many_arguments)]
-    pub async fn setup(
-        address: SocketAddr,
-        timeout: O,
-        handshake_max_drift: Duration,
-        max_message_size: usize,
-        signer: Sig,
-        service_name: Option<&str>,
-        storage: S,
-        policy: P,
-        nonce_cache: NonceCache,
-        depth_metric: M,
-    ) -> Result<Self, tungstenite::Error>
-    where
-        M: Clone,
-        S: core::fmt::Debug,
-    {
-        Self::setup_with_keepalive(
-            address,
-            timeout,
-            handshake_max_drift,
-            max_message_size,
-            KeepAlive::balanced(),
-            signer,
-            service_name,
-            storage,
-            policy,
-            nonce_cache,
-            depth_metric,
-        )
-        .await
-    }
-
-    /// Like [`setup`](Self::setup) but with an explicit [`KeepAlive`]
-    /// config.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the socket could not be bound.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn setup_with_keepalive(
+    pub async fn setup_with_entropy_source(
         address: SocketAddr,
         timeout: O,
         handshake_max_drift: Duration,
         max_message_size: usize,
         keepalive: KeepAlive,
+        entropy_source: Ent,
         signer: Sig,
         service_name: Option<&str>,
         storage: S,
@@ -490,6 +460,7 @@ where
             .spawner(spawner)
             .timer(timeout.clone())
             .nonce_cache(nonce_cache)
+            .entropy_source(entropy_source)
             // Seeded so sequences resume above previous values across
             // restarts; see `peer::counter`.
             .send_counter(PeerCounter::with_seed(wall_clock_seed))
@@ -571,7 +542,7 @@ where
 
     /// Get a reference to the underlying [`Subduction`] instance.
     #[must_use]
-    pub const fn subduction(&self) -> &TokioWebSocketSubduction<S, P, Sig, O, M> {
+    pub const fn subduction(&self) -> &TokioWebSocketSubduction<S, P, Sig, O, M, Ent> {
         &self.subduction
     }
 
@@ -628,7 +599,7 @@ where
         // Perform handshake
         let audience = Audience::known(expected_peer_id);
         let now = TimestampSeconds::now();
-        let nonce = Nonce::random();
+        let nonce = Nonce::from_entropy(self.subduction.entropy_source());
 
         let cancel_token = self.cancellation_token.clone();
         let tasks = self.tasks.clone();
@@ -715,7 +686,7 @@ where
         // Perform handshake with discovery audience
         let audience = Audience::discover(service_name.as_bytes());
         let now = TimestampSeconds::now();
-        let nonce = Nonce::random();
+        let nonce = Nonce::from_entropy(self.subduction.entropy_source());
 
         let cancel_token = self.cancellation_token.clone();
         let tasks = self.tasks.clone();
@@ -785,15 +756,114 @@ where
     }
 }
 
-type Cfg<S, P, Sig, O> = Config<S, P, Sig, O, TrackedTokioSpawn>;
+impl<
+    S: 'static + Send + Sync + Storage<Sendable> + core::fmt::Debug,
+    P: 'static + Send + Sync + ConnectionPolicy<Sendable> + StoragePolicy<Sendable>,
+    Sig: 'static + Send + Sync + Signer<Sendable> + Clone,
+    M: 'static + Send + Sync + DepthMetric,
+    O: 'static + Send + Sync + Timeout<Sendable> + core::fmt::Debug,
+> TokioWebSocketServer<S, P, Sig, M, O>
+where
+    S::Error: 'static + Send + Sync,
+    P::PutDisallowed: Send + 'static,
+    P::FetchDisallowed: Send + 'static,
+    P::ConnectionDisallowed: Send + 'static,
+{
+    /// Create a new [`TokioWebSocketServer`] with storage and policy.
+    ///
+    /// This is a convenience method that creates the Subduction instance
+    /// and spawns the background tasks. Defaults to [`KeepAlive::balanced`]
+    /// keepalive; use [`Self::setup_with_keepalive`] to customise or
+    /// disable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the socket could not be bound.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn setup(
+        address: SocketAddr,
+        timeout: O,
+        handshake_max_drift: Duration,
+        max_message_size: usize,
+        signer: Sig,
+        service_name: Option<&str>,
+        storage: S,
+        policy: P,
+        nonce_cache: NonceCache,
+        depth_metric: M,
+    ) -> Result<Self, tungstenite::Error>
+    where
+        M: Clone,
+        S: core::fmt::Debug,
+    {
+        Self::setup_with_keepalive(
+            address,
+            timeout,
+            handshake_max_drift,
+            max_message_size,
+            KeepAlive::balanced(),
+            signer,
+            service_name,
+            storage,
+            policy,
+            nonce_cache,
+            depth_metric,
+        )
+        .await
+    }
 
-type TokioWebSocketSubduction<S, P, Sig, O, M> = Arc<
+    /// Like [`setup`](Self::setup) but with an explicit [`KeepAlive`]
+    /// config.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the socket could not be bound.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn setup_with_keepalive(
+        address: SocketAddr,
+        timeout: O,
+        handshake_max_drift: Duration,
+        max_message_size: usize,
+        keepalive: KeepAlive,
+        signer: Sig,
+        service_name: Option<&str>,
+        storage: S,
+        policy: P,
+        nonce_cache: NonceCache,
+        depth_metric: M,
+    ) -> Result<Self, tungstenite::Error>
+    where
+        M: Clone,
+        S: core::fmt::Debug,
+    {
+        Self::setup_with_entropy_source(
+            address,
+            timeout,
+            handshake_max_drift,
+            max_message_size,
+            keepalive,
+            OsEntropySource,
+            signer,
+            service_name,
+            storage,
+            policy,
+            nonce_cache,
+            depth_metric,
+        )
+        .await
+    }
+}
+
+type Cfg<S, P, Sig, O, Ent> =
+    Config<S, P, Sig, O, TrackedTokioSpawn, MemoryMinimizedTreeStore, Ent>;
+
+type TokioWebSocketSubduction<S, P, Sig, O, M, Ent> = Arc<
     Subduction<
         'static,
         Sendable,
-        Cfg<S, P, Sig, O>,
+        Cfg<S, P, Sig, O, Ent>,
         MessageTransport<UnifiedWebSocket>,
-        SyncHandler<Sendable, Cfg<S, P, Sig, O>, MessageTransport<UnifiedWebSocket>, M>,
+        SyncHandler<Sendable, Cfg<S, P, Sig, O, Ent>, MessageTransport<UnifiedWebSocket>, M>,
         M,
     >,
 >;

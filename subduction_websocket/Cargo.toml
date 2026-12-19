@@ -22,7 +22,6 @@ futures = { workspace = true }
 future_form = { workspace = true }
 futures-timer = { workspace = true, optional = true }
 futures-util = { workspace = true }
-rand = { workspace = true }
 sedimentree_core = { workspace = true }
 subduction_core = { workspace = true }
 subduction_crypto = { workspace = true }
@@ -40,7 +39,7 @@ criterion = { workspace = true }
 criterion_pprof = { workspace = true }
 eyre = { workspace = true }
 nonempty = { workspace = true, features = ["std"] }
-rand = { workspace = true, features = ["std_rng"] }
+rand = { workspace = true, features = ["std_rng", "thread_rng"] }
 sedimentree_core = { workspace = true, features = ["arbitrary", "serde", "std"] }
 sedimentree_fs_storage = { workspace = true }
 subduction_core = { workspace = true, features = ["test_utils"] }
@@ -80,6 +79,10 @@ required-features = ["tokio_server", "tokio_client"]
 name = "ephemeral_e2e"
 required-features = ["tokio_server", "tokio_client"]
 
+[[test]]
+name = "entropy_source"
+required-features = ["tokio_server"]
+
 [features]
 default = ["std"]
 # Enable `criterion_pprof` flamegraph generation in benches. Off by default
@@ -100,9 +103,6 @@ std = [
   "futures/std",
   "futures-util/io",
   "futures-util/std",
-  "rand/std",
-  "rand/std_rng",
-  "rand/thread_rng",
   "sedimentree_core/std",
   "subduction_core/system_time",
   "thiserror/std",
@@ -112,7 +112,8 @@ tokio_base = [
   "dep:tokio",
   "dep:tokio-util",
   "futures-timer",
-  "std"
+  "std",
+  "subduction_core/getrandom",
 ]
 tokio_client_any = ["tokio_base"]
 tokio_server_any = ["tokio_base"]

@@ -14,6 +14,7 @@ use thiserror::Error;
 use wasm_bindgen::JsValue;
 
 use crate::{
+    entropy::EntropySourceProbeError,
     transport::{
         JsTransportError, longpoll::LongPollTransportError,
         websocket::WebSocketAuthenticatedTransportError,
@@ -43,7 +44,7 @@ impl From<WasmHydrationError> for JsValue {
 /// Raised when a required field is missing. The TypeScript interface marks
 /// these fields as required, so this guards JavaScript callers (or any
 /// dynamically-built options object) that bypass the type checker.
-#[derive(Debug, Clone, Copy, Error, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Error, PartialEq, Eq, Hash)]
 pub enum WasmInitError {
     /// The required `signer` field was missing (`undefined` or `null`).
     #[error("`signer` is required in the Subduction options")]
@@ -52,6 +53,10 @@ pub enum WasmInitError {
     /// The required `storage` field was missing (`undefined` or `null`).
     #[error("`storage` is required in the Subduction options")]
     MissingStorage,
+
+    /// The `entropySource` option could not fill an array synchronously.
+    #[error(transparent)]
+    InvalidEntropySource(#[from] EntropySourceProbeError),
 }
 
 impl From<WasmInitError> for JsValue {

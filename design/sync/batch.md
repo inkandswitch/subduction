@@ -282,7 +282,12 @@ sequenceDiagram
 ### Initiating a Batch Sync
 
 ```rust
-let seed = FingerprintSeed::random();
+// A fresh seed per round, from the node's entropy source, so a peer can't
+// precompute collisions.
+let seed = FingerprintSeed::new(
+    u64::from_le_bytes(entropy.bytes()),
+    u64::from_le_bytes(entropy.bytes()),
+);
 let summary = local_sedimentree.fingerprint_summarize(&seed);
 
 // ManagedConnection pairs the connection with a Multiplexer.

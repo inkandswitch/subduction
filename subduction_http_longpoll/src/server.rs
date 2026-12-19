@@ -29,7 +29,10 @@ use subduction_core::{
     timeout::Timeout,
     timestamp::TimestampSeconds,
 };
-use subduction_crypto::signer::Signer;
+use subduction_crypto::{
+    entropy::{EntropySource, FromEntropy, OsEntropySource},
+    signer::Signer,
+};
 
 use future_form::{FutureForm, Sendable};
 use futures::{FutureExt, future::BoxFuture};
@@ -43,7 +46,7 @@ use crate::{
 
 /// Server-side handler state, shared across request handlers.
 #[derive(Debug, Clone)]
-pub struct LongPollHandler<Sig, O: Timeout<Sendable> + Send + Sync> {
+pub struct LongPollHandler<Sig, O: Timeout<Sendable> + Send + Sync, Ent = OsEntropySource> {
     sessions: SessionStore,
     signer: Sig,
     nonce_cache: Arc<NonceCache>,
@@ -53,12 +56,14 @@ pub struct LongPollHandler<Sig, O: Timeout<Sendable> + Send + Sync> {
     timeout: O,
     max_body_size: usize,
     poll_timeout: Duration,
+    entropy: Ent,
 }
 
 impl<Sig: Signer<Sendable> + Clone + Send + Sync, O: Timeout<Sendable> + Clone + Send + Sync>
     LongPollHandler<Sig, O>
 {
-    /// Create a new long-poll handler.
+    /// Create a new long-poll handler. Session IDs come from the platform's
+    /// RNG unless [`with_entropy_source`](LongPollHandler::with_entropy_source) sets a source.
     #[must_use]
     pub fn new(
         signer: Sig,
@@ -78,6 +83,32 @@ impl<Sig: Signer<Sendable> + Clone + Send + Sync, O: Timeout<Sendable> + Clone +
             timeout,
             max_body_size: DEFAULT_MAX_BODY_SIZE,
             poll_timeout: Duration::from_secs(DEFAULT_POLL_TIMEOUT_SECS),
+            entropy: OsEntropySource,
+        }
+    }
+}
+
+impl<
+    Sig: Signer<Sendable> + Clone + Send + Sync,
+    O: Timeout<Sendable> + Clone + Send + Sync,
+    Ent: EntropySource + Clone + Send + Sync,
+> LongPollHandler<Sig, O, Ent>
+{
+    /// Draw session IDs from `entropy`. They are handed to clients as
+    /// session tokens, so the source must be unpredictable.
+    #[must_use]
+    pub fn with_entropy_source<E: EntropySource>(self, entropy: E) -> LongPollHandler<Sig, O, E> {
+        LongPollHandler {
+            sessions: self.sessions,
+            signer: self.signer,
+            nonce_cache: self.nonce_cache,
+            our_peer_id: self.our_peer_id,
+            discovery_audience: self.discovery_audience,
+            handshake_max_drift: self.handshake_max_drift,
+            timeout: self.timeout,
+            max_body_size: self.max_body_size,
+            poll_timeout: self.poll_timeout,
+            entropy,
         }
     }
 
@@ -191,7 +222,7 @@ impl<Sig: Signer<Sendable> + Clone + Send + Sync, O: Timeout<Sendable> + Clone +
         match result {
             Ok((authenticated, conn)) => {
                 let peer_id = authenticated.peer_id();
-                let session_id = SessionId::random();
+                let session_id = SessionId::from_entropy(&self.entropy);
 
                 tracing::info!(
                     peer = %peer_id,

@@ -110,14 +110,21 @@ impl<C: Clone, F: FutureForm> PendingAdmission<'_, C, F> {
         self.first_for_peer
     }
 
-    pub(super) fn commit<D>(mut self) -> Result<ReaderHandoff<C, F>, AddConnectionError<D>> {
+    /// Publish the link. Its multiplexer numbers requests from
+    /// `first_request_id`, which the node draws from its entropy.
+    pub(super) fn commit<D>(
+        mut self,
+        first_request_id: u64,
+    ) -> Result<ReaderHandoff<C, F>, AddConnectionError<D>> {
         // Shutdown can seal while the caller is clearing subscriptions. If it
         // seals after this check, its drain waits for the lock and sees this link.
         if self.sealed.load(Ordering::Acquire) {
             return Err(AddConnectionError::ShuttingDown);
         }
 
-        Ok(self.registry.insert(self.conn.clone(), self.origin))
+        Ok(self
+            .registry
+            .insert(self.conn.clone(), self.origin, first_request_id))
     }
 }
 
@@ -334,7 +341,7 @@ impl<C: Clone, F: FutureForm> LinkRegistry<C, F> {
     /// Panics if the fixture has exhausted its link IDs.
     #[cfg(feature = "test_utils")]
     pub async fn add_for_test(&self, conn: Authenticated<C, F>) {
-        self.inner.lock().await.insert(conn, None);
+        self.inner.lock().await.insert(conn, None, 0);
     }
 
     /// Simulate removal in a handler fixture.
@@ -429,6 +436,7 @@ impl<C: Clone, F: FutureForm> Registry<C, F> {
         &mut self,
         connection: Authenticated<C, F>,
         origin: Option<Arc<dial::Session>>,
+        first_request_id: u64,
     ) -> ReaderHandoff<C, F> {
         let id = LinkId::new(self.next);
         self.next = self.next.checked_add(1).expect("link ID space exhausted");
@@ -438,7 +446,7 @@ impl<C: Clone, F: FutureForm> Registry<C, F> {
             id,
             connection,
             origin,
-            mux: Arc::new(Multiplexer::new(peer)),
+            mux: Arc::new(Multiplexer::new(peer, first_request_id)),
             reader,
         });
         self.by_peer.entry(peer).or_default().push(link.clone());
@@ -542,6 +550,8 @@ impl fmt::Display for LinkId {
 
 #[cfg(test)]
 mod routing_tests {
+    use core::convert::Infallible;
+
     use super::*;
     use crate::connection::{message::SyncResult, test_utils::MockConnection};
 
@@ -565,7 +575,7 @@ mod routing_tests {
             links
                 .begin_admission(&conn, None)
                 .await?
-                .map(PendingAdmission::commit::<core::convert::Infallible>)
+                .map(|admission| admission.commit::<Infallible>(0))
                 .transpose()
         };
 

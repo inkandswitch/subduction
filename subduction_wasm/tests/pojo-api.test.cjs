@@ -732,3 +732,20 @@ test('a batch with an unknown key or a missing wrapper is rejected, not ignored'
     assert.equal(((await n.getCommits(id(1))) ?? []).length, 0);
     await n.add(id(1), {});
 });
+
+test('the entropySource option is where the node draws its random bytes', async t => {
+    let draws = 0;
+    const a = node(t, { entropySource: bytes => { draws += 1; crypto.getRandomValues(bytes); } });
+    const atConstruction = draws;
+    assert.ok(atConstruction >= 2, `probe and tree-store key, got ${atConstruction}`);
+    await a.publishEphemeral(id(9), Uint8Array.of(1));
+    assert.ok(draws > atConstruction, 'an ephemeral nonce comes from the option too');
+});
+
+test('an entropySource option that cannot fill an array is rejected at construction', () => {
+    const make = entropySource => new Subduction({ signer: createMemorySigner(), storage: createMemoryStorage(), entropySource });
+    assert.throws(() => make(() => { throw new Error('no rng'); }), { name: 'InitError', message: /`entropySource` function threw.*no rng/ });
+    assert.throws(() => make(async bytes => { crypto.getRandomValues(bytes); }), { name: 'InitError', message: /promise/ });
+    assert.throws(() => make(() => {}), { name: 'InitError', message: /without filling the array/ });
+    assert.throws(() => make(42), { name: 'TypeError', message: /entropySource: expected a function/ });
+});

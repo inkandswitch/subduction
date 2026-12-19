@@ -53,7 +53,7 @@ use subduction_core::{
     timestamp::TimestampSeconds,
     transport::message::MessageTransport,
 };
-use subduction_crypto::signer::memory::MemorySigner;
+use subduction_crypto::{entropy::Random, nonce::Nonce, signer::memory::MemorySigner};
 use subduction_http_longpoll::{
     client::{ConnectResult, HttpLongPollClient},
     http_client::reqwest_client::ReqwestHttpClient,
@@ -467,7 +467,12 @@ impl Server {
             send_task,
             ..
         } = client
-            .connect_discover(signer, SERVICE_NAME, TimestampSeconds::now())
+            .connect_discover(
+                signer,
+                SERVICE_NAME,
+                TimestampSeconds::now(),
+                Nonce::random(),
+            )
             .await?;
         tokio::spawn(poll_task);
         tokio::spawn(send_task);

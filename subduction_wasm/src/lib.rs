@@ -29,6 +29,7 @@ pub use sedimentree_wasm::{
 };
 
 pub mod clock;
+pub mod entropy;
 pub mod ephemeral;
 pub mod error;
 pub mod factories;

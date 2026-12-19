@@ -23,10 +23,9 @@ futures-timer = { workspace = true }
 futures-util = { workspace = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, features = ["http1", "server"], optional = true }
-rand = { workspace = true, features = ["sys_rng"] }
 reqwest = { workspace = true, optional = true }
 sedimentree_core = { workspace = true }
-subduction_core = { workspace = true }
+subduction_core = { workspace = true, features = ["getrandom"] }
 subduction_crypto = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -40,7 +39,7 @@ eyre = { workspace = true }
 futures-timer = { workspace = true }
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["http1", "server-auto", "tokio"] }
-rand = { workspace = true, features = ["std_rng"] }
+rand = { workspace = true, features = ["std_rng", "thread_rng"] }
 reqwest = { workspace = true, features = ["rustls"] }
 sedimentree_core = { workspace = true, features = ["arbitrary", "serde", "std"] }
 subduction_core = { workspace = true, features = ["test_utils"] }
@@ -66,8 +65,6 @@ std = [
   "blake3/std",
   "futures/std",
   "futures-util/std",
-  "rand/std",
-  "rand/std_rng",
   "sedimentree_core/std",
   "subduction_core/system_time",
   "thiserror/std",

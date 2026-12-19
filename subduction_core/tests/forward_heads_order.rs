@@ -54,10 +54,19 @@ struct Gate {
 
 /// A memory tree store whose reads hand out a copy, so a read paused by the
 /// [`Gate`] holds no lock.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Gated {
     inner: MemoryMinimizedTreeStore,
     gate: Arc<Gate>,
+}
+
+impl Default for Gated {
+    fn default() -> Self {
+        Self {
+            inner: MemoryMinimizedTreeStore::new(),
+            gate: Arc::default(),
+        }
+    }
 }
 
 impl MinimizedTreeStore<Sendable> for Gated {

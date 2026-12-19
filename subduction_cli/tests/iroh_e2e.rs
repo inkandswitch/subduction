@@ -44,7 +44,7 @@ use subduction_core::{
     timestamp::TimestampSeconds,
     transport::message::MessageTransport,
 };
-use subduction_crypto::signer::memory::MemorySigner;
+use subduction_crypto::{entropy::Random, nonce::Nonce, signer::memory::MemorySigner};
 use subduction_http_longpoll::{
     client::HttpLongPollClient, http_client::reqwest_client::ReqwestHttpClient,
     transport::HttpLongPollTransport,
@@ -189,7 +189,7 @@ async fn connect_to_server(base_url: &str, client_seed: u8, service_name: &str) 
 
     let now = TimestampSeconds::now();
     let result = lp_client
-        .connect_discover(&client_signer, service_name, now)
+        .connect_discover(&client_signer, service_name, now, Nonce::random())
         .await
         .expect("HTTP long-poll connect");
 

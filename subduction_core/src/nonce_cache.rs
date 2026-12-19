@@ -196,13 +196,12 @@ mod tests {
     mod proptests {
         use super::*;
         use futures::executor::block_on;
+        use subduction_crypto::entropy::{EntropySource, OsEntropySource, Random};
 
         const ITERATIONS: usize = 100;
 
         fn random_peer_id() -> PeerId {
-            let mut bytes = [0u8; 32];
-            getrandom::getrandom(&mut bytes).expect("rng");
-            PeerId::new(bytes)
+            PeerId::new(OsEntropySource.bytes())
         }
 
         fn random_nonce() -> Nonce {
@@ -210,9 +209,7 @@ mod tests {
         }
 
         fn random_timestamp() -> TimestampSeconds {
-            let mut buf = [0u8; 8];
-            getrandom::getrandom(&mut buf).expect("rng");
-            TimestampSeconds::new(u64::from_le_bytes(buf) % 1_000_000)
+            TimestampSeconds::new(u64::from_le_bytes(OsEntropySource.bytes()) % 1_000_000)
         }
 
         #[test]

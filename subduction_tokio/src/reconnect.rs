@@ -36,8 +36,11 @@ impl ReconnectPolicy {
             healthy_after: Duration::from_secs(30),
         }
     }
-    pub(crate) fn delay(&self, failures: u32) -> Duration {
-        exponential_delay(self.initial_delay, self.max_delay, failures, rand::random())
+    /// The delay before retry `failures`, scaled by `jitter`, a uniform
+    /// sample the node draws from its entropy.
+    pub(crate) fn delay(&self, failures: u32, jitter: u32) -> Duration {
+        let jitter = f64::from(jitter) / f64::from(u32::MAX);
+        exponential_delay(self.initial_delay, self.max_delay, failures, jitter)
     }
 }
 

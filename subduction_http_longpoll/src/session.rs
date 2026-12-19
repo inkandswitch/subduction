@@ -9,8 +9,8 @@ use core::fmt;
 
 use async_lock::Mutex;
 use future_form::Sendable;
-use rand::{Rng, rand_core::UnwrapErr, rngs::SysRng};
 use subduction_core::{authenticated::Authenticated, peer::id::PeerId};
+use subduction_crypto::entropy::{EntropySource, FromEntropy};
 
 use crate::transport::HttpLongPollTransport;
 
@@ -30,14 +30,6 @@ use crate::transport::HttpLongPollTransport;
 pub struct SessionId([u8; 16]);
 
 impl SessionId {
-    /// Generate a new random session ID.
-    #[must_use]
-    pub fn random() -> Self {
-        let mut bytes = [0u8; 16];
-        UnwrapErr(SysRng).fill_bytes(&mut bytes);
-        Self(bytes)
-    }
-
     /// Encode the session ID as a hex string.
     #[must_use]
     pub fn to_hex(&self) -> alloc::string::String {
@@ -69,6 +61,16 @@ impl SessionId {
         }
 
         Some(Self(bytes))
+    }
+}
+
+/// A session ID is handed to the peer as its session token, so the source
+/// must be unpredictable. `SessionId::random()`, from
+/// [`Random`](subduction_crypto::entropy::Random), draws from the platform's
+/// RNG.
+impl FromEntropy for SessionId {
+    fn from_entropy<E: EntropySource>(source: &E) -> Self {
+        Self(source.bytes())
     }
 }
 

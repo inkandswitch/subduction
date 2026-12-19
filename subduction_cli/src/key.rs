@@ -1,12 +1,12 @@
 //! Key loading utilities.
 
 use eyre::{Result, WrapErr, eyre};
-use rand::{Rng, rand_core::UnwrapErr, rngs::SysRng};
 use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
 };
+use subduction_crypto::entropy::{EntropySource, OsEntropySource};
 
 /// Common key-related arguments for CLI commands.
 #[derive(Debug, clap::Args)]
@@ -57,9 +57,7 @@ pub(crate) fn resolve_key_seed(args: &KeyArgs) -> Result<[u8; 32]> {
 
     if args.ephemeral_key {
         tracing::warn!("Using ephemeral key (will be lost on restart)");
-        let mut bytes = [0u8; 32];
-        UnwrapErr(SysRng).fill_bytes(&mut bytes);
-        return Ok(bytes);
+        return Ok(OsEntropySource.bytes());
     }
 
     Err(eyre!(
@@ -130,8 +128,7 @@ fn create_key_file(path: &Path) -> io::Result<[u8; 32]> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o400);
     let mut file = options.open(path)?;
 
-    let mut seed = [0u8; 32];
-    UnwrapErr(SysRng).fill_bytes(&mut seed);
+    let seed: [u8; 32] = OsEntropySource.bytes();
 
     if let Err(e) = file.write_all(&seed).and_then(|()| file.sync_all()) {
         // Don't leave a truncated key behind for the next start to choke on.

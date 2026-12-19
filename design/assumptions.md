@@ -137,7 +137,7 @@ Nonces must be unpredictable to prevent:
 - Replay attacks (predictable nonces)
 - Correlation attacks (biased distribution)
 
-The protocol uses `getrandom` on native platforms and `crypto.getRandomValues()` in browsers.
+Nonces, and the node's other random values, come from the `EntropySource` the node was built with. Nothing checks its output, so it must be a CSPRNG: by default the platform's RNG (`getrandom` natively, `crypto.getRandomValues()` in browsers), or a hardware RNG an embedder supplies. The Wasm bindings probe a JS-supplied source once at construction.
 
 **Consequence of violation:** Replay attacks, authentication bypass.
 

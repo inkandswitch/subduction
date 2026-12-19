@@ -31,7 +31,7 @@ use subduction_core::{
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
-use subduction_crypto::signer::memory::MemorySigner;
+use subduction_crypto::{entropy::Random, nonce::Nonce, signer::memory::MemorySigner};
 use subduction_websocket::{
     DEFAULT_MAX_MESSAGE_SIZE,
     tokio::{
@@ -528,6 +528,7 @@ async fn keepalive_does_not_disconnect_idle_healthy_peer() -> TestResult {
         uri,
         client_signer,
         Audience::known(server_peer_id),
+        Nonce::random(),
         DEFAULT_MAX_MESSAGE_SIZE,
         aggressive_keepalive,
     )

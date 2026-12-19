@@ -1,9 +1,15 @@
 //! Random nonce for challenge uniqueness.
 
+use crate::entropy::{EntropySource, FromEntropy};
+
 /// A random nonce for challenge uniqueness.
 ///
 /// 128 bits provides sufficient collision resistance for replay protection
 /// within a ~5 minute window, especially when combined with timestamps.
+///
+/// Draw one from a source with [`FromEntropy::from_entropy`]. `Nonce::random()`,
+/// from the platform's RNG, comes from `Random` and
+/// needs the `getrandom` feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[cfg_attr(feature = "bolero", derive(bolero::generator::TypeGenerator))]
@@ -11,25 +17,10 @@
 pub struct Nonce([u8; 16]);
 
 impl Nonce {
-    /// Create a random nonce using `getrandom`.
-    ///
-    /// This is the recommended constructor for production use.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the system random number generator fails.
-    #[allow(clippy::expect_used)]
-    #[must_use]
-    pub fn random() -> Self {
-        let mut bytes = [0u8; 16];
-        getrandom::getrandom(&mut bytes).expect("getrandom failed");
-        Self(bytes)
-    }
-
     /// Create a nonce from a raw `u128` value.
     ///
     /// This is intended for testing and deserialization. Production code should
-    /// use [`Nonce::random()`] to ensure cryptographic uniqueness.
+    /// use [`Nonce::from_entropy`] to ensure cryptographic uniqueness.
     #[must_use]
     pub const fn from_u128(value: u128) -> Self {
         Self(value.to_le_bytes())
@@ -44,7 +35,7 @@ impl Nonce {
     /// Create a nonce from raw bytes.
     ///
     /// This is intended for deserialization. Production code should use
-    /// [`Nonce::random()`] to ensure cryptographic uniqueness.
+    /// [`Nonce::from_entropy`] to ensure cryptographic uniqueness.
     #[must_use]
     pub const fn from_bytes(bytes: [u8; 16]) -> Self {
         Self(bytes)
@@ -54,6 +45,15 @@ impl Nonce {
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 16] {
         &self.0
+    }
+}
+
+/// The recommended constructor for production use, drawing from the node's
+/// source. `Nonce::random()` (from `Random`) draws
+/// from the platform's RNG.
+impl FromEntropy for Nonce {
+    fn from_entropy<E: EntropySource>(source: &E) -> Self {
+        Self(source.bytes())
     }
 }
 

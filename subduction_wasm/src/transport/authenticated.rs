@@ -29,22 +29,31 @@ pub async fn setup(
     transport: JsTransport,
     signer: &JsSigner,
     peer: &PeerId,
+    nonce: Nonce,
 ) -> Result<AuthenticatedTransport, WasmHandshakeError> {
-    initiate(transport, signer, Audience::known(*peer)).await
+    initiate(transport, signer, Audience::known(*peer), nonce).await
 }
 /// Initiate discovery with a service name.
 pub async fn setup_discover(
     transport: JsTransport,
     signer: &JsSigner,
     service: Option<String>,
+    nonce: Nonce,
 ) -> Result<AuthenticatedTransport, WasmHandshakeError> {
     let service = service.unwrap_or_else(|| DEFAULT_LOCAL_SERVICE_NAME.into());
-    initiate(transport, signer, Audience::discover(service.as_bytes())).await
+    initiate(
+        transport,
+        signer,
+        Audience::discover(service.as_bytes()),
+        nonce,
+    )
+    .await
 }
 async fn initiate(
     transport: JsTransport,
     signer: &JsSigner,
     audience: Audience,
+    nonce: Nonce,
 ) -> Result<AuthenticatedTransport, WasmHandshakeError> {
     let (auth, _) = hs::initiate::<Local, _, _, _, _>(
         transport,
@@ -52,7 +61,7 @@ async fn initiate(
         signer,
         audience,
         now(),
-        Nonce::random(),
+        nonce,
     )
     .await?;
     Ok(auth)
