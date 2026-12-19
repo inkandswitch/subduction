@@ -213,7 +213,8 @@ async fn direct_blob_reads_observe_only_when_no_write_is_pending() {
         WatchEvent::Item(_)
     ));
 
-    // The same API must notice an unannounced write once the tree is idle.
+    // The same API must notice an unannounced write once the tree is idle,
+    // and deliver just that record rather than asking for a rescan.
     persist(&putter.as_fetcher(), item(2).await)
         .await
         .expect("external write");
@@ -227,7 +228,7 @@ async fn direct_blob_reads_observe_only_when_no_write_is_pending() {
     );
     assert!(matches!(
         observed_event(&mut stream).await,
-        WatchEvent::RescanRequired
+        WatchEvent::Item(_)
     ));
 }
 

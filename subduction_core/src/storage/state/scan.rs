@@ -2,12 +2,31 @@
 //! validate a snapshot or populate the cache without first observing the raw
 //! inventory, before deduplicating heads or minimizing the history.
 
-use super::{ReadAttempt, TreeCoordination, TreeResidue, Watch, cache::CacheRead};
+use alloc::vec::Vec;
+
+use super::{Pending, ReadAttempt, TreeCoordination, TreeResidue, Watch, cache::CacheRead};
 use crate::{minimized_tree_store::MinimizedTreeStore, storage::fetcher::Records};
 use future_form::FutureForm;
 
 pub(in crate::storage) trait Inventory {
     fn residue(&self) -> TreeResidue;
+
+    /// What to deliver for the records not in `known`: the items, or where to
+    /// load them. `None` when this inventory can't name them, and the watches
+    /// rescan instead.
+    fn added(&self, known: &TreeResidue) -> Option<Vec<Pending>> {
+        let _ = known;
+        None
+    }
+}
+
+/// A bare residue (tests): it names no records, so a change it reveals makes
+/// the watches rescan.
+#[cfg(test)]
+impl Inventory for TreeResidue {
+    fn residue(&self) -> TreeResidue {
+        self.clone()
+    }
 }
 
 #[must_use = "accept the snapshot or populate the store through this scan"]
@@ -28,9 +47,10 @@ impl<T> Scan<T> {
         Ok(Self::observed(attempt, read.await?))
     }
 
-    /// A direct read neither waits for pending writes nor certifies a snapshot.
-    /// Still observe its inventory whenever we can track the read.
-    pub(in crate::storage) async fn read_now<E>(
+    /// Read immediately: never waits for pending writes and certifies no
+    /// snapshot. Still observe the inventory when no write is pending, the
+    /// only case in which the read can be tracked.
+    pub(in crate::storage) async fn read_immediately<E>(
         tree: &TreeCoordination,
         read: impl Future<Output = Result<T, E>>,
     ) -> Result<T, E>
@@ -57,7 +77,7 @@ impl<T> Scan<T> {
     where
         T: Inventory,
     {
-        attempt.observe(|| data.residue());
+        attempt.observe(&data);
         Self { data, attempt }
     }
 }

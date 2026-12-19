@@ -80,8 +80,7 @@ async fn opening_a_second_watch_recovers_the_first_without_a_connection() {
 
     a.add(
         id,
-        commit_record(id, edit, BTreeSet::new(), Blob::new(vec![2]))
-            .expect("valid record fixture"),
+        commit_record(id, edit, BTreeSet::new(), Blob::new(vec![2])).expect("valid record fixture"),
         AddOptions::default(),
     )
     .await
@@ -92,9 +91,12 @@ async fn opening_a_second_watch_recovers_the_first_without_a_connection() {
         next(&mut second).await,
         WatchEvent::StorageChecked
     ));
-    assert!(matches!(next(&mut first).await, WatchEvent::RescanRequired));
-    expect_commit(&mut first, edit).await;
-    assert!(matches!(next(&mut first).await, WatchEvent::StorageChecked));
+    // The second watch's scan found the external commit: the first watch gets
+    // just that commit, with no rescan and no replay.
+    assert!(
+        matches!(next(&mut first).await, WatchEvent::Item(StoredItem::Commit(c)) if c.payload().head() == edit),
+        "the external commit, without a rescan"
+    );
 
     // A local write followed by an unchanged full scan needs no more replays.
     b.add(
@@ -129,6 +131,76 @@ async fn opening_a_second_watch_recovers_the_first_without_a_connection() {
             WatchEvent::Item(StoredItem::Commit(_))
         ));
     }
+    a.shutdown();
+    b.shutdown();
+}
+
+/// A metadata-only read (heads) finds the other node's commit; the watch
+/// loads and delivers just that record instead of rescanning.
+#[tokio::test]
+async fn a_heads_read_delivers_only_the_new_record() {
+    let shared = MemoryStorage::new();
+    let a = node(111, shared.clone());
+    let b = node(112, shared);
+    let id = SedimentreeId::new([114; 32]);
+    let first = CommitId::new([1; 32]);
+    let edit = CommitId::new([2; 32]);
+    a.add(
+        id,
+        commit_record(id, first, BTreeSet::new(), Blob::new(vec![1]))
+            .expect("valid record fixture"),
+        AddOptions::default(),
+    )
+    .await
+    .expect("first write");
+
+    let mut watch = b.load_and_watch(id);
+    expect_commit(&mut watch, first).await;
+    assert!(matches!(next(&mut watch).await, WatchEvent::StorageChecked));
+
+    a.add(
+        id,
+        commit_record(id, edit, BTreeSet::from([first]), Blob::new(vec![2]))
+            .expect("valid record fixture"),
+        AddOptions::default(),
+    )
+    .await
+    .expect("external write");
+    b.get_heads(id).await.expect("heads read");
+
+    assert!(
+        matches!(next(&mut watch).await, WatchEvent::Item(StoredItem::Commit(c)) if c.payload().head() == edit),
+        "just the new commit, without a rescan or replay"
+    );
+    a.shutdown();
+    b.shutdown();
+}
+
+/// A record that disappeared can't be delivered as a change, so the watch
+/// still rescans.
+#[tokio::test]
+async fn a_removed_tree_still_requests_a_rescan() {
+    let shared = MemoryStorage::new();
+    let a = node(121, shared.clone());
+    let b = node(122, shared);
+    let id = SedimentreeId::new([124; 32]);
+    let first = CommitId::new([1; 32]);
+    a.add(
+        id,
+        commit_record(id, first, BTreeSet::new(), Blob::new(vec![1]))
+            .expect("valid record fixture"),
+        AddOptions::default(),
+    )
+    .await
+    .expect("first write");
+
+    let mut watch = b.load_and_watch(id);
+    expect_commit(&mut watch, first).await;
+    assert!(matches!(next(&mut watch).await, WatchEvent::StorageChecked));
+
+    a.remove_sedimentree(id).await.expect("external removal");
+    b.get_heads(id).await.expect("heads read");
+    assert!(matches!(next(&mut watch).await, WatchEvent::RescanRequired));
     a.shutdown();
     b.shutdown();
 }

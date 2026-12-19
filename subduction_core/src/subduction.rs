@@ -1028,7 +1028,11 @@ where
         // Read blobs straight from durable storage. Storage is the source of
         // truth, so we do not gate on minimized tree store residency (an evicted tree
         // must still return its blobs). `None` ⇔ storage holds nothing.
-        let records = self.storage.local_fetcher(id).read_records_now().await?;
+        let records = self
+            .storage
+            .local_fetcher(id)
+            .read_records_immediately()
+            .await?;
         let blobs = records
             .commits
             .into_iter()

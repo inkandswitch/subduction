@@ -83,9 +83,11 @@ impl<Async: FutureForm, Store: Storage<Async>> Fetcher<Async, Store> {
         Scan::load(&self.coordination, self.records()).await
     }
 
-    /// Read the same inventory without waiting for pending writes.
-    pub(crate) async fn read_records_now(&self) -> Result<Records, Store::Error> {
-        Scan::read_now(&self.coordination, self.records()).await
+    /// Read the same inventory immediately: never waits for pending writes.
+    /// Watches observe this read only when no write is pending, because a
+    /// read that overlaps a write can't certify what it saw.
+    pub(crate) async fn read_records_immediately(&self) -> Result<Records, Store::Error> {
+        Scan::read_immediately(&self.coordination, self.records()).await
     }
 
     async fn metadata(&self) -> Result<Metadata, Store::Error> {

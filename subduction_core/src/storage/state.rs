@@ -93,10 +93,11 @@
 //! notes on a write lost mid-maintenance for when that matters.
 //!
 //! Other nodes sharing storage do not publish to our queues. While a tree is
-//! watched, compare full storage scans with the sum of record digests from
-//! the last scan and the writes we announced. A discrepancy requests the same
-//! recovery as queue overflow. This is opportunistic: point reads and cache
-//! hits don't scan.
+//! watched, compare full storage scans with the set of record digests from
+//! the last scan and the writes we announced. Records the watches haven't
+//! been told about are queued for them, as a write's would be; a record that
+//! disappeared requests the same recovery as queue overflow. This is
+//! opportunistic: point reads and cache hits don't scan.
 
 pub(crate) mod cache;
 mod scan;
@@ -104,6 +105,7 @@ mod tree_residue;
 pub(super) use scan::Inventory;
 pub(crate) use scan::Scan;
 pub(super) use tree_residue::TreeResidue;
+pub(crate) use tree_residue::{Pending, RecordKind, RecordRef, record_digest};
 
 use crate::watch::{CheckpointedBuffer, Delivery, PeerState, StoredItem, WatchEvent};
 use alloc::{
@@ -284,29 +286,44 @@ impl ReadAttempt {
     /// Only the discovering read can still be accepted at the new revision:
     /// older snapshots must not clear the rescan request. A watch doing the
     /// scan itself clears its own request when it accepts this snapshot.
-    fn observe(&mut self, residue: impl FnOnce() -> TreeResidue) {
+    ///
+    /// Only additions: queue the new records for every watch (the items, or
+    /// where to load them). Anything removed, or an inventory that can't name
+    /// its records: request a rescan.
+    fn observe(&mut self, inventory: &impl Inventory) {
         if !self.watched {
             return;
         }
-        let actual = residue();
+        let actual = inventory.residue();
         let mut state = self.coordination.state.inner.lock();
         if state.revision != self.revision || state.watchers.is_empty() {
             return;
         }
-        let expected = state.announced.replace(actual);
-        if expected == Some(actual) {
+        if state.announced.as_ref() == Some(&actual) {
             return;
         }
+        let added = match &state.announced {
+            Some(expected) if expected.is_subset(&actual) => inventory.added(expected),
+            _ => None,
+        };
+        let first = state.announced.replace(actual).is_none();
         // Even the first scan may race an older, still unfinished snapshot.
         state.revision = state.revision.wrapping_add(1);
         self.revision = state.revision;
-        if expected.is_none() {
+        if first {
             // All watches are still opening or already recovering.
             return;
         }
         let mut wake = Vec::new();
         for watch in state.watchers.values_mut() {
-            watch.changes.invalidate();
+            match &added {
+                Some(added) => {
+                    for pending in added {
+                        watch.changes.push(pending, pending.byte_len());
+                    }
+                }
+                None => watch.changes.invalidate(),
+            }
             wake.push(watch.notify.clone());
         }
         drop(state);
@@ -346,8 +363,8 @@ impl TrackedMutation {
         if self.completed {
             return;
         }
-        // Hash outside the tree mutex. Idempotent saves can overcount; the
-        // next scan then conservatively requests recovery and resets the sum.
+        // Hash outside the tree mutex. A set, so an idempotent save adds
+        // nothing new.
         let delta = items.map(TreeResidue::items);
         let mut state = self.coordination.state.inner.lock();
         if let (Some(sum), Some(delta)) = (&mut state.announced, delta) {
@@ -360,7 +377,8 @@ impl TrackedMutation {
         for watch in state.watchers.values_mut() {
             if let Some(items) = items {
                 for item in items {
-                    watch.changes.push(item, item.byte_len());
+                    let pending = Pending::Item(item.clone());
+                    watch.changes.push(&pending, pending.byte_len());
                 }
             } else {
                 watch.changes.invalidate();
@@ -385,9 +403,17 @@ impl Drop for TrackedMutation {
 }
 #[derive(Debug)]
 struct WatchState {
-    changes: CheckpointedBuffer<StoredItem, Vec<PeerState>>,
+    changes: CheckpointedBuffer<Pending, Vec<PeerState>>,
     notify: async_channel::Sender<()>,
 }
+/// What [`Watch::take_next`] hands the watch driver.
+#[derive(Debug)]
+pub(crate) enum Next {
+    Event(WatchEvent),
+    /// A record a scan found without its blob: load it, then deliver it.
+    Load(RecordRef),
+}
+
 /// One watcher, registered before scanning and unregistered when its driver drops.
 pub(crate) struct Watch {
     tree: Arc<TreeState>,
@@ -435,7 +461,8 @@ impl Watch {
             let _ = notify.try_send(());
         }
     }
-    pub(crate) fn take(&self) -> Option<WatchEvent> {
+    /// The next queued event, or a record to load and deliver as an item.
+    pub(crate) fn take_next(&self) -> Option<Next> {
         Some(
             match self
                 .tree
@@ -446,11 +473,22 @@ impl Watch {
                 .changes
                 .take()?
             {
-                Delivery::Checkpoint(peers) => WatchEvent::PeerStates { peers },
-                Delivery::Change(item) => WatchEvent::Item(item),
-                Delivery::NeedSnapshot => WatchEvent::RescanRequired,
+                Delivery::Checkpoint(peers) => Next::Event(WatchEvent::PeerStates { peers }),
+                Delivery::Change(Pending::Item(item)) => Next::Event(WatchEvent::Item(item)),
+                Delivery::Change(Pending::Load(record)) => Next::Load(record),
+                Delivery::NeedSnapshot => Next::Event(WatchEvent::RescanRequired),
             },
         )
+    }
+
+    /// The next queued event, for tests that never queue a record to load.
+    #[cfg(test)]
+    #[allow(clippy::panic, reason = "these tests queue no records to load")]
+    pub(crate) fn take(&self) -> Option<WatchEvent> {
+        match self.take_next()? {
+            Next::Event(event) => Some(event),
+            Next::Load(record) => panic!("unexpected record to load: {record:?}"),
+        }
     }
 }
 impl Drop for Watch {
