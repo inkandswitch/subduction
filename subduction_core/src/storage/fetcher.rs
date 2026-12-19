@@ -13,7 +13,10 @@ use sedimentree_core::{
 };
 use subduction_crypto::verified_meta::VerifiedMeta;
 
-use super::traits::Storage;
+use super::{state::Scan, traits::Storage};
+
+mod inventory;
+pub(crate) use inventory::{Metadata, Records};
 
 /// A capability granting fetch access to a specific sedimentree's data.
 ///
@@ -68,6 +71,44 @@ impl<Async: FutureForm, Store: Storage<Async>> Fetcher<Async, Store> {
     #[must_use]
     pub fn contains_sedimentree_id(&self) -> Async::Future<'_, Result<bool, Store::Error>> {
         self.storage.contains_sedimentree_id(self.sedimentree_id)
+    }
+
+    /// Full reads go through these scans, not the individual table accessors
+    /// below: a watched tree must observe its entire inventory before use.
+    pub(crate) async fn scan_metadata(&self) -> Result<Scan<Metadata>, Store::Error> {
+        Scan::load(&self.coordination, self.metadata()).await
+    }
+
+    pub(crate) async fn scan_records(&self) -> Result<Scan<Records>, Store::Error> {
+        Scan::load(&self.coordination, self.records()).await
+    }
+
+    /// Read the same inventory immediately: never waits for pending writes.
+    /// Watches observe this read only when no write is pending, because a
+    /// read that overlaps a write can't certify what it saw.
+    pub(crate) async fn read_records_immediately(&self) -> Result<Records, Store::Error> {
+        Scan::read_immediately(&self.coordination, self.records()).await
+    }
+
+    async fn metadata(&self) -> Result<Metadata, Store::Error> {
+        #[cfg(feature = "metrics")]
+        let hydration = crate::metrics::HydrationGuard::new();
+        let data = Metadata {
+            commits: self.load_loose_commit_metas().await?,
+            fragments: self.load_fragment_metas().await?,
+        };
+        #[cfg(feature = "metrics")]
+        if !data.commits.is_empty() || !data.fragments.is_empty() {
+            hydration.complete();
+        }
+        Ok(data)
+    }
+
+    async fn records(&self) -> Result<Records, Store::Error> {
+        // Let backends with concurrent readers (e.g. redb) overlap both scans.
+        let (commits, fragments) =
+            futures::future::try_join(self.load_loose_commits(), self.load_fragments()).await?;
+        Ok(Records { commits, fragments })
     }
 
     // ==================== Commits ====================

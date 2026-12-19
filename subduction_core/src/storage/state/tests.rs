@@ -30,6 +30,32 @@ fn publish(tree: &TreeCoordination, items: Option<&[StoredItem]>) {
 }
 
 #[tokio::test]
+async fn discovering_an_external_write_retires_overlapping_snapshots() {
+    let state = Arc::new(StorageState::default());
+    let watch = state.watch(ID);
+    let mut initial = watch.prepare_read().await;
+    initial.observe(&TreeResidue::default());
+    assert!(watch.finish_read(&initial));
+
+    let mut old = watch.prepare_read().await;
+    let mut hydration = watch.prepare_read().await;
+    let edit = item(2).await;
+    hydration.observe(&TreeResidue::items(core::slice::from_ref(&edit)));
+    assert!(hydration.is_current());
+    old.observe(&TreeResidue::default());
+    assert!(!watch.finish_read(&old));
+    assert!(matches!(watch.take(), Some(WatchEvent::RescanRequired)));
+
+    // The recovery scan agrees with hydration. It must not trigger another
+    // invalidation, even if the old snapshot completed after discovery.
+    let mut recovery = watch.prepare_read().await;
+    recovery.observe(&TreeResidue::items(&[edit]));
+    assert!(hydration.is_current());
+    assert!(watch.finish_read(&recovery));
+    assert!(watch.take().is_none());
+}
+
+#[tokio::test]
 async fn overlapping_mutations_cannot_clear_a_rescan_request() {
     let state = Arc::new(StorageState::default());
     let watch = state.watch(ID);

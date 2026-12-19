@@ -10,10 +10,14 @@ mod tests;
 use crate::{
     peer::id::PeerId,
     spawn::yield_once,
-    storage::{fetcher::Fetcher, state::Watch, traits::Storage},
+    storage::{
+        fetcher::Fetcher,
+        state::{Next, RecordKind, RecordRef, Watch, record_digest},
+        traits::Storage,
+    },
     watch::{LoadError, PeerState, PeerSyncState, StoredItem, WatchEvent},
 };
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, string::ToString, sync::Arc, vec::Vec};
 use event_listener::EventListener;
 use future_form::FutureForm;
 use futures::future::{Either, select};
@@ -22,6 +26,28 @@ use futures::future::{Either, select};
 mod connection_tests;
 
 type Events = async_channel::Sender<Result<WatchEvent, LoadError>>;
+
+/// Load a record a metadata scan found, if storage still has exactly it.
+async fn load<Async: FutureForm, Store: Storage<Async>>(
+    fetcher: &Fetcher<Async, Store>,
+    record: RecordRef,
+) -> Result<Option<StoredItem>, LoadError> {
+    let error = |e: Store::Error| LoadError::Operation(e.to_string());
+    Ok(match record.kind {
+        RecordKind::Commit => fetcher
+            .load_loose_commit(record.head)
+            .await
+            .map_err(error)?
+            .filter(|c| record_digest(c.payload()) == record.digest)
+            .map(|c| StoredItem::Commit(Arc::new(c))),
+        RecordKind::Fragment => fetcher
+            .load_fragment(record.head)
+            .await
+            .map_err(error)?
+            .filter(|f| record_digest(f.payload()) == record.digest)
+            .map(|f| StoredItem::Fragment(Arc::new(f))),
+    })
+}
 
 async fn replay(items: Vec<StoredItem>, output: &Events) -> Result<(), LoadError> {
     for item in items {
@@ -51,23 +77,39 @@ where
     Rounds: futures::Stream<Item = Result<Vec<PeerState>, LoadError>>,
 {
     use futures::StreamExt;
-    let scan = || super::snapshot::items(fetcher, |attempt| watch.finish_read(attempt));
+    let scan = || super::snapshot::items(fetcher, Some(watch));
     let items = scan().await?;
     let delivery = async {
         replay(items, output).await?;
         loop {
             yield_once().await;
-            if let Some(event) = watch.take() {
-                let rescan = matches!(event, WatchEvent::RescanRequired);
-                output
-                    .send(Ok(event))
-                    .await
-                    .map_err(|_| LoadError::Closed)?;
-                if rescan {
-                    replay(scan().await?, output).await?;
+            match watch.take_next() {
+                Some(Next::Event(event)) => {
+                    let rescan = matches!(event, WatchEvent::RescanRequired);
+                    output
+                        .send(Ok(event))
+                        .await
+                        .map_err(|_| LoadError::Closed)?;
+                    if rescan {
+                        replay(scan().await?, output).await?;
+                    }
                 }
-            } else {
-                watch.notified().await;
+                Some(Next::Load(record)) => {
+                    // Gone or replaced since the scan: recover as for overflow.
+                    let event = match load(fetcher, record).await? {
+                        Some(item) => WatchEvent::Item(item),
+                        None => WatchEvent::RescanRequired,
+                    };
+                    let rescan = matches!(event, WatchEvent::RescanRequired);
+                    output
+                        .send(Ok(event))
+                        .await
+                        .map_err(|_| LoadError::Closed)?;
+                    if rescan {
+                        replay(scan().await?, output).await?;
+                    }
+                }
+                None => watch.notified().await,
             }
         }
     };
