@@ -4,18 +4,22 @@
 
 use alloc::vec::Vec;
 
-use super::{Pending, ReadAttempt, TreeCoordination, TreeResidue, Watch, cache::CacheRead};
+#[cfg(test)]
+use super::TreeResidue;
+use super::{Pending, ReadAttempt, RecordDigest, TreeCoordination, Watch, cache::CacheRead};
 use crate::{minimized_tree_store::MinimizedTreeStore, storage::fetcher::Records};
 use future_form::FutureForm;
 
 pub(in crate::storage) trait Inventory {
-    fn residue(&self) -> TreeResidue;
+    /// Each record's digest, in the order [`pending`](Self::pending) indexes
+    /// them. Hashed once per scan, before the tree lock is taken.
+    fn digests(&self) -> Vec<RecordDigest>;
 
-    /// What to deliver for the records not in `known`: the items, or where to
-    /// load them. `None` when this inventory can't name them, and the watches
-    /// rescan instead.
-    fn added(&self, known: &TreeResidue) -> Option<Vec<Pending>> {
-        let _ = known;
+    /// What a watch needs to deliver record `index`: the item, or where to
+    /// load it. `None` when this inventory can't name its records, and the
+    /// watches rescan instead.
+    fn pending(&self, index: usize, digest: RecordDigest) -> Option<Pending> {
+        let _ = (index, digest);
         None
     }
 }
@@ -24,8 +28,8 @@ pub(in crate::storage) trait Inventory {
 /// the watches rescan.
 #[cfg(test)]
 impl Inventory for TreeResidue {
-    fn residue(&self) -> TreeResidue {
-        self.clone()
+    fn digests(&self) -> Vec<RecordDigest> {
+        self.iter().copied().collect()
     }
 }
 

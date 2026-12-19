@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 
 use super::{Fragment, LooseCommit, Vec, VerifiedMeta};
 use crate::{
-    storage::state::{Inventory, Pending, RecordRef, TreeResidue, record_digest},
+    storage::state::{Inventory, Pending, RecordDigest, RecordRef, record_digest},
     watch::StoredItem,
 };
 
@@ -15,21 +15,19 @@ pub(crate) struct Metadata {
 }
 
 impl Inventory for Metadata {
-    fn residue(&self) -> TreeResidue {
-        TreeResidue::metadata(&self.commits, &self.fragments)
+    fn digests(&self) -> Vec<RecordDigest> {
+        let commits = self.commits.iter().map(record_digest);
+        let fragments = self.fragments.iter().map(record_digest);
+        commits.chain(fragments).collect()
     }
 
-    /// No blobs were read, so name the new records for the watch to load.
-    fn added(&self, known: &TreeResidue) -> Option<Vec<Pending>> {
-        let commits = self.commits.iter().map(RecordRef::commit);
-        let fragments = self.fragments.iter().map(RecordRef::fragment);
-        Some(
-            commits
-                .chain(fragments)
-                .filter(|record| !known.contains(&record.digest))
-                .map(Pending::Load)
-                .collect(),
-        )
+    /// No blobs were read, so name the record for the watch to load.
+    fn pending(&self, index: usize, digest: RecordDigest) -> Option<Pending> {
+        let record = match index.checked_sub(self.commits.len()) {
+            None => RecordRef::commit(self.commits.get(index)?, digest),
+            Some(index) => RecordRef::fragment(self.fragments.get(index)?, digest),
+        };
+        Some(Pending::Load(record))
     }
 }
 
@@ -39,25 +37,19 @@ pub(crate) struct Records {
 }
 
 impl Inventory for Records {
-    fn residue(&self) -> TreeResidue {
-        TreeResidue::metadata(
-            self.commits.iter().map(VerifiedMeta::payload),
-            self.fragments.iter().map(VerifiedMeta::payload),
-        )
+    fn digests(&self) -> Vec<RecordDigest> {
+        let commits = self.commits.iter().map(|c| record_digest(c.payload()));
+        let fragments = self.fragments.iter().map(|f| record_digest(f.payload()));
+        commits.chain(fragments).collect()
     }
 
-    /// The scan read whole records, so deliver the new ones directly.
-    fn added(&self, known: &TreeResidue) -> Option<Vec<Pending>> {
-        let commits = self
-            .commits
-            .iter()
-            .filter(|c| !known.contains(&record_digest(c.payload())))
-            .map(|c| StoredItem::Commit(Arc::new(c.clone())));
-        let fragments = self
-            .fragments
-            .iter()
-            .filter(|f| !known.contains(&record_digest(f.payload())))
-            .map(|f| StoredItem::Fragment(Arc::new(f.clone())));
-        Some(commits.chain(fragments).map(Pending::Item).collect())
+    /// The scan read whole records, so deliver the record itself. Called only
+    /// for records the watches haven't seen, so cloning one is rare.
+    fn pending(&self, index: usize, _digest: RecordDigest) -> Option<Pending> {
+        let item = match index.checked_sub(self.commits.len()) {
+            None => StoredItem::Commit(Arc::new(self.commits.get(index)?.clone())),
+            Some(index) => StoredItem::Fragment(Arc::new(self.fragments.get(index)?.clone())),
+        };
+        Some(Pending::Item(item))
     }
 }

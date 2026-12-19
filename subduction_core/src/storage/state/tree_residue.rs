@@ -29,13 +29,13 @@ pub(crate) fn record_digest(payload: &impl Encode) -> RecordDigest {
 pub(crate) struct TreeResidue(BTreeSet<RecordDigest>);
 
 impl TreeResidue {
-    pub(crate) fn metadata<'a>(
-        commits: impl IntoIterator<Item = &'a LooseCommit>,
-        fragments: impl IntoIterator<Item = &'a Fragment>,
-    ) -> Self {
-        let commits = commits.into_iter().map(record_digest);
-        let fragments = fragments.into_iter().map(record_digest);
-        Self(commits.chain(fragments).collect())
+    pub(crate) fn from_digests(digests: &[RecordDigest]) -> Self {
+        Self(digests.iter().copied().collect())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &RecordDigest> {
+        self.0.iter()
     }
 
     pub(crate) fn items(items: &[StoredItem]) -> Self {
@@ -80,19 +80,19 @@ pub(crate) enum RecordKind {
 }
 
 impl RecordRef {
-    pub(crate) fn commit(commit: &LooseCommit) -> Self {
+    pub(crate) const fn commit(commit: &LooseCommit, digest: RecordDigest) -> Self {
         Self {
             kind: RecordKind::Commit,
             head: commit.head(),
-            digest: record_digest(commit),
+            digest,
         }
     }
 
-    pub(crate) fn fragment(fragment: &Fragment) -> Self {
+    pub(crate) const fn fragment(fragment: &Fragment, digest: RecordDigest) -> Self {
         Self {
             kind: RecordKind::Fragment,
             head: fragment.head(),
-            digest: record_digest(fragment),
+            digest,
         }
     }
 }

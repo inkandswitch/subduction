@@ -105,7 +105,7 @@ mod tree_residue;
 pub(super) use scan::Inventory;
 pub(crate) use scan::Scan;
 pub(super) use tree_residue::TreeResidue;
-pub(crate) use tree_residue::{Pending, RecordKind, RecordRef, record_digest};
+pub(crate) use tree_residue::{Pending, RecordDigest, RecordKind, RecordRef, record_digest};
 
 use crate::watch::{CheckpointedBuffer, Delivery, PeerState, StoredItem, WatchEvent};
 use alloc::{
@@ -294,7 +294,9 @@ impl ReadAttempt {
         if !self.watched {
             return;
         }
-        let actual = inventory.residue();
+        // Hash each record once, before taking the tree lock.
+        let digests = inventory.digests();
+        let actual = TreeResidue::from_digests(&digests);
         let mut state = self.coordination.state.inner.lock();
         if state.revision != self.revision || state.watchers.is_empty() {
             return;
@@ -302,8 +304,14 @@ impl ReadAttempt {
         if state.announced.as_ref() == Some(&actual) {
             return;
         }
+        // Under the lock, only set lookups: no hashing.
         let added = match &state.announced {
-            Some(expected) if expected.is_subset(&actual) => inventory.added(expected),
+            Some(expected) if expected.is_subset(&actual) => digests
+                .iter()
+                .enumerate()
+                .filter(|(_, digest)| !expected.contains(digest))
+                .map(|(index, digest)| inventory.pending(index, *digest))
+                .collect::<Option<Vec<_>>>(),
             _ => None,
         };
         let first = state.announced.replace(actual).is_none();
