@@ -66,7 +66,18 @@ export interface SyncStats {
     totalReceived: number; totalSent: number;
     isEmpty: boolean; remoteHeads: CommitId[];
 }
-export interface PeerSyncResult { success: boolean; stats: SyncStats; transportErrors: ErrorInfo[] }
+/**
+ * How a sync round with one peer ended:
+ * - `synced`: a connection completed the round, possibly with nothing to exchange (the peer may not have the document).
+ * - `unauthorized`: the peer doesn't authorize this node to fetch the document.
+ * - `excluded`: local policy doesn't allow disclosing the document to the peer, so nothing was sent.
+ * - `unavailable`: no connection completed the round; see `transportErrors`.
+ */
+export type SyncOutcome = "synced" | "unauthorized" | "excluded" | "unavailable";
+/** `success` is `outcome === "synced"`. */
+export interface PeerSyncResult { outcome: SyncOutcome; success: boolean; stats: SyncStats; transportErrors: ErrorInfo[] }
+/** `success` is true if any tree synced with any peer. */
+export interface FullSyncResult { success: boolean; stats: SyncStats; transportErrors: ErrorInfo[] }
 /** Keys are lowercase hex. An absent peer has no property (lookup is undefined). */
 export type PeerResults = Record<PeerId, PeerSyncResult>;
 export interface SedimentreeHeads { id: SedimentreeId; heads: CommitId[] }
@@ -140,8 +151,8 @@ export class Subduction {
     remoteHeads(options?: RemoteHeadsOptions): RemoteHeadsUpdates;
     syncWithPeer(peer: PeerId, id: SedimentreeId, options?: SyncOptions): Promise<PeerSyncResult>;
     syncWithAllPeers(id: SedimentreeId, options?: SyncOptions): Promise<PeerResults>;
-    fullSyncWithPeer(peer: PeerId, options?: SyncOptions): Promise<PeerSyncResult>;
-    fullSyncWithAllPeers(options?: TimeoutOptions): Promise<PeerSyncResult>;
+    fullSyncWithPeer(peer: PeerId, options?: SyncOptions): Promise<FullSyncResult>;
+    fullSyncWithAllPeers(options?: TimeoutOptions): Promise<FullSyncResult>;
     connect(address: string | URL, expectedPeerId: PeerId): Promise<PeerId>;
     connectDiscover(address: string | URL, serviceName?: string): Promise<PeerId>;
     connectLongPoll(address: string, expectedPeerId: PeerId): Promise<PeerId>;

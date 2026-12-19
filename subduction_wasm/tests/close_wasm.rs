@@ -7,7 +7,10 @@ use futures::{FutureExt, future::poll_fn};
 use js_sys::{Object, Reflect};
 use sedimentree_core::{blob::Blob, id::SedimentreeId, loose_commit::id::CommitId};
 use subduction_core::{
-    subduction::batch::{AddOptions, Batch},
+    subduction::{
+        batch::{AddOptions, Batch},
+        per_peer_sync::SyncOutcome,
+    },
     timeout::Timeout,
 };
 use subduction_crypto::{entropy::Random, nonce::Nonce};
@@ -498,11 +501,12 @@ async fn duplicate_registration_does_not_disconnect_an_existing_connection() {
     assert_eq!(count(ta.as_ref(), "closes"), 0.0);
     assert_eq!(a.connected_peer_ids().await.unwrap().len(), 1);
     let id = SedimentreeId::new([1; 32]);
-    assert!(
+    assert_eq!(
         a.sync_with_peer(&authenticated.peer_id(), &id, false, None)
             .await
             .unwrap()
-            .0
+            .0,
+        SyncOutcome::Synced
     );
     close(&a).await;
     close(&b).await;
@@ -607,7 +611,7 @@ async fn connected_nodes_close_all_transports_and_dropped_waiter_does_not_stop_c
     assert_eq!(a.connected_peer_ids().await.unwrap().len(), 1);
     let id = SedimentreeId::new([1; 32]);
     let result = a.sync_with_peer(&peer, &id, false, None).await.unwrap();
-    assert!(result.0); // The empty exchange still completes normally.
+    assert_eq!(result.0, SyncOutcome::Synced); // The empty exchange still completes normally.
     drop(a.close());
     tick().await;
     close(&a).await;
@@ -687,7 +691,10 @@ async fn close_stops_established_longpoll_drivers_and_aborts_pending_fetch() {
     let peer = connected.unwrap();
     accepted.unwrap();
     let id = SedimentreeId::new([1; 32]);
-    assert!(a.sync_with_peer(&peer, &id, false, None).await.unwrap().0);
+    assert_eq!(
+        a.sync_with_peer(&peer, &id, false, None).await.unwrap().0,
+        SyncOutcome::Synced
+    );
     while poll_count() == 0 {
         tick().await;
     }

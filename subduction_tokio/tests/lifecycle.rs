@@ -27,7 +27,7 @@ use subduction_core::{
 use subduction_crypto::signer::memory::MemorySigner;
 use subduction_tokio::{
     AttemptScope, AuthenticationContext, CallTimeout, ConnectionStatus, Connector, Error,
-    ErrorKind, EstablishedConnection, ExpectedPeer, Node, NodeStatus, ReconnectPolicy,
+    ErrorKind, EstablishedConnection, ExpectedPeer, Node, NodeStatus, ReconnectPolicy, SyncOutcome,
 };
 use tokio::time::timeout;
 
@@ -239,16 +239,17 @@ async fn heterogeneous_transports_share_one_node_and_sync() {
         .sync_with_peer(peer(1), id, false, CallTimeout::Default)
         .await
         .unwrap();
-    assert!(result.success);
+    assert_eq!(result.outcome, SyncOutcome::Synced);
     assert_eq!(b.handle().get_blobs(id).await.unwrap(), vec![blob.clone()]);
     a_b.close().await.unwrap();
     assert!(matches!(a_c.status(), ConnectionStatus::Connected { .. }));
-    assert!(
+    assert_eq!(
         c.handle()
             .sync_with_peer(peer(1), id, false, CallTimeout::Default)
             .await
             .unwrap()
-            .success
+            .outcome,
+        SyncOutcome::Synced
     );
     assert_eq!(c.handle().get_blobs(id).await.unwrap(), vec![blob]);
     for owner in [a, b, c] {

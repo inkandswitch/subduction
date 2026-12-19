@@ -120,7 +120,7 @@ use futures::{
 use links::{DetachedLink, Link, LinkId, LinkRegistry};
 use listener_future::ListenerFuture;
 use nonempty::NonEmpty;
-use per_peer_sync::PerPeerSync;
+use per_peer_sync::{PeerSyncEntry, PerPeerSync, SyncOutcome};
 use sedimentree_core::{
     blob::Blob,
     codec::{decode::Decode, encode::Encode},
@@ -1263,10 +1263,10 @@ where
     /// await, so a concurrent caller skips a pair already claimed.
     ///
     /// The claim is kept only if `sync_with_peer` actually establishes
-    /// the subscription (`Ok((true, ..))`, which also calls
+    /// the subscription ([`SyncOutcome::Synced`], which also calls
     /// [`track_outgoing_subscription`](Self::track_outgoing_subscription)).
-    /// Any other outcome — `Err`, timeout, or `NotFound`/`Unauthorized`
-    /// (both `Ok((false, ..))`) — rolls the claim back so a later
+    /// Any other outcome — `Err`, timeout, refusal or exclusion — rolls the
+    /// claim back so a later
     /// subscribe retries, keeping [`outgoing_subscriptions`] limited to
     /// established subscriptions.
     ///
@@ -1303,14 +1303,14 @@ where
                     .sync_with_peer(&peer, id, true, CallTimeout::Default)
                     .await
                 {
-                    Ok((had_success, _, _)) => {
+                    Ok((outcome, _, _)) => {
                         #[cfg(feature = "metrics")]
-                        crate::metrics::subscription_propagation(if had_success {
+                        crate::metrics::subscription_propagation(if outcome.is_synced() {
                             "established"
                         } else {
                             "rejected"
                         });
-                        had_success
+                        outcome.is_synced()
                     }
                     Err(e) => {
                         tracing::debug!(peer = %peer, tree = ?id, error = %e, "subscribe propagation failed");
@@ -1340,14 +1340,13 @@ where
     ///
     /// # Returns
     ///
-    /// A tuple `(succeeded, stats, per-connection call errors)`: `succeeded`
-    /// is `true` if at least one connection to the peer synced successfully;
-    /// `stats` aggregates the sync; and the [`Vec`] carries per-connection
-    /// [`CallError`]s for connections
-    /// that failed. `succeeded = false` with an empty error list means no
-    /// connections to the peer were available, local policy denied disclosure,
-    /// or the peer returned `NotFound`/`Unauthorized`. Local policy is checked
-    /// before sending the document ID or inventory.
+    /// A tuple `(outcome, stats, per-connection call errors)`. The
+    /// [`SyncOutcome`] says whether a connection to the peer synced, the peer
+    /// refused ([`SyncOutcome::Unauthorized`]), local policy excluded the
+    /// peer ([`SyncOutcome::Excluded`], checked before sending the document
+    /// ID or inventory), or no connection completed
+    /// ([`SyncOutcome::Unavailable`]). `stats` aggregates the sync, and the
+    /// [`Vec`] carries the [`CallError`]s of connections that failed.
     ///
     /// # Errors
     ///
@@ -1371,14 +1370,7 @@ where
         subscribe: bool,
         timeout: CallTimeout,
     ) -> Result<
-        (
-            bool,
-            SyncStats,
-            Vec<(
-                Authenticated<Conn, Async>,
-                CallError<<Conn as Connection<Async, Hdl::Message>>::SendError>,
-            )>,
-        ),
+        PeerSyncEntry<Conn, Async, <Conn as Connection<Async, Hdl::Message>>::SendError>,
         IoError<Async, E::Storage, Conn, Hdl::Message>,
     > {
         Ok(self.sync_peer(to_ask, id, subscribe, timeout).await?.0)
@@ -1394,10 +1386,7 @@ where
         subscribe: bool,
         timeout: CallTimeout,
     ) -> Result<
-        (
-            per_peer_sync::PeerSyncEntry<Conn, Async, Conn::SendError>,
-            bool,
-        ),
+        (PeerSyncEntry<Conn, Async, Conn::SendError>, bool),
         IoError<Async, E::Storage, Conn, Hdl::Message>,
     > {
         let timeout = timeout.resolve(self.default_roundtrip_timeout);
@@ -1408,7 +1397,7 @@ where
         let sync_start = std::time::Instant::now();
 
         let mut stats = SyncStats::new();
-        let mut had_success = false;
+        let mut outcome = None;
         let mut supplied = false;
 
         let peer_conns = self.links.snapshot_peer(to_ask).await;
@@ -1419,27 +1408,35 @@ where
             // Refresh per attempt, unlike all-peer sync's shared snapshot.
             // An unknown tree advertises an empty inventory.
             let tree = self.get_or_hydrate(id).await?.unwrap_or_default();
-            match self
+            let round = match self
                 .sync_link(&conn, id, &tree, subscribe, timeout, &mut stats)
                 .await?
             {
-                Err(error) => conn_errs.push((conn.connection().clone(), error)),
-                Ok(RoundOutcome::NotFound | RoundOutcome::Unavailable | RoundOutcome::Excluded) => {
+                Err(error) => {
+                    conn_errs.push((conn.connection().clone(), error));
+                    SyncOutcome::Unavailable
                 }
-                Ok(RoundOutcome::Synced(stored_content)) => {
-                    supplied = stored_content;
-                    had_success = true;
-                    break;
+                Ok(round) => {
+                    if let RoundOutcome::Synced(stored_content) = round {
+                        supplied = stored_content;
+                    }
+                    round.outcome()
                 }
+            };
+            let combined = outcome.map_or(round, |seen: SyncOutcome| seen.or(round));
+            outcome = Some(combined);
+            if combined.is_synced() {
+                break;
             }
         }
+        let outcome = outcome.unwrap_or(SyncOutcome::Unavailable);
 
         #[cfg(feature = "metrics")]
         {
             // Duration is for successful round-trips only; all-failed syncs are
             // counted via `sync_call_failure` below. Recording them here would
             // skew the histogram toward the timeout instead of real latency.
-            if had_success {
+            if outcome.is_synced() {
                 crate::metrics::sync_duration(sync_start.elapsed().as_secs_f64());
             }
             crate::metrics::sync_data_exchanged(
@@ -1453,20 +1450,19 @@ where
             }
         }
 
-        Ok(((had_success, stats, conn_errs), supplied))
+        Ok(((outcome, stats, conn_errs), supplied))
     }
 
     /// Request a batch sync from all connected peers authorized to fetch the
-    /// given sedimentree. Denied peers receive no request and report
-    /// `succeeded = false` without a connection error.
+    /// given sedimentree. Peers local policy denies receive no request and
+    /// report [`SyncOutcome::Excluded`].
     ///
     /// # Returns
     ///
     /// A [`PerPeerSync`] map keyed by [`PeerId`]; each entry is
-    /// `(succeeded, stats, per-connection call errors)`, so callers can see
-    /// which peers acked and which failed. Peers that could not be reached
-    /// appear with `succeeded = false` and/or per-connection
-    /// [`CallError`]s. An empty map
+    /// `(outcome, stats, per-connection call errors)`, as for
+    /// [`sync_with_peer`](Self::sync_with_peer), so callers can see which
+    /// peers synced, refused or failed. An empty map
     /// means no peers were connected.
     ///
     /// # Errors
@@ -1516,37 +1512,42 @@ where
                         "requesting batch sync for sedimentree"
                     );
 
-                    let mut had_success = false;
+                    let mut outcome = None;
                     let mut conn_errs = Vec::new();
                     let mut stats = SyncStats::new();
 
                     for conn in peer_conns {
-                        match self
+                        let round = match self
                             .sync_link(conn, id, &shared_tree, subscribe, timeout, &mut stats)
                             .await?
                         {
-                            Err(error) => conn_errs.push((conn.connection().clone(), error)),
-                            Ok(
-                                RoundOutcome::NotFound
-                                | RoundOutcome::Unavailable
-                                | RoundOutcome::Excluded,
-                            ) => {}
-                            Ok(RoundOutcome::Synced(_)) => {
-                                had_success = true;
-                                break;
+                            Err(error) => {
+                                conn_errs.push((conn.connection().clone(), error));
+                                SyncOutcome::Unavailable
                             }
+                            Ok(round) => round.outcome(),
+                        };
+                        let combined = outcome.map_or(round, |seen: SyncOutcome| seen.or(round));
+                        outcome = Some(combined);
+                        if combined.is_synced() {
+                            break;
                         }
                     }
 
                     Ok::<
                         (
                             PeerId,
-                            bool,
+                            SyncOutcome,
                             SyncStats,
                             Vec<(Authenticated<Conn, Async>, _)>,
                         ),
                         IoError<Async, E::Storage, Conn, Hdl::Message>,
-                    >((*peer_id, had_success, stats, conn_errs))
+                    >((
+                        *peer_id,
+                        outcome.unwrap_or(SyncOutcome::Unavailable),
+                        stats,
+                        conn_errs,
+                    ))
                 }
             })
             .collect();
@@ -1661,13 +1662,9 @@ where
             requesting,
         } = match response.result {
             SyncResult::Ok(diff) => diff,
-            SyncResult::NotFound => {
-                tracing::debug!(peer = %peer, tree = ?id, "peer reports sedimentree not found");
-                return Ok(Ok(RoundOutcome::NotFound));
-            }
             SyncResult::Unauthorized => {
                 tracing::debug!(peer = %peer, tree = ?id, "peer reports we are unauthorized for sedimentree");
-                return Ok(Ok(RoundOutcome::Unavailable));
+                return Ok(Ok(RoundOutcome::Unauthorized));
             }
         };
         let commits_to_receive = missing_commits.len();
@@ -1762,7 +1759,7 @@ where
                 Ok(all_results) => {
                     if all_results
                         .values()
-                        .any(|(success, _stats, _errs)| *success)
+                        .any(|(outcome, _stats, _errs)| outcome.is_synced())
                     {
                         had_success = true;
                     }
@@ -2613,8 +2610,8 @@ where
         while let Ok((done_id, result)) = rx.recv().await {
             outstanding -= 1;
             match result {
-                Ok((success, step_stats, step_errs)) => {
-                    had_success |= success;
+                Ok((outcome, step_stats, step_errs)) => {
+                    had_success |= outcome.is_synced();
                     stats.commits_received += step_stats.commits_received;
                     stats.fragments_received += step_stats.fragments_received;
                     stats.commits_sent += step_stats.commits_sent;
@@ -2857,7 +2854,7 @@ pub type DocSyncResult<Async, Store, Conn, WireMsg> = (
     SedimentreeId,
     Result<
         (
-            bool,
+            SyncOutcome,
             SyncStats,
             Vec<(
                 Authenticated<Conn, Async>,
@@ -3169,7 +3166,7 @@ where
                     .sync_peer(&peer, id, false, CallTimeout::Uncapped)
                     .await
                 {
-                    Ok(((success, _, _), supplied)) => Ok(success && supplied),
+                    Ok(((outcome, _, _), supplied)) => Ok(outcome.is_synced() && supplied),
                     Err(IoError::ConnCall(_) | IoError::ConnSend(_) | IoError::ConnRecv(_)) => {
                         Ok(false)
                     }

@@ -26,7 +26,7 @@ try {
   });
   const results = await node.syncWithAllPeers(treeId, { subscribe: true });
   for (const [peerId, result] of Object.entries(results)) {
-    console.log(peerId, result.success, result.stats);
+    console.log(peerId, result.outcome, result.stats);
   }
 } finally {
   try { await node.close(); } finally { node.free(); }
@@ -126,9 +126,10 @@ Each entry is `{ peerId, status: { state } }`, sorted by peer ID:
 
 - `syncing`: an attempt remains pending and no current connection has synced.
 - `synced`: a round completed accepted local processing, including an empty
-  response or an explicit missing-document response.
-- `unavailable`: no attempt remains pending or synced, and an attempt failed or
-  was refused remotely.
+  response (the peer may not have the document).
+- `unauthorized`: no attempt remains pending or synced, and the peer refused one:
+  it doesn't authorize this node to fetch the document.
+- `unavailable`: no attempt remains pending or synced, and an attempt failed.
 - `excluded`: local document policy excluded every current connection.
 
 Accepted data and any required recovery replay precede the snapshot that marks a

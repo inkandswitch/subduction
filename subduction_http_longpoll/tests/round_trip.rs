@@ -679,7 +679,7 @@ async fn disconnect_and_reconnect() -> TestResult {
         .sync_with_all_peers(sed_id, true, REQUEST_TIMEOUT)
         .await?;
 
-    let had_success = result.values().any(|(success, _, _)| *success);
+    let had_success = result.values().any(|(outcome, _, _)| outcome.is_synced());
     assert!(had_success, "sync should succeed after reconnect");
 
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -725,7 +725,7 @@ async fn server_to_client_sync() -> TestResult {
         .await
         .expect("sync_all");
 
-    let had_success = result.values().any(|(success, _, _)| *success);
+    let had_success = result.values().any(|(outcome, _, _)| outcome.is_synced());
     let call_errs: Vec<_> = result
         .values()
         .flat_map(|(_, _, errs)| errs.iter())

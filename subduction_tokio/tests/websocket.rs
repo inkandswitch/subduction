@@ -16,7 +16,9 @@ use subduction_core::{
     transport::Transport,
 };
 use subduction_crypto::signer::memory::MemorySigner;
-use subduction_tokio::{CallTimeout, ExpectedPeer, Node, websocket::WebSocketConnector};
+use subduction_tokio::{
+    CallTimeout, ExpectedPeer, Node, SyncOutcome, websocket::WebSocketConnector,
+};
 use subduction_websocket::tokio::{
     TimeoutTokio, client::TokioWebSocketClient, server::TokioWebSocketServer,
 };
@@ -69,7 +71,7 @@ async fn managed_websocket_receives_history_and_drains() -> TestResult {
         .handle()
         .sync_with_peer(peer, id, false, CallTimeout::Default)
         .await?;
-    assert!(result.success);
+    assert_eq!(result.outcome, SyncOutcome::Synced);
     assert_eq!(node.handle().get_blobs(id).await?, vec![blob]);
     let event = tokio::time::timeout(BUDGET, heads.next())
         .await?

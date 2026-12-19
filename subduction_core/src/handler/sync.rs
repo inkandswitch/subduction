@@ -523,10 +523,6 @@ impl<
 
                 match result {
                     SyncResult::Ok(diff) => self.recv_batch_sync_response(&from, id, diff).await?,
-                    SyncResult::NotFound => {
-                        tracing::debug!(peer = %from, tree = ?id, "peer reports sedimentree not found");
-                        None
-                    }
                     SyncResult::Unauthorized => {
                         tracing::debug!(peer = %from, tree = ?id, "peer reports we are unauthorized for sedimentree");
                         None

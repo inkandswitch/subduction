@@ -409,7 +409,7 @@ type SyncCallErrs = Vec<(
 /// The `Result` type of [`Subduction::sync_with_peer`] for these benches.
 type SyncWithPeerResult<S> = Result<
     (
-        bool,
+        subduction_core::subduction::per_peer_sync::SyncOutcome,
         subduction_core::connection::stats::SyncStats,
         SyncCallErrs,
     ),
@@ -423,12 +423,12 @@ fn assert_sync<S>(result: SyncWithPeerResult<S>)
 where
     S: subduction_core::storage::traits::Storage<Sendable> + std::fmt::Debug,
 {
-    let (had_success, _stats, call_errs) = result.expect("sync_with_peer IO error");
+    let (outcome, _stats, call_errs) = result.expect("sync_with_peer IO error");
     assert!(
         call_errs.is_empty(),
         "sync_with_peer encountered call errors: {call_errs:?}"
     );
-    assert!(had_success, "sync_with_peer reported no success");
+    assert!(outcome.is_synced(), "sync_with_peer reported {outcome:?}");
 }
 
 /// Create a `Subduction` client, connect to the server, start background

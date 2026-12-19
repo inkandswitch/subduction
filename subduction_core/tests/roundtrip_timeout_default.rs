@@ -26,7 +26,7 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, builder::SubductionBuilder},
+    subduction::{Subduction, builder::SubductionBuilder, per_peer_sync::SyncOutcome},
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
 };
@@ -137,7 +137,11 @@ async fn call_timeout_default_uses_builder_configured_deadline() -> TestResult {
     let (success, _stats, conn_errs) = per_peer
         .get(&b_peer)
         .expect("wedged peer must be present in the result map");
-    assert!(!success, "wedged peer should not have succeeded");
+    assert_eq!(
+        *success,
+        SyncOutcome::Unavailable,
+        "wedged peer should not have synced"
+    );
     assert!(
         matches!(conn_errs[0].1, CallError::Timeout),
         "a Default-timeout call against a wedged peer must resolve as Timeout; \
@@ -199,7 +203,11 @@ async fn call_timeout_covers_wedged_send_phase() -> TestResult {
     let (success, _stats, conn_errs) = per_peer
         .get(&b_peer)
         .expect("peer must be present in the result map");
-    assert!(!success, "wedged send should not have succeeded");
+    assert_eq!(
+        *success,
+        SyncOutcome::Unavailable,
+        "wedged send should not have synced"
+    );
     assert!(
         matches!(conn_errs[0].1, CallError::Timeout),
         "a parked send must resolve as Timeout; got {:?}",

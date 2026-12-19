@@ -25,7 +25,9 @@ use subduction_core::{
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
     remote_heads::RemoteHeads,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
+    subduction::{
+        Subduction, batch::AddOptions, builder::SubductionBuilder, per_peer_sync::SyncOutcome,
+    },
     timeout::call::CallTimeout,
     watch::{PeerSyncState, WatchEvent, WatchStream},
 };
@@ -143,7 +145,7 @@ async fn explicit_sync_skips_denied_peers_for_missing_and_cached_documents() -> 
             node.sync_with_peer(&DENIED, ID, true, CallTimeout::Uncapped),
         )
         .await??;
-        assert!(!success);
+        assert_eq!(success, SyncOutcome::Excluded);
         assert!(errors.is_empty());
         assert_eq!(stats.commits_sent + stats.fragments_sent, 0);
         let results = tokio::time::timeout(
@@ -152,7 +154,7 @@ async fn explicit_sync_skips_denied_peers_for_missing_and_cached_documents() -> 
         )
         .await??;
         let (success, _, errors) = results.get(&DENIED).expect("denied peer result");
-        assert!(!success);
+        assert_eq!(*success, SyncOutcome::Excluded);
         assert!(errors.is_empty());
         assert!(
             remote.outbound_rx.is_empty(),
@@ -274,7 +276,8 @@ async fn watch_respects_policy(cached: bool) -> TestResult {
         ),
     )
     .await??;
-    assert!(!success && errors.is_empty());
+    assert_eq!(success, SyncOutcome::Excluded);
+    assert!(errors.is_empty());
     assert!(allowed.outbound_rx.is_empty());
     assert!(current.outbound_rx.is_empty());
     assert!(later.outbound_rx.is_empty());
@@ -336,10 +339,15 @@ async fn cached_document_watch_gates_current_future_and_reconnected_peers() -> T
 }
 
 #[tokio::test]
-async fn peer_states_distinguish_not_found_remote_refusal_and_transport_failure() -> TestResult {
+async fn peer_states_distinguish_empty_round_refusal_and_transport_failure() -> TestResult {
+    let empty = SyncDiff {
+        missing_commits: Vec::new(),
+        missing_fragments: Vec::new(),
+        requesting: RequestedData::default(),
+    };
     for (response, expected) in [
-        (Some(SyncResult::NotFound), PeerSyncState::Synced),
-        (Some(SyncResult::Unauthorized), PeerSyncState::Unavailable),
+        (Some(SyncResult::Ok(empty)), PeerSyncState::Synced),
+        (Some(SyncResult::Unauthorized), PeerSyncState::Unauthorized),
         (None, PeerSyncState::Unavailable),
     ] {
         let (node, _checks) = node();
@@ -386,5 +394,42 @@ async fn peer_states_distinguish_not_found_remote_refusal_and_transport_failure(
         );
         node.shutdown();
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_remote_refusal_is_reported_as_unauthorized() -> TestResult {
+    let (node, _checks) = node();
+    let (conn, remote) = Conn::new_with_handle(ALLOWED);
+    node.add_connection(conn.authenticated()).await?;
+    let refuse = async {
+        let SyncMessage::BatchSyncRequest(request) =
+            tokio::time::timeout(WAIT, remote.outbound_rx.recv()).await??
+        else {
+            panic!("sync request");
+        };
+        remote
+            .inbound_tx
+            .send(SyncMessage::BatchSyncResponse(BatchSyncResponse {
+                id: ID,
+                req_id: request.req_id,
+                result: SyncResult::Unauthorized,
+                responder_heads: RemoteHeads::default(),
+            }))
+            .await?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (synced, refused) = tokio::join!(
+        tokio::time::timeout(
+            WAIT,
+            node.sync_with_peer(&ALLOWED, ID, false, CallTimeout::Uncapped)
+        ),
+        refuse,
+    );
+    refused?;
+    let (outcome, _, errors) = synced??;
+    assert_eq!(outcome, SyncOutcome::Unauthorized);
+    assert!(errors.is_empty());
+    node.shutdown();
     Ok(())
 }

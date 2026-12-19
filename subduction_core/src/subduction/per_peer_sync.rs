@@ -17,10 +17,51 @@ use crate::{
     peer::id::PeerId,
 };
 
-/// The per-peer value in a [`PerPeerSync`]: `(succeeded, stats, per-connection
+/// How a sync round with one peer ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SyncOutcome {
+    /// A connection completed the round. There may have been nothing to
+    /// exchange, including when the peer has no copy of the document.
+    Synced,
+
+    /// The peer refused: it doesn't authorize this node to fetch the document.
+    Unauthorized,
+
+    /// Local policy doesn't allow disclosing the document to this peer, so
+    /// no request was sent.
+    Excluded,
+
+    /// No connection completed the round: the peer had no connection, or
+    /// every call failed (see the call errors).
+    Unavailable,
+}
+
+impl SyncOutcome {
+    /// Whether a connection completed the round.
+    #[must_use]
+    pub const fn is_synced(self) -> bool {
+        matches!(self, Self::Synced)
+    }
+
+    /// Combine the outcomes of two connections to the same peer, keeping the
+    /// more informative one: a completed round, then a refusal, then a
+    /// failure, then a local exclusion.
+    #[must_use]
+    pub(crate) const fn or(self, other: Self) -> Self {
+        use SyncOutcome::{Excluded, Synced, Unauthorized, Unavailable};
+        match (self, other) {
+            (Synced, _) | (_, Synced) => Synced,
+            (Unauthorized, _) | (_, Unauthorized) => Unauthorized,
+            (Unavailable, _) | (_, Unavailable) => Unavailable,
+            (Excluded, Excluded) => Excluded,
+        }
+    }
+}
+
+/// The per-peer value in a [`PerPeerSync`]: `(outcome, stats, per-connection
 /// call errors)`.
 pub type PeerSyncEntry<Conn, Async, SendErr> = (
-    bool,
+    SyncOutcome,
     SyncStats,
     Vec<(Authenticated<Conn, Async>, CallError<SendErr>)>,
 );

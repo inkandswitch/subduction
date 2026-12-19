@@ -171,7 +171,8 @@ test('link, hex policies, result keys and live streams work without value wrappe
     const result = await deadline(a.syncWithAllPeers(id(1)));
     plain(result);
     assert.equal(Object.keys(result).length, 1);
-    assert.equal(typeof result[Object.keys(result)[0]].success, 'boolean');
+    assert.equal(result[Object.keys(result)[0]].outcome, 'synced');
+    assert.equal(result[Object.keys(result)[0]].success, true);
     const stream = b.loadAndWatch(id(1));
     try {
         for (;;) { const { value } = await deadline(stream.next()); if (value.type === 'commit') { assert.equal(value.metadata.head, id(2)); break; } }

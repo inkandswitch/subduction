@@ -27,7 +27,9 @@ use subduction_core::{
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
+    subduction::{
+        Subduction, batch::AddOptions, builder::SubductionBuilder, per_peer_sync::SyncOutcome,
+    },
     test_utils::fragment_record,
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
@@ -215,8 +217,9 @@ async fn add_built_batch_bounds_at_timeout_and_reports_wedged_peer() -> TestResu
     let (success, _stats, _conn_errs) = per_peer
         .get(&b_peer)
         .expect("wedged peer must be present in the per-peer result map");
-    assert!(
-        !success,
+    assert_eq!(
+        *success,
+        SyncOutcome::Unavailable,
         "wedged peer must be reported as failed in the returned PerPeerSync"
     );
 
@@ -268,8 +271,9 @@ async fn add_commits_batch_bounds_at_timeout_and_reports_wedged_peer() -> TestRe
     let (success, _stats, _conn_errs) = per_peer
         .get(&b_peer)
         .expect("wedged peer must be present in the per-peer result map");
-    assert!(
-        !success,
+    assert_eq!(
+        *success,
+        SyncOutcome::Unavailable,
         "wedged peer must be reported as failed in the returned PerPeerSync"
     );
 
@@ -331,8 +335,9 @@ async fn add_fragments_batch_bounds_at_timeout_and_reports_wedged_peer() -> Test
     let (success, _stats, _conn_errs) = per_peer
         .get(&b_peer)
         .expect("wedged peer must be present in the per-peer result map");
-    assert!(
-        !success,
+    assert_eq!(
+        *success,
+        SyncOutcome::Unavailable,
         "wedged peer must be reported as failed in the returned PerPeerSync"
     );
 

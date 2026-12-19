@@ -544,7 +544,7 @@ BlobLen is encoded as [`bijou64`](https://github.com/inkandswitch/bijou/blob/HEA
 | Tag    | Result                   |
 |--------|--------------------------|
 | `0x00` | OK (includes `SyncDiff`) |
-| `0x01` | NotFound                 |
+| `0x01` | Reserved                 |
 | `0x02` | Unauthorized             |
 
 **`SyncDiff` (for OK result):**

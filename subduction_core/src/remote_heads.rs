@@ -51,8 +51,8 @@ use crate::peer::id::PeerId;
 /// Receivers therefore track the high-water mark per `(peer, sedimentree)`;
 /// a strictly greater counter orders an update, but does not on its own make
 /// it worth reporting (see [`FilteredHeadsNotifier`]). A counter of `0` means
-/// "no heads reported" — what [`RemoteHeads::default`] carries on `NotFound`
-/// and `Unauthorized` responses — and is ignored.
+/// "no heads reported" — what [`RemoteHeads::default`] carries on
+/// `Unauthorized` responses — and is ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -284,7 +284,7 @@ impl FilteredHeadsNotifier {
     /// the order they were recorded. No subscriber code runs here.
     pub async fn notify(&self, id: SedimentreeId, peer: PeerId, mut heads: RemoteHeads) {
         // Zero is the placeholder on responses that carry no heads
-        // (`NotFound`, `Unauthorized`).
+        // (`Unauthorized`).
         if heads.counter == 0 {
             tracing::trace!(peer = %peer, tree = ?id, "heads update carries no counter; ignoring");
             return;

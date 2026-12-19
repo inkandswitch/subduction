@@ -1,11 +1,11 @@
 //! Public POJO boundary: admit owned core values synchronously, then convert
 //! core results exactly once on output. Node state has no wasm-bindgen ABI.
-use super::{JsSubductionOptions, Node, PeerSyncResult, PeerSyncResults, dial};
+use super::{FullSyncResult, JsSubductionOptions, Node, PeerSyncResult, PeerSyncResults, dial};
 use crate::{
     error::{WasmConnectError, WasmHandshakeError},
     handler::JsFrameHandler,
     runtime::closed_error,
-    transport::{JsTransport, authenticated},
+    transport::{JsTransport, JsTransportError, authenticated},
 };
 use alloc::{
     format,
@@ -24,9 +24,12 @@ use sedimentree_core::{
 };
 use sedimentree_wasm::pojo as p;
 use subduction_core::{
-    connection::stats::SyncStats,
+    connection::{managed::CallError, stats::SyncStats},
     peer::id::PeerId,
-    subduction::batch::{AddError, AddOptions, Batch, WriteSync},
+    subduction::{
+        batch::{AddError, AddOptions, Batch, WriteSync},
+        per_peer_sync::SyncOutcome,
+    },
 };
 use subduction_crypto::{entropy::FromEntropy, nonce::Nonce};
 use subduction_ephemeral::topic::Topic;
@@ -895,23 +898,45 @@ impl Output for SyncStats {
         ])
     }
 }
+impl Output for SyncOutcome {
+    fn output(self) -> JsValue {
+        match self {
+            Self::Synced => "synced",
+            Self::Unauthorized => "unauthorized",
+            Self::Excluded => "excluded",
+            Self::Unavailable => "unavailable",
+        }
+        .into()
+    }
+}
 impl Output for PeerSyncResult {
+    fn output(self) -> JsValue {
+        let (outcome, stats, errors) = self;
+        p::object(&[
+            ("outcome", outcome.output()),
+            ("success", outcome.is_synced().into()),
+            ("stats", stats.output()),
+            ("transportErrors", transport_errors(errors)),
+        ])
+    }
+}
+impl Output for FullSyncResult {
     fn output(self) -> JsValue {
         let (success, stats, errors) = self;
         p::object(&[
             ("success", success.into()),
             ("stats", stats.output()),
-            (
-                "transportErrors",
-                p::values(errors.into_iter().map(|(_, error)| {
-                    p::object(&[
-                        ("name", error.error_name().into()),
-                        ("message", error.to_string().into()),
-                    ])
-                })),
-            ),
+            ("transportErrors", transport_errors(errors)),
         ])
     }
+}
+fn transport_errors<Conn>(errors: Vec<(Conn, CallError<JsTransportError>)>) -> JsValue {
+    p::values(errors.into_iter().map(|(_, error)| {
+        p::object(&[
+            ("name", error.error_name().into()),
+            ("message", error.to_string().into()),
+        ])
+    }))
 }
 impl Output for PeerSyncResults {
     fn output(self) -> JsValue {

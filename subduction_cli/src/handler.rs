@@ -360,7 +360,7 @@ mod tests {
         let resp = BatchSyncResponse {
             req_id: test_request_id(),
             id: SedimentreeId::new([0xAA; 32]),
-            result: SyncResult::NotFound,
+            result: SyncResult::Unauthorized,
             responder_heads: RemoteHeads::default(),
         };
         let msg = CliWireMessage::Sync(Box::new(SyncMessage::BatchSyncResponse(resp.clone())));

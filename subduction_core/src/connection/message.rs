@@ -195,13 +195,14 @@ pub struct BatchSyncResponse {
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SyncResult {
-    /// Sync succeeded.
+    /// Sync succeeded. A responder that doesn't hold the tree still answers
+    /// `Ok`: an empty diff whose `requesting` list names everything the
+    /// requester offered, so the requester can push it.
     Ok(SyncDiff),
 
-    /// Sedimentree not found (peer is authorized but tree doesn't exist).
-    NotFound,
-
-    /// Peer is not authorized to access this sedimentree.
+    /// The requester is not authorized to fetch this sedimentree. Checked
+    /// before the responder looks at the tree, so it says nothing about
+    /// whether the tree exists.
     Unauthorized,
 }
 
@@ -405,7 +406,7 @@ mod min_sizes {
 
 mod result_tags {
     pub(super) const OK: u8 = 0x00;
-    pub(super) const NOT_FOUND: u8 = 0x01;
+    // 0x01 is reserved.
     pub(super) const UNAUTHORIZED: u8 = 0x02;
 }
 
@@ -499,7 +500,7 @@ impl Decode for SyncMessage {
 fn sync_result_size(result: &SyncResult) -> usize {
     match result {
         SyncResult::Ok(diff) => sync_diff_size(diff),
-        SyncResult::NotFound | SyncResult::Unauthorized => 0,
+        SyncResult::Unauthorized => 0,
     }
 }
 
@@ -751,9 +752,6 @@ fn encode_batch_sync_response(buf: &mut Vec<u8>, resp: &BatchSyncResponse) {
             buf.push(result_tags::OK);
             encode_sync_diff(buf, diff);
         }
-        SyncResult::NotFound => {
-            buf.push(result_tags::NOT_FOUND);
-        }
         SyncResult::Unauthorized => {
             buf.push(result_tags::UNAUTHORIZED);
         }
@@ -937,7 +935,6 @@ fn decode_batch_sync_response(payload: &[u8]) -> Result<SyncMessage, DecodeError
     let result_tag = read_u8(payload, &mut offset)?;
     let result = match result_tag {
         result_tags::OK => SyncResult::Ok(decode_sync_diff(payload, &mut offset)?),
-        result_tags::NOT_FOUND => SyncResult::NotFound,
         result_tags::UNAUTHORIZED => SyncResult::Unauthorized,
         _ => {
             return Err(InvalidEnumTag {
@@ -1243,7 +1240,7 @@ mod tests {
                     nonce: 99,
                 },
                 id: SedimentreeId::new([1u8; 32]),
-                result: SyncResult::NotFound,
+                result: SyncResult::Unauthorized,
                 responder_heads: RemoteHeads::default(),
             }
         }
@@ -1393,7 +1390,7 @@ mod tests {
                     nonce: 99,
                 },
                 id: SedimentreeId::new([1u8; 32]),
-                result: SyncResult::NotFound,
+                result: SyncResult::Unauthorized,
                 responder_heads: RemoteHeads::default(),
             });
             assert_eq!(msg.try_as_subscribe_request(), None);
@@ -1597,6 +1594,28 @@ mod tests {
             *bad_bytes.get_mut(8).ok_or("buffer too short")? = 0xFF;
 
             let result = SyncMessage::try_decode(&bad_bytes);
+            assert!(matches!(result, Err(DecodeError::InvalidEnumTag(_))));
+            Ok(())
+        }
+
+        #[test]
+        fn reserved_not_found_result_tag_rejected() -> TestResult {
+            let msg = SyncMessage::BatchSyncResponse(BatchSyncResponse {
+                req_id: RequestId {
+                    requestor: PeerId::new([7u8; 32]),
+                    nonce: 99,
+                },
+                id: SedimentreeId::new([1u8; 32]),
+                result: SyncResult::Unauthorized,
+                responder_heads: RemoteHeads::default(),
+            });
+            let mut encoded = msg.encode();
+            // Header (8), message tag (1), requestor (32), nonce (8), tree (32).
+            let tag = encoded.get_mut(81).ok_or("buffer too short")?;
+            assert_eq!(*tag, result_tags::UNAUTHORIZED);
+            *tag = 0x01;
+
+            let result = SyncMessage::try_decode(&encoded);
             assert!(matches!(result, Err(DecodeError::InvalidEnumTag(_))));
             Ok(())
         }

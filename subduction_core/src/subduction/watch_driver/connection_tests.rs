@@ -139,7 +139,7 @@ async fn distinct_peers_are_sorted_and_all_outcomes_are_reported() {
     ));
     states(&next(&mut rounds).await, &[]);
     let outcomes = [
-        (RoundOutcome::NotFound, PeerSyncState::Synced),
+        (RoundOutcome::Unauthorized, PeerSyncState::Unauthorized),
         (RoundOutcome::Unavailable, PeerSyncState::Unavailable),
         (RoundOutcome::Excluded, PeerSyncState::Excluded),
     ];
