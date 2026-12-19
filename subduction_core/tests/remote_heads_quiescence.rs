@@ -553,6 +553,19 @@ async fn restarted_sender_behind_a_half_open_connection_is_reported() -> TestRes
 
     let observer = RecordingObserver::default();
     let (a, handler) = node_with_policy(31, &observer, OpenPolicy);
+    // Heads reports name trees the receiver holds (they acknowledge data it
+    // sent), so `a` must hold DOC.
+    a.add(
+        DOC,
+        commit_record(
+            DOC,
+            CommitId::new([0xEE; 32]),
+            BTreeSet::new(),
+            Blob::new(vec![1]),
+        )?,
+        AddOptions::default(),
+    )
+    .await?;
 
     let report = |counter, head: u8| SyncMessage::HeadsUpdate {
         id: DOC,

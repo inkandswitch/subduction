@@ -579,7 +579,7 @@ impl Node {
     ) -> Result<crate::remote_heads::JsRemoteHeadsUpdates, JsValue> {
         self.runtime.ensure_open()?;
         let signal = crate::stored::heads_signal(options)?;
-        crate::remote_heads::wrap(self.core.remote_heads(), self.runtime.clone(), signal)
+        crate::remote_heads::wrap(self.core.remote_heads(), signal)
     }
     /// Persist a local write without waiting for peers.
     pub async fn add<B: Into<Batch>>(

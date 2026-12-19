@@ -21,7 +21,7 @@
 
 use alloc::{
     boxed::Box,
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -175,8 +175,15 @@ pub struct FilteredHeadsNotifier {
 struct PeerFilter {
     reported: Map<SedimentreeId, Reported>,
 
-    /// Set once the cap warning has been logged for this session.
-    cap_warned: bool,
+    /// Recorded trees by when they were last reported, oldest first, so the
+    /// least recently reported one is evicted at the cap.
+    recency: BTreeMap<u64, SedimentreeId>,
+
+    /// Source of [`Reported::touched`]; rises with every recorded report.
+    clock: u64,
+
+    /// Set once eviction has been logged for this session.
+    eviction_logged: bool,
 }
 
 /// What was last reported for one `(peer, sedimentree)` pair.
@@ -184,6 +191,9 @@ struct PeerFilter {
 struct Reported {
     counter: u64,
     heads: HeadsDigest,
+
+    /// When this pair was last recorded; its key in [`PeerFilter::recency`].
+    touched: u64,
 }
 
 /// BLAKE3 digest of a canonical (sorted, deduplicated) heads list.
@@ -214,17 +224,21 @@ fn canonicalize(heads: &mut Vec<CommitId>) -> HeadsDigest {
 }
 
 /// How many `(peer, sedimentree)` entries one peer may occupy, in the filter
-/// and in each subscriber's queue.
+/// and in each subscriber's queue. A memory bound, not a tuning knob.
 ///
-/// `HeadsUpdate` names an arbitrary sedimentree with no authorship to check,
-/// so an unbounded map lets a peer grow memory by streaming fresh ids. Past
-/// the cap, reports for further trees from that peer are dropped until its
-/// next session ([`reset_peer`](FilteredHeadsNotifier::reset_peer)):
-/// delivering them unrecorded would let one peer fire observers (and the
-/// syncs they start) without limit. A stalled subscriber
-/// holding the cap drops reports for further trees from that peer; the filter
-/// has already recorded them, so that subscriber sees those trees again only
-/// when their heads next change. A memory bound, not a tuning knob.
+/// A peer can only report on trees this node holds (`SyncHandler` drops a
+/// `HeadsUpdate` for any other tree), so reaching the cap takes a peer that
+/// talks about more of our trees than this. The filter then forgets that
+/// peer's least recently reported tree to record the new one, rather than
+/// going silent for the session. A forgotten tree's next report counts as a
+/// change, so an observer may be called again for heads it has seen, and is
+/// checked against no counter, so a report older than the forgotten one would
+/// be delivered too; reports for a tree that has gone quiet are rarely in
+/// flight.
+///
+/// A stalled subscriber holding the cap drops reports for further trees from
+/// that peer; the filter has already recorded them, so that subscriber sees
+/// those trees again only when their heads next change.
 pub const MAX_TREES_PER_PEER: usize = 4096;
 
 impl FilteredHeadsNotifier {
@@ -274,9 +288,10 @@ impl FilteredHeadsNotifier {
         let mut filter = filter.lock().await;
         let PeerFilter {
             reported,
-            cap_warned,
+            recency,
+            clock,
+            eviction_logged,
         } = &mut *filter;
-        let at_cap = reported.len() >= MAX_TREES_PER_PEER;
 
         match reported.entry(id) {
             Entry::Occupied(mut entry) => {
@@ -287,6 +302,10 @@ impl FilteredHeadsNotifier {
                     return;
                 }
 
+                *clock += 1;
+                recency.remove(&last.touched);
+                recency.insert(*clock, id);
+                last.touched = *clock;
                 last.counter = heads.counter;
                 let digest = canonicalize(&mut heads.heads);
                 if last.heads == digest {
@@ -296,25 +315,29 @@ impl FilteredHeadsNotifier {
                 last.heads = digest;
             }
             Entry::Vacant(slot) => {
-                if at_cap {
-                    // Warn once per session.
-                    if *cap_warned {
-                        tracing::trace!(peer = %peer, tree = ?id, "heads notifier at cap; dropping report");
-                    } else {
-                        *cap_warned = true;
-                        tracing::warn!(
-                            peer = %peer,
-                            cap = MAX_TREES_PER_PEER,
-                            "heads notifier at its per-peer cap; dropping reports for further trees"
-                        );
-                    }
-                    return;
-                }
-
+                *clock += 1;
+                recency.insert(*clock, id);
                 slot.insert(Reported {
                     counter: heads.counter,
                     heads: canonicalize(&mut heads.heads),
+                    touched: *clock,
                 });
+
+                if reported.len() > MAX_TREES_PER_PEER
+                    && let Some((_, oldest)) = recency.pop_first()
+                {
+                    reported.remove(&oldest);
+                    if *eviction_logged {
+                        tracing::trace!(peer = %peer, evicted = ?oldest, "heads notifier at cap; forgot the least recent tree");
+                    } else {
+                        *eviction_logged = true;
+                        tracing::info!(
+                            peer = %peer,
+                            cap = MAX_TREES_PER_PEER,
+                            "heads notifier at its per-peer cap; forgetting the least recently reported trees"
+                        );
+                    }
+                }
             }
         }
 
@@ -352,7 +375,8 @@ impl FilteredHeadsNotifier {
 
         let mut filter = filter.lock().await;
         filter.reported.clear();
-        filter.cap_warned = false;
+        filter.recency.clear();
+        filter.eviction_logged = false;
     }
 }
 
@@ -839,10 +863,11 @@ mod tests {
             });
     }
 
-    /// Past the cap, reports for further trees are dropped, the warning
-    /// fires once, and `reset_peer` frees the budget.
+    /// Past the cap, a new tree evicts the peer's least recently reported
+    /// one instead of being dropped: every tree is delivered, memory stays
+    /// bounded, and an evicted tree's next report counts as a change.
     #[tokio::test]
-    async fn cap_drops_further_trees() {
+    async fn cap_evicts_the_least_recently_reported_tree() {
         let notifier = FilteredHeadsNotifier::new();
         let mut stream = notifier.subscribe();
         let p = peer(1);
@@ -853,38 +878,39 @@ mod tests {
             delivered += drain(&mut stream).len();
         }
         assert_eq!(
-            delivered, MAX_TREES_PER_PEER,
-            "the tree past the cap is dropped"
+            delivered,
+            MAX_TREES_PER_PEER + 1,
+            "the tree past the cap is delivered too"
         );
 
         let recorded = |notifier: &FilteredHeadsNotifier| {
             let peers = notifier.peers.try_lock().expect("uncontended");
             let filter = peers.get(&p).expect("peer present");
             let filter = filter.try_lock().expect("uncontended");
-            (filter.reported.len(), filter.cap_warned)
+            assert_eq!(filter.reported.len(), filter.recency.len());
+            (filter.reported.len(), filter.eviction_logged)
         };
         assert_eq!(recorded(&notifier), (MAX_TREES_PER_PEER, true));
 
-        // Past the cap, every report for a further tree is dropped, so a peer
-        // cannot keep observers firing by repeating or inventing ids.
+        // Tree 0 was the least recent, so it was forgotten: the same heads
+        // again count as a change.
+        notifier.notify(tree_from(0), p, heads(2, &[1])).await;
+        assert_eq!(drain(&mut stream).len(), 1, "an evicted tree reports again");
+
+        // A recent tree is still recorded, so unchanged heads still filter.
         notifier
-            .notify(tree_from(MAX_TREES_PER_PEER), p, heads(2, &[2]))
+            .notify(tree_from(MAX_TREES_PER_PEER), p, heads(3, &[1]))
             .await;
         assert!(drain(&mut stream).is_empty());
 
-        // A recorded tree still filters.
-        notifier.notify(tree_from(0), p, heads(3, &[1])).await;
-        assert!(drain(&mut stream).is_empty());
+        // Re-reporting tree 0 evicted the next least recent, tree 1.
+        notifier.notify(tree_from(1), p, heads(4, &[1])).await;
+        assert_eq!(drain(&mut stream).len(), 1);
+        assert_eq!(recorded(&notifier), (MAX_TREES_PER_PEER, true));
 
         notifier.reset_peer(p).await;
-        notifier
-            .notify(tree_from(MAX_TREES_PER_PEER), p, heads(4, &[1]))
-            .await;
-        assert_eq!(
-            recorded(&notifier),
-            (1, false),
-            "budget reset with the session"
-        );
+        notifier.notify(tree_from(5), p, heads(5, &[1])).await;
+        assert_eq!(recorded(&notifier), (1, false), "reset with the session");
     }
 
     /// A subscriber that stops reading holds at most one report per pair,

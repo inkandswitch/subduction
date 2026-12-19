@@ -22,8 +22,6 @@ use subduction_core::{
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
-use crate::runtime::Runtime;
-
 #[wasm_bindgen(typescript_custom_section)]
 const TYPES: &str = r#"
 export interface RemoteHeadsEvent {
@@ -38,6 +36,11 @@ export interface RemoteHeadsOptions {
     signal?: AbortSignal;
 }
 
+/**
+ * Changes to remote peers' heads, from now on. Ends after `close()`, a `break`,
+ * or when the node closes; on node close, reports still pending are yielded
+ * first.
+ */
 export interface RemoteHeadsUpdates extends AsyncIterableIterator<RemoteHeadsEvent> {
     /** Stop iterating and unsubscribe. */
     close(): void;
@@ -106,14 +109,12 @@ impl RemoteHeadsObserver<Local> for JsRemoteHeadsObserver {
 
 pub(crate) fn wrap(
     stream: RemoteHeadsStream,
-    runtime: Runtime,
     signal: JsValue,
 ) -> Result<JsRemoteHeadsUpdates, JsValue> {
     let (abort, registration) = AbortHandle::new_pair();
     crate::stored::heads_iterator(
         RemoteHeadsDriver {
             stream: Rc::new(Mutex::new(Abortable::new(stream, registration))),
-            runtime,
             abort,
             closed: Rc::new(Cell::new(false)),
         },
@@ -137,7 +138,6 @@ extern "C" {
 #[wasm_bindgen(private, skip_typescript)]
 pub struct RemoteHeadsDriver {
     stream: Rc<Mutex<Abortable<RemoteHeadsStream>>>,
-    runtime: Runtime,
     abort: AbortHandle,
     closed: Rc<Cell<bool>>,
 }
@@ -153,27 +153,26 @@ impl core::fmt::Debug for RemoteHeadsDriver {
 #[wasm_bindgen]
 impl RemoteHeadsDriver {
     /// Serialize concurrent reads without retaining an exported-object borrow.
+    ///
+    /// Not run through the node's runtime, which would abort the read when
+    /// the node closes: closing ends the core stream after the reports still
+    /// pending, so a read gets those, then `done`.
     pub fn next(&self) -> Promise {
         let stream = self.stream.clone();
-        let runtime = self.runtime.clone();
         let closed = self.closed.clone();
         wasm_bindgen_futures::future_to_promise(async move {
             if closed.get() {
                 return iterator_result(None);
             }
 
-            runtime
-                .run(async {
-                    let mut stream = stream.lock().await;
-                    let next = stream.next().await;
-                    if closed.get() {
-                        unsubscribe(&mut stream);
-                        return iterator_result(None);
-                    }
+            let mut stream = stream.lock().await;
+            let next = stream.next().await;
+            if closed.get() {
+                unsubscribe(&mut stream);
+                return iterator_result(None);
+            }
 
-                    iterator_result(next)
-                })
-                .await
+            iterator_result(next)
         })
     }
 

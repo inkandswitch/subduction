@@ -547,12 +547,17 @@ impl<
                 None
             }
             SyncMessage::HeadsUpdate { id, heads } => {
-                // Unverified claims: report them only from a peer allowed to
-                // read the tree, since observers act on them (often by
-                // syncing with that peer, which needs the same permission).
-                // A peer allowed only to write gets its post-ingest ack
-                // dropped here.
-                if self
+                // Unverified claims. A `HeadsUpdate` acknowledges commits or
+                // fragments we sent `from` for `id`, so a genuine one names a
+                // tree we hold; dropping the rest keeps a peer from filling
+                // the notifier with trees it made up. It must also come from
+                // a peer allowed to read the tree, since observers act on it
+                // (often by syncing with that peer, which needs the same
+                // permission): a peer allowed only to write gets its
+                // post-ingest ack dropped here.
+                if !self.holds(id).await {
+                    tracing::debug!(peer = %from, tree = ?id, "ignoring heads for a tree we don't hold");
+                } else if self
                     .storage
                     .policy()
                     .authorize_fetch(from, id)
@@ -645,9 +650,9 @@ impl<
             .map_err(IoError::from)?;
 
         // Report heads only after the commit is verified, authorized, and
-        // stored. Other paths are weaker: `HeadsUpdate` is checked only for
-        // the sender's read access, and `responder_heads` is reported before
-        // ingest.
+        // stored. Other paths are weaker: `HeadsUpdate` is checked only that
+        // we hold the tree and the sender may read it, and `responder_heads`
+        // is reported before ingest.
         self.heads_notifier.notify(id, *from, sender_heads).await;
 
         let fanout = if was_new {
@@ -1229,6 +1234,23 @@ impl<
 
     async fn minimize_tree(&self, id: SedimentreeId) {
         ingest::minimize_tree(&self.minimized_tree_store, &self.depth_metric, id).await;
+    }
+
+    /// Whether this node holds tree `id`, even an empty one. A single storage
+    /// lookup: nothing is loaded into the tree store.
+    async fn holds(&self, id: SedimentreeId) -> bool {
+        match self
+            .storage
+            .local_fetcher(id)
+            .contains_sedimentree_id()
+            .await
+        {
+            Ok(held) => held,
+            Err(e) => {
+                tracing::warn!(tree = ?id, error = %e, "holds: storage lookup failed");
+                false
+            }
+        }
     }
 
     /// Compute the current heads for a sedimentree (without a counter).

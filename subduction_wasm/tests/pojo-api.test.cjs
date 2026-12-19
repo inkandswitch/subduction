@@ -810,3 +810,42 @@ test('remoteHeads() iterates changes; break and close() unsubscribe', async t =>
     aborted.abort(new Error('stop'));
     assert.throws(() => b.remoteHeads({ signal: aborted.signal }), /stop/);
 });
+
+test('closing the node ends remoteHeads() after the reports still pending', async t => {
+    const signer = createMemorySigner();
+    const a = node(t, { signer }), b = node(t);
+    await deadline(Subduction.link(a, b));
+    const updates = b.remoteHeads();
+    await a.add(id(30), { commits: [input(1)] });
+    await deadline(b.syncWithPeer(signer.peerId(), id(30)));
+
+    const seen = [];
+    const loop = (async () => { for await (const event of updates) seen.push(event.id); })();
+    await b.close();
+    await deadline(loop);
+    assert.deepEqual(seen, [id(30)], 'the pending report, then the loop ends');
+    assert.deepEqual(await updates.next(), { done: true });
+});
+
+test('closing the node ends loadAndWatch() iteration', async t => {
+    const n = node(t);
+    const watch = n.loadAndWatch(id(31));
+    const loop = (async () => { let events = 0; for await (const _ of watch) events++; return events; })();
+    await settle();
+    await n.close();
+    assert.ok(await deadline(loop) >= 0, 'the loop ends without throwing');
+    assert.deepEqual(await watch.next(), { done: true });
+});
+
+test('a signal that is not an AbortSignal is a TypeError naming it', t => {
+    const n = node(t);
+    for (const signal of ['x', 42, {}, { aborted: false }]) {
+        const expected = { name: 'TypeError', message: 'signal: expected an AbortSignal' };
+        assert.throws(() => n.remoteHeads({ signal }), expected);
+        assert.throws(() => n.loadAndWatch(id(1), { signal }), expected);
+    }
+    for (const signal of [undefined, null]) {
+        n.remoteHeads({ signal }).close();
+        n.loadAndWatch(id(1), { signal }).close();
+    }
+});
