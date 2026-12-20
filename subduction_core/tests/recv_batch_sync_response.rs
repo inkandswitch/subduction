@@ -2,11 +2,8 @@
 //!
 //! These tests directly drive `recv_batch_sync_response` with a populated
 //! [`SyncDiff`] and assert that the missing commits and fragments end up
-//! in local storage. They specifically guard against putter-cache
-//! short-circuit bugs in `subduction_core/src/subduction/ingest.rs` — if
-//! either of the `if !putter_cache.contains_key(...)` branches around
-//! lines 92 and 136 inverts its sense, no data is ingested and these
-//! tests fail.
+//! in local storage. `batch_ingest_saves.rs` covers several authors and a
+//! policy that rejects some of them.
 //!
 //! `bidirectional_sync.rs` covers the request/response wire shape but
 //! does not assert that the requestor actually persists the response.
@@ -93,11 +90,6 @@ async fn make_test_fragment(id: &SedimentreeId, data: &[u8]) -> (Signed<Fragment
 }
 
 /// `recv_batch_sync_response` must persist `missing_commits` to storage.
-///
-/// Regression test for the putter-cache branch at
-/// `subduction_core/src/subduction/ingest.rs:92`. If the `!` in
-/// `if !putter_cache.contains_key(&author_id)` is removed, the cache is
-/// never populated and the commit is silently dropped.
 #[tokio::test]
 async fn recv_batch_sync_response_persists_missing_commits() -> TestResult {
     let (sd, listener, manager) = make_subduction();
@@ -136,10 +128,6 @@ async fn recv_batch_sync_response_persists_missing_commits() -> TestResult {
 }
 
 /// `recv_batch_sync_response` must persist `missing_fragments` to storage.
-///
-/// Regression test for the putter-cache branch at
-/// `subduction_core/src/subduction/ingest.rs:136`. Symmetric to the
-/// commits test above.
 #[tokio::test]
 async fn recv_batch_sync_response_persists_missing_fragments() -> TestResult {
     let (sd, listener, manager) = make_subduction();
@@ -180,9 +168,6 @@ async fn recv_batch_sync_response_persists_missing_fragments() -> TestResult {
 }
 
 /// Mixed-content diffs must ingest both commits and fragments in one call.
-///
-/// Covers both putter-cache branches simultaneously and the
-/// per-author batching path that flushes via `save_records`.
 #[tokio::test]
 async fn recv_batch_sync_response_persists_mixed_diff() -> TestResult {
     let (sd, listener, manager) = make_subduction();
@@ -222,8 +207,7 @@ async fn recv_batch_sync_response_persists_mixed_diff() -> TestResult {
 
 /// Empty diffs are no-ops and must not error.
 ///
-/// This is the trivial-baseline case; it does not catch the cache
-/// mutants but documents that an empty diff is a valid input.
+/// The trivial baseline: an empty diff is a valid input.
 #[tokio::test]
 async fn recv_batch_sync_response_empty_diff_is_noop() -> TestResult {
     let (sd, listener, manager) = make_subduction();

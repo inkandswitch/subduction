@@ -45,7 +45,7 @@ payload, in the same transaction.
 
 ## Durability
 
-redb fsyncs on every transaction commit, so each `save_records` call is durable on return. Single-record saves go through a group-commit writer that coalesces concurrent saves into one fsync'd transaction; empty and multi-record saves are one transaction each, amortizing one fsync across the batch. The tree id is registered in the same transaction as the records.
+redb fsyncs on every transaction commit, so each `save_records` call is durable on return. Every save goes through a group-commit writer that coalesces concurrent saves, of any size and for any trees, into one fsync'd transaction; an empty save is a no-op. Each call stays all-or-nothing: if a shared transaction fails, every call in it is retried alone. External blob files are written by the saving call before it is queued, so a large batch's file I/O never holds up other calls. The tree id is registered in the same transaction as the records.
 
 External blob files are fully written and fsynced _before_ the referencing database transaction commits, so a stored record always points at a complete blob. A crash in between leaves at most a harmless orphan blob file (content-addressed, so a later save adopts it).
 

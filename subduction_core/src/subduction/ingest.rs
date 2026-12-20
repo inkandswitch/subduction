@@ -13,7 +13,8 @@
 use alloc::vec::Vec;
 use future_form::FutureForm;
 use sedimentree_core::{
-    blob::Blob,
+    blob::{Blob, has_meta::HasBlobMeta},
+    codec::{decode::DecodeFields, encode::EncodeFields, schema::Schema},
     collections::{Map, Set},
     crypto::digest::Digest,
     depth::DepthMetric,
@@ -22,7 +23,9 @@ use sedimentree_core::{
     loose_commit::{LooseCommit, id::CommitId},
     sedimentree::{Sedimentree, minimized::MinimizedSedimentree},
 };
-use subduction_crypto::{signed::Signed, verified_meta::VerifiedMeta};
+use subduction_crypto::{
+    signed::Signed, verified_author::VerifiedAuthor, verified_meta::VerifiedMeta,
+};
 
 use crate::{
     connection::{Connection, message::SyncDiff},
@@ -88,177 +91,120 @@ pub(crate) async fn recv_batch_sync_response<
         "received batch sync response"
     );
 
-    let mut putter_cache: Map<PeerId, Putter<Async, Store>> = Map::new();
+    let commits = verify_all(diff.missing_commits, "commit");
+    let fragments = verify_all(diff.missing_fragments, "fragment");
 
-    // Collect verified commits and fragments grouped by author,
-    // so we can call save_records once per author instead of once per item.
-    let mut commits_by_author: Map<PeerId, Vec<VerifiedMeta<LooseCommit>>> = Map::new();
-    let mut fragments_by_author: Map<PeerId, Vec<VerifiedMeta<Fragment>>> = Map::new();
-
-    for (signed_commit, blob) in diff.missing_commits {
-        let verified = match signed_commit.try_verify() {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(error = %e, "batch sync commit signature verification failed");
-                #[cfg(feature = "metrics")]
-                crate::metrics::sync_verify_failure("commit");
-                continue;
+    // Ask the policy once per author. Every putter it grants for this tree is
+    // the same tree-scoped capability, so the records of every allowed author
+    // go to storage in one save.
+    let authors: Map<PeerId, VerifiedAuthor> = commits
+        .iter()
+        .map(VerifiedMeta::verified_author)
+        .chain(fragments.iter().map(VerifiedMeta::verified_author))
+        .map(|author| (PeerId::from(*author.verifying_key()), author))
+        .collect();
+    let mut putter = None;
+    let mut allowed: Set<PeerId> = Set::new();
+    for (author_id, author) in authors {
+        match storage.get_putter(*from, author, id).await {
+            Ok(granted) => {
+                putter.get_or_insert(granted);
+                allowed.insert(author_id);
             }
-        };
-
-        let verified_meta = match VerifiedMeta::new(verified, blob) {
-            Ok(vm) => vm,
-            Err(e) => {
-                tracing::warn!(error = %e, "batch sync commit blob mismatch");
-                continue;
-            }
-        };
-
-        let author = verified_meta.verified_author();
-        let author_id = PeerId::from(*author.verifying_key());
-
-        #[allow(clippy::map_entry)]
-        if !putter_cache.contains_key(&author_id) {
-            match storage.get_putter(*from, author, id).await {
-                Ok(p) => {
-                    putter_cache.insert(author_id, p);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        peer = %from,
-                        author = ?author,
-                        tree = ?id,
-                        error = %e,
-                        "policy rejected commit"
-                    );
-                    continue;
-                }
-            }
+            Err(e) => tracing::warn!(
+                peer = %from,
+                author = %author_id,
+                tree = ?id,
+                error = %e,
+                "policy rejected an author's records"
+            ),
         }
-        if !putter_cache.contains_key(&author_id) {
-            continue;
-        }
-
-        commits_by_author
-            .entry(author_id)
-            .or_default()
-            .push(verified_meta);
     }
-
-    for (signed_fragment, blob) in diff.missing_fragments {
-        let verified = match signed_fragment.try_verify() {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(error = %e, "batch sync fragment signature verification failed");
-                #[cfg(feature = "metrics")]
-                crate::metrics::sync_verify_failure("fragment");
-                continue;
-            }
-        };
-
-        let verified_meta = match VerifiedMeta::new(verified, blob) {
-            Ok(vm) => vm,
-            Err(e) => {
-                tracing::warn!(error = %e, "batch sync fragment blob mismatch");
-                continue;
-            }
-        };
-
-        let author = verified_meta.verified_author();
-        let author_id = PeerId::from(*author.verifying_key());
-
-        #[allow(clippy::map_entry)]
-        if !putter_cache.contains_key(&author_id) {
-            match storage.get_putter(*from, author, id).await {
-                Ok(p) => {
-                    putter_cache.insert(author_id, p);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        peer = %from,
-                        author = ?author,
-                        tree = ?id,
-                        error = %e,
-                        "policy rejected fragment"
-                    );
-                    continue;
-                }
-            }
-        }
-        if !putter_cache.contains_key(&author_id) {
-            continue;
-        }
-
-        fragments_by_author
-            .entry(author_id)
-            .or_default()
-            .push(verified_meta);
-    }
-
-    // Flush each author's batch to storage in a single save_records call,
-    // then update the in-memory sedimentree for each item.
-    let all_authors: Set<PeerId> = commits_by_author
-        .keys()
-        .chain(fragments_by_author.keys())
-        .copied()
+    let Some(putter) = putter else {
+        return Ok(Ingested::default());
+    };
+    let is_allowed = |verified_author: VerifiedAuthor| {
+        allowed.contains(&PeerId::from(*verified_author.verifying_key()))
+    };
+    let commits: Vec<_> = commits
+        .into_iter()
+        .filter(|v| is_allowed(v.verified_author()))
+        .collect();
+    let fragments: Vec<_> = fragments
+        .into_iter()
+        .filter(|v| is_allowed(v.verified_author()))
         .collect();
 
-    let mut ingested = Ingested::default();
-    for author_id in all_authors {
-        let Some(putter) = putter_cache.get(&author_id) else {
-            tracing::warn!(author = %author_id, "putter for author unexpectedly missing from cache");
-            continue;
-        };
-        let commits = commits_by_author.remove(&author_id).unwrap_or_default();
-        let fragments = fragments_by_author.remove(&author_id).unwrap_or_default();
+    // Newness is judged against the tree *before* persisting, as in
+    // `insert_commit_locally`: a hydrate-on-miss after `save_records` would
+    // load the just-written items and report nothing as new. A `None` tree
+    // (absent from storage) means everything is new.
+    //
+    // `seen_*` start as the heads the tree already has; each accepted item is
+    // added as we go, so `Set::insert` returns `false` for a head that is in
+    // the tree *or* appeared earlier in this response.
+    let (mut seen_commits, mut seen_fragments): (Set<CommitId>, Set<CommitId>) =
+        read_cached(sedimentrees, &putter.as_fetcher(), |tree| {
+            (
+                commits
+                    .iter()
+                    .map(|v| v.payload().head())
+                    .filter(|h| tree.has_loose_commit(*h))
+                    .collect(),
+                fragments
+                    .iter()
+                    .map(|v| v.payload().head())
+                    .filter(|h| tree.has_fragment(*h))
+                    .collect(),
+            )
+        })
+        .await
+        .map_err(IoError::Storage)?
+        .unwrap_or_default();
 
-        // Newness is judged against the tree *before* persisting, as in
-        // `insert_commit_locally`: a hydrate-on-miss after `save_records` would
-        // load the just-written items and report nothing as new. A `None`
-        // tree (absent from storage) means everything is new.
-        //
-        // `seen_*` start as the heads the tree already has; each accepted item
-        // is added as we go, so `Set::insert` returns `false` for a head that
-        // is in the tree *or* appeared earlier in this response.
-        let (mut seen_commits, mut seen_fragments): (Set<CommitId>, Set<CommitId>) =
-            read_cached(sedimentrees, &putter.as_fetcher(), |tree| {
-                (
-                    commits
-                        .iter()
-                        .map(|v| v.payload().head())
-                        .filter(|h| tree.has_loose_commit(*h))
-                        .collect(),
-                    fragments
-                        .iter()
-                        .map(|v| v.payload().head())
-                        .filter(|h| tree.has_fragment(*h))
-                        .collect(),
-                )
-            })
-            .await
-            .map_err(IoError::Storage)?
-            .unwrap_or_default();
-
-        ingested.commits.extend(
-            commits
-                .iter()
-                .filter(|v| seen_commits.insert(v.payload().head()))
-                .map(|v| (v.signed().clone(), v.blob().clone())),
-        );
-        ingested.fragments.extend(
-            fragments
-                .iter()
-                .filter(|v| seen_fragments.insert(v.payload().head()))
-                .map(|v| (v.signed().clone(), v.blob().clone())),
-        );
-        putter
-            .save_records(commits, fragments)
-            .await
-            .map_err(IoError::from)?;
-        ingested.stored_content = true;
-    }
+    let ingested = Ingested {
+        stored_content: !commits.is_empty() || !fragments.is_empty(),
+        commits: commits
+            .iter()
+            .filter(|v| seen_commits.insert(v.payload().head()))
+            .map(|v| (v.signed().clone(), v.blob().clone()))
+            .collect(),
+        fragments: fragments
+            .iter()
+            .filter(|v| seen_fragments.insert(v.payload().head()))
+            .map(|v| (v.signed().clone(), v.blob().clone()))
+            .collect(),
+    };
+    putter
+        .save_records(commits, fragments)
+        .await
+        .map_err(IoError::from)?;
 
     Ok(ingested)
+}
+
+/// Verify each record's signature and that its blob matches its metadata,
+/// dropping (and logging) any that fail.
+fn verify_all<T: HasBlobMeta + Schema + EncodeFields + DecodeFields>(
+    records: Vec<(Signed<T>, Blob)>,
+    kind: &'static str,
+) -> Vec<VerifiedMeta<T>> {
+    records
+        .into_iter()
+        .filter_map(|(signed, blob)| {
+            let verified = signed
+                .try_verify()
+                .inspect_err(|e| {
+                    tracing::warn!(error = %e, kind, "batch sync signature verification failed");
+                    #[cfg(feature = "metrics")]
+                    crate::metrics::sync_verify_failure(kind);
+                })
+                .ok()?;
+            VerifiedMeta::new(verified, blob)
+                .inspect_err(|e| tracing::warn!(error = %e, kind, "batch sync blob mismatch"))
+                .ok()
+        })
+        .collect()
 }
 
 /// Insert a verified commit into storage and the in-memory tree.

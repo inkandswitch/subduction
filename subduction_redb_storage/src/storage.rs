@@ -11,8 +11,8 @@
 //!
 //! ```text
 //! save_records (0 records)  → no-op
-//! save_records (1 record)   → group-commit writer (coalesced, one fsync per drain)
-//! save_records (≥ 2)        → one write txn: TREES + COMMITS + FRAGMENTS
+//! save_records (≥ 1)        → group-commit writer: concurrent calls share one
+//!                             write txn (TREES + COMMITS + FRAGMENTS), one fsync
 //! load_records              → one read txn, one range scan per requested id
 //! load_all_records          → one read txn, one range scan per table
 //! load_all_record_headers   → one read txn, metadata-only scan per table
@@ -34,12 +34,9 @@ use subduction_core::storage::traits::{RecordHeaders, Records, Storage};
 use crate::{
     COMMIT_FIRST, COMMITS, FRAGMENT_FIRST, FRAGMENTS, RedbStorage, RedbStorageError, TREES,
     codec::DecodedCompound,
-    insert::{
-        PendingInsert, insert_compound, pending_commit, pending_fragment, stage_external_blobs_sync,
-    },
+    insert::{pending_commit, pending_fragment},
     key::{item_range, tree_range},
     scan::{delete_first_entries, delete_range, resolve_items, scan_decoded, scan_payloads},
-    writer::WriteKind,
 };
 
 #[future_form(Sendable, Local)]
@@ -65,63 +62,18 @@ impl<Async: FutureForm> Storage<Async> for RedbStorage {
                 "RedbStorage::save_records"
             );
 
-            let mut pending_commits: Vec<PendingInsert> = commits
+            // Every save goes through the group-commit writer, which merges
+            // concurrent calls (any number of records, any trees) into one
+            // fsync'd transaction, registering each tree id in it.
+            let commits = commits
                 .into_iter()
                 .map(|v| pending_commit(sedimentree_id, v))
                 .collect();
-            let mut pending_fragments: Vec<PendingInsert> = fragments
+            let fragments = fragments
                 .into_iter()
                 .map(|v| pending_fragment(sedimentree_id, v))
                 .collect();
-
-            // A lone record (the live-sync hot path) goes through the
-            // group-commit writer, which coalesces it with concurrent saves
-            // into one fsync'd transaction and registers the tree id in that
-            // same transaction.
-            let single = match (pending_commits.len(), pending_fragments.len()) {
-                (1, 0) => pending_commits.pop().map(|p| (p, WriteKind::Commit)),
-                (0, 1) => pending_fragments.pop().map(|p| (p, WriteKind::Fragment)),
-                _ => None,
-            };
-            if let Some((insert, kind)) = single {
-                self.enqueue_write(sedimentree_id, insert, kind).await?;
-                return Ok(());
-            }
-
-            // A batch is one transaction, the tree index included:
-            // all-or-nothing, with a single fsync at commit.
-            // External blob files are staged durably *before* the write txn
-            // opens, so their file I/O never holds the database-wide writer
-            // slot; the commit then makes the references visible only after
-            // the files exist.
-            let threshold = self.inline_threshold;
-            self.with_db(move |db, blobs_dir| {
-                stage_external_blobs_sync(&pending_commits, blobs_dir, threshold)?;
-                stage_external_blobs_sync(&pending_fragments, blobs_dir, threshold)?;
-
-                let txn = db.begin_write()?;
-                {
-                    txn.open_table(TREES)?
-                        .insert(sedimentree_id.as_bytes(), ())?;
-
-                    let mut commits_table = txn.open_table(COMMITS)?;
-                    let mut commit_first = txn.open_table(COMMIT_FIRST)?;
-                    for p in &pending_commits {
-                        insert_compound(&mut commits_table, &mut commit_first, p, threshold)?;
-                    }
-
-                    let mut fragments_table = txn.open_table(FRAGMENTS)?;
-                    let mut fragment_first = txn.open_table(FRAGMENT_FIRST)?;
-                    for p in &pending_fragments {
-                        insert_compound(&mut fragments_table, &mut fragment_first, p, threshold)?;
-                    }
-                }
-                txn.commit()?;
-                Ok(())
-            })
-            .await?;
-
-            Ok(())
+            self.enqueue_write(sedimentree_id, commits, fragments).await
         })
     }
 

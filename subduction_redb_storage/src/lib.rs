@@ -52,13 +52,12 @@
 //!
 //! redb's default durability ([`redb::Durability::Immediate`]) fsyncs on
 //! every transaction commit, so each `save_records` call is durable when it
-//! returns. A single-record save rides the group-commit writer, which
-//! coalesces concurrent single-record saves into one fsync'd transaction; an
-//! empty or multi-record save is its own transaction, amortizing one fsync
-//! across the whole batch. Either way, the tree id is registered in the same
-//! transaction as the records, so a failed save never registers it, and a
-//! save's transaction commits before the call returns, so later saves can
-//! never persist without it. External blob files are written durably
+//! returns. Every save rides the group-commit writer, which coalesces
+//! concurrent saves of any size into one fsync'd transaction, retrying each
+//! call alone if that transaction fails. The tree id index is written in the
+//! same transaction as the records, so a failed save never makes the tree
+//! appear, and a save's transaction commits before the call returns, so later
+//! saves can never persist without it. External blob files are written durably
 //! (temp file fsynced before rename, bucket directory fsynced after)
 //! **before** the referencing database transaction commits: a record in the
 //! database always points at a complete blob file. A crash in between leaves
@@ -108,8 +107,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::{
     blob_store::fsync_dir_sync,
     error::FileContext,
-    insert::PendingInsert,
-    writer::{WriteJob, WriteKind},
+    insert::{PendingInsert, stage_external_blobs_sync},
+    writer::WriteJob,
 };
 
 pub use error::{FileError, FileOp, RedbStorageError};
@@ -301,28 +300,38 @@ impl RedbStorage {
     /// every write runs inside one. `OnceLock` makes the first writer win and
     /// the rest share its sender.
     fn writer(&self) -> &mpsc::Sender<WriteJob> {
-        self.writer.get_or_init(|| {
-            writer::spawn(&self.db, Arc::clone(&self.blobs_dir), self.inline_threshold)
-        })
+        self.writer
+            .get_or_init(|| writer::spawn(&self.db, self.inline_threshold))
     }
 
-    /// Enqueue one verified write and await its durability.
-    ///
-    /// The writer coalesces this with any concurrent writes into a single
-    /// fsync'd transaction (registering the tree id atomically) and signals back
-    /// only after `commit()` returns — so durability-on-return is preserved.
+    /// Save one call's records through the group-commit writer: stage any
+    /// external blob files durably first (on the blocking pool), then queue
+    /// the inserts and wait for the transaction holding them to commit.
     pub(crate) async fn enqueue_write(
         &self,
         tree: SedimentreeId,
-        insert: PendingInsert,
-        kind: WriteKind,
+        commits: Vec<PendingInsert>,
+        fragments: Vec<PendingInsert>,
     ) -> Result<(), RedbStorageError> {
+        let threshold = self.inline_threshold;
+        let external = |items: &[PendingInsert]| items.iter().any(|i| i.is_external(threshold));
+        let (commits, fragments) = if external(&commits) || external(&fragments) {
+            self.with_db(move |_db, blobs_dir| {
+                stage_external_blobs_sync(&commits, blobs_dir, threshold)?;
+                stage_external_blobs_sync(&fragments, blobs_dir, threshold)?;
+                Ok((commits, fragments))
+            })
+            .await?
+        } else {
+            (commits, fragments)
+        };
+
         let (responder, rx) = oneshot::channel();
         self.writer()
             .send(WriteJob {
                 tree,
-                insert,
-                kind,
+                commits,
+                fragments,
                 responder,
             })
             .await

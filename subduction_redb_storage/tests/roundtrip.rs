@@ -116,6 +116,55 @@ async fn load_fragment(
     Ok(fragments.into_iter().next())
 }
 
+/// Concurrent multi-record saves, some with external blobs, share the
+/// group-commit writer, and every record is durable and attributed to its
+/// tree across a reopen. (The drain's record budget is unit-tested in
+/// `writer.rs`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_batches_all_land() -> testresult::TestResult {
+    const TREES: u8 = 6;
+    const PER_BATCH: u8 = 40;
+
+    let dir = tempfile::tempdir()?;
+    let storage = RedbStorage::with_inline_threshold(dir.path(), 64)?;
+    let signer = test_signer();
+
+    let mut set = tokio::task::JoinSet::new();
+    for t in 1..=TREES {
+        let id = SedimentreeId::new([t; 32]);
+        let size = if t % 2 == 0 { 256 } else { 16 };
+        let mut commits = Vec::new();
+        for n in 0..PER_BATCH {
+            let mut head = [t; 32];
+            head[0] = n;
+            commits.push(seal_commit(&signer, id, CommitId::new(head), vec![t; size]).await);
+        }
+        let storage = storage.clone();
+        set.spawn(async move {
+            Storage::<Sendable>::save_records(&storage, id, Records::new(commits, Vec::new())).await
+        });
+    }
+    while let Some(joined) = set.join_next().await {
+        joined??;
+    }
+
+    drop(storage);
+    let reopened = RedbStorage::with_inline_threshold(dir.path(), 64)?;
+    for t in 1..=TREES {
+        let id = SedimentreeId::new([t; 32]);
+        let loaded = load_commits(&reopened, id).await?;
+        assert_eq!(loaded.len(), usize::from(PER_BATCH), "tree {t}");
+        assert!(loaded.iter().all(|c| c.payload().sedimentree_id() == id));
+    }
+    assert_eq!(
+        Storage::<Sendable>::load_all_sedimentree_ids(&reopened)
+            .await?
+            .len(),
+        usize::from(TREES)
+    );
+    Ok(())
+}
+
 /// Many concurrent writes are coalesced by the group-commit writer into shared
 /// transactions, yet every one is durable and correctly attributed to its tree.
 /// Exercises the writer's batching, per-tree id registration across a single

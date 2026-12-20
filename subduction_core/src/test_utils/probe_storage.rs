@@ -25,6 +25,7 @@ pub struct ProbeStorage {
     failing: Arc<Mutex<BTreeSet<SedimentreeId>>>,
     blob_loads: Arc<AtomicUsize>,
     blob_records: Arc<AtomicUsize>,
+    saves: Arc<AtomicUsize>,
 }
 
 impl ProbeStorage {
@@ -36,6 +37,7 @@ impl ProbeStorage {
             failing: Arc::default(),
             blob_loads: Arc::default(),
             blob_records: Arc::default(),
+            saves: Arc::default(),
         }
     }
 
@@ -60,6 +62,12 @@ impl ProbeStorage {
     #[must_use]
     pub fn blob_records(&self) -> usize {
         self.blob_records.load(Ordering::Relaxed)
+    }
+
+    /// Number of `save_records` calls so far, including empty ones.
+    #[must_use]
+    pub fn saves(&self) -> usize {
+        self.saves.load(Ordering::Relaxed)
     }
 
     /// The set is only ever inserted into or removed from, so a panic while
@@ -92,6 +100,7 @@ impl<Async: FutureForm> Storage<Async> for ProbeStorage {
         records: Records,
     ) -> Async::Future<'_, Result<(), Self::Error>> {
         Async::from_future(async move {
+            self.saves.fetch_add(1, Ordering::Relaxed);
             Ok(Storage::<Async>::save_records(&self.inner, sedimentree_id, records).await?)
         })
     }
