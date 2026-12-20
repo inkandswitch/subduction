@@ -187,9 +187,8 @@ sequenceDiagram
 A local write pushes only when the caller asks for it: `add(id, batch, AddOptions { sync: WriteSync::Forward })` persists the batch, then stamps and sends the push below. The default, `WriteSync::LocalOnly`, stops after storing.
 
 ```rust
-// Store locally first
-storage.save_loose_commit(id, commit.clone()).await?;
-storage.save_blob(id, blob.clone()).await?;
+// Store locally first (the commit and its blob are one record)
+storage.save_records(id, vec![verified.clone()], vec![]).await?;
 sedimentree.add_commit(commit.clone());
 
 // Compute current heads (without counter — stamped per-peer below)
@@ -234,7 +233,7 @@ let author = verified.author();
 let putter = policy.authorize_put(sender_peer_id, author, id).await?;
 
 // CAS storage: keyed by digest
-putter.save_loose_commit(verified).await?;
+putter.save_commit(verified).await?;
 putter.save_blob(blob.clone()).await?;
 
 // Report heads only after verification, authorization, and storage

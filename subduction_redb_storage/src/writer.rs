@@ -1,10 +1,11 @@
-//! Group-commit writer: coalesces concurrent single-item writes into one
+//! Group-commit writer: coalesces concurrent single-record writes into one
 //! redb transaction (one fsync per drain), preserving per-call durability.
 //!
 //! redb has a single database-wide writer and fsyncs on every commit, so a
-//! burst of N concurrent [`save_loose_commit`]/[`save_fragment`] calls would
-//! serialize into N fsync'd transactions — the last waits behind every fsync
-//! ahead of it.
+//! burst of N concurrent single-record [`save_records`] calls would serialize
+//! into N fsync'd transactions — the last waits behind every fsync ahead of
+//! it. (Empty and multi-record saves already amortize their fsync, and take
+//! their own transaction instead.)
 //!
 //! Routing those writes through a single task that drains the queue and writes
 //! the whole drain in **one** transaction turns N fsyncs into one. There is no
@@ -16,8 +17,7 @@
 //! signalled only after `commit()` returns, and the whole drain is one atomic
 //! transaction, so a crash never leaves a partial batch.
 //!
-//! [`save_loose_commit`]: subduction_core::storage::traits::Storage::save_loose_commit
-//! [`save_fragment`]: subduction_core::storage::traits::Storage::save_fragment
+//! [`save_records`]: subduction_core::storage::traits::Storage::save_records
 
 mod ack;
 

@@ -128,7 +128,7 @@ async fn byte_budget_and_oversized_batches_invalidate_without_notification_clone
     let StoredItem::Commit(verified) = huge else {
         panic!("commit")
     };
-    let operation = Operation::Commit((*verified).clone());
+    let operation = Operation::Save(alloc::vec![(*verified).clone()], Vec::new());
     assert!(operation.items().is_none());
     publish(&tree, operation.items().as_deref());
     assert!(matches!(watch.take(), Some(WatchEvent::RescanRequired)));
@@ -136,7 +136,7 @@ async fn byte_budget_and_oversized_batches_invalidate_without_notification_clone
         panic!("commit")
     };
     assert!(
-        Operation::Batch(
+        Operation::Save(
             alloc::vec![(*small).clone(); MAX_PENDING_ITEMS + 1],
             Vec::new()
         )

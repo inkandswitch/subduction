@@ -13,7 +13,7 @@ use crate::{
         fetcher::Fetcher,
         memory::{MemoryStorage, MemoryStorageError},
         powerbox::StoragePowerbox,
-        traits::Storage,
+        traits::{Records, Storage},
     },
     subduction::ingest,
     test_utils::probe_storage::ProbeStorage,
@@ -481,7 +481,12 @@ async fn persist<Store: Storage<Sendable>>(
     fetcher: &Fetcher<Sendable, Store>,
     item: VerifiedMeta<LooseCommit>,
 ) -> Result<(), Store::Error> {
-    Store::save_loose_commit(fetcher.storage(), ID, item).await
+    Store::save_records(
+        fetcher.storage(),
+        ID,
+        Records::new(alloc::vec![item], Vec::new()),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -518,7 +523,7 @@ async fn partial_persistence_invalidates_a_resident_tree() {
 }
 
 #[tokio::test]
-async fn partial_deletion_does_not_leave_phantom_cached_items() {
+async fn a_failed_deletion_does_not_leave_phantom_cached_items() {
     let (storage, cache) = managed(MemoryStorage::new(), TokioSpawn);
     save(&cache, &storage, 1).await;
     let fetcher = storage.local_fetcher(ID);
@@ -527,7 +532,7 @@ async fn partial_deletion_does_not_leave_phantom_cached_items() {
             &cache,
             &fetcher,
             async {
-                <MemoryStorage as Storage<Sendable>>::delete_loose_commits(fetcher.storage(), ID)
+                <MemoryStorage as Storage<Sendable>>::delete_sedimentree(fetcher.storage(), ID)
                     .await?;
                 Err::<(), _>(failure())
             },
@@ -543,9 +548,11 @@ async fn partial_deletion_does_not_leave_phantom_cached_items() {
         ID,
     )
     .await
-    .expect("rehydrate")
-    .expect("still registered");
-    assert_eq!(rebuilt.loose_commits().count(), 0);
+    .expect("rehydrate");
+    assert!(
+        rebuilt.is_none(),
+        "the deleted tree must not come back from the cache"
+    );
 }
 
 #[tokio::test]

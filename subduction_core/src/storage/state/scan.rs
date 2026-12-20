@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 #[cfg(test)]
 use super::TreeResidue;
 use super::{Pending, ReadAttempt, RecordDigest, TreeCoordination, Watch, cache::CacheRead};
-use crate::{minimized_tree_store::MinimizedTreeStore, storage::fetcher::Records};
+use crate::{minimized_tree_store::MinimizedTreeStore, storage::traits::Records};
 use future_form::FutureForm;
 
 pub(in crate::storage) trait Inventory {

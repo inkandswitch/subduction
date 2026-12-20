@@ -29,11 +29,12 @@ extern "C" {
 #[wasm_bindgen(inline_js = r#"
 export function countBlobLoads(storage) {
     storage.blobLoads = 0;
-    for (const plural of ['Commits', 'Fragments']) {
-        const loadAll = storage[`loadAll${plural}`].bind(storage);
-        storage[`loadAll${plural}`] = async tree => {
+    // Every load that returns blobs; header loads (`loadAllSigned`) don't count.
+    for (const name of ['loadAllRecords', 'loadRecords']) {
+        const load = storage[name].bind(storage);
+        storage[name] = async (...args) => {
             storage.blobLoads++;
-            return loadAll(tree);
+            return load(...args);
         };
     }
 }

@@ -5,23 +5,17 @@
 //! needs metadata does not pull blob bytes, and check that a blob read loads
 //! only the records it needs.
 
-use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
+use alloc::{collections::BTreeSet, sync::Arc};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use future_form::{FutureForm, Local, Sendable, future_form};
-use sedimentree_core::{
-    collections::Set,
-    fragment::Fragment,
-    id::SedimentreeId,
-    loose_commit::{LooseCommit, id::CommitId},
-};
-use subduction_crypto::verified_meta::VerifiedMeta;
+use sedimentree_core::{collections::Set, id::SedimentreeId, loose_commit::id::CommitId};
 use thiserror::Error;
 
 use crate::storage::{
     memory::{MemoryStorage, MemoryStorageError},
-    traits::Storage,
+    traits::{RecordHeaders, Records, Storage},
 };
 
 /// Clones share the inner storage, the failing set, and the counters.
@@ -92,21 +86,60 @@ impl ProbeStorage {
 impl<Async: FutureForm> Storage<Async> for ProbeStorage {
     type Error = ProbeError;
 
-    fn save_sedimentree_id(
+    fn save_records(
         &self,
         sedimentree_id: SedimentreeId,
+        records: Records,
     ) -> Async::Future<'_, Result<(), Self::Error>> {
         Async::from_future(async move {
-            Ok(Storage::<Async>::save_sedimentree_id(&self.inner, sedimentree_id).await?)
+            Ok(Storage::<Async>::save_records(&self.inner, sedimentree_id, records).await?)
         })
     }
 
-    fn delete_sedimentree_id(
+    fn load_records(
+        &self,
+        sedimentree_id: SedimentreeId,
+        commits: Set<CommitId>,
+        fragments: Set<CommitId>,
+    ) -> Async::Future<'_, Result<Records, Self::Error>> {
+        Async::from_future(async move {
+            self.check(sedimentree_id)?;
+            let loaded =
+                Storage::<Async>::load_records(&self.inner, sedimentree_id, commits, fragments)
+                    .await?;
+            self.count_loaded(loaded.len());
+            Ok(loaded)
+        })
+    }
+
+    fn load_all_records(
+        &self,
+        sedimentree_id: SedimentreeId,
+    ) -> Async::Future<'_, Result<Records, Self::Error>> {
+        Async::from_future(async move {
+            self.check(sedimentree_id)?;
+            let loaded = Storage::<Async>::load_all_records(&self.inner, sedimentree_id).await?;
+            self.count_loaded(loaded.len());
+            Ok(loaded)
+        })
+    }
+
+    fn load_all_record_headers(
+        &self,
+        sedimentree_id: SedimentreeId,
+    ) -> Async::Future<'_, Result<RecordHeaders, Self::Error>> {
+        Async::from_future(async move {
+            self.check(sedimentree_id)?;
+            Ok(Storage::<Async>::load_all_record_headers(&self.inner, sedimentree_id).await?)
+        })
+    }
+
+    fn delete_sedimentree(
         &self,
         sedimentree_id: SedimentreeId,
     ) -> Async::Future<'_, Result<(), Self::Error>> {
         Async::from_future(async move {
-            Ok(Storage::<Async>::delete_sedimentree_id(&self.inner, sedimentree_id).await?)
+            Ok(Storage::<Async>::delete_sedimentree(&self.inner, sedimentree_id).await?)
         })
     }
 
@@ -125,176 +158,6 @@ impl<Async: FutureForm> Storage<Async> for ProbeStorage {
         Async::from_future(async move {
             self.check(sedimentree_id)?;
             Ok(Storage::<Async>::contains_sedimentree_id(&self.inner, sedimentree_id).await?)
-        })
-    }
-
-    fn save_loose_commit(
-        &self,
-        sedimentree_id: SedimentreeId,
-        verified: VerifiedMeta<LooseCommit>,
-    ) -> Async::Future<'_, Result<(), Self::Error>> {
-        Async::from_future(async move {
-            Ok(Storage::<Async>::save_loose_commit(&self.inner, sedimentree_id, verified).await?)
-        })
-    }
-
-    fn list_commit_ids(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Set<CommitId>, Self::Error>> {
-        Async::from_future(async move {
-            self.check(sedimentree_id)?;
-            Ok(Storage::<Async>::list_commit_ids(&self.inner, sedimentree_id).await?)
-        })
-    }
-
-    fn load_loose_commits(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Vec<VerifiedMeta<LooseCommit>>, Self::Error>> {
-        Async::from_future(async move {
-            self.check(sedimentree_id)?;
-            let loaded = Storage::<Async>::load_loose_commits(&self.inner, sedimentree_id).await?;
-            self.count_loaded(loaded.len());
-            Ok(loaded)
-        })
-    }
-
-    fn load_loose_commit_metas(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Vec<LooseCommit>, Self::Error>> {
-        Async::from_future(async move {
-            self.check(sedimentree_id)?;
-            Ok(Storage::<Async>::load_loose_commit_metas(&self.inner, sedimentree_id).await?)
-        })
-    }
-
-    fn load_loose_commit(
-        &self,
-        sedimentree_id: SedimentreeId,
-        commit_id: CommitId,
-    ) -> Async::Future<'_, Result<Option<VerifiedMeta<LooseCommit>>, Self::Error>> {
-        Async::from_future(async move {
-            self.check(sedimentree_id)?;
-            let loaded =
-                Storage::<Async>::load_loose_commit(&self.inner, sedimentree_id, commit_id).await?;
-            self.count_loaded(usize::from(loaded.is_some()));
-            Ok(loaded)
-        })
-    }
-
-    fn delete_loose_commit(
-        &self,
-        sedimentree_id: SedimentreeId,
-        commit_id: CommitId,
-    ) -> Async::Future<'_, Result<(), Self::Error>> {
-        Async::from_future(async move {
-            Ok(
-                Storage::<Async>::delete_loose_commit(&self.inner, sedimentree_id, commit_id)
-                    .await?,
-            )
-        })
-    }
-
-    fn delete_loose_commits(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<(), Self::Error>> {
-        Async::from_future(async move {
-            Ok(Storage::<Async>::delete_loose_commits(&self.inner, sedimentree_id).await?)
-        })
-    }
-
-    fn save_fragment(
-        &self,
-        sedimentree_id: SedimentreeId,
-        verified: VerifiedMeta<Fragment>,
-    ) -> Async::Future<'_, Result<(), Self::Error>> {
-        Async::from_future(async move {
-            Ok(Storage::<Async>::save_fragment(&self.inner, sedimentree_id, verified).await?)
-        })
-    }
-
-    fn load_fragment(
-        &self,
-        sedimentree_id: SedimentreeId,
-        fragment_head: CommitId,
-    ) -> Async::Future<'_, Result<Option<VerifiedMeta<Fragment>>, Self::Error>> {
-        Async::from_future(async move {
-            self.check(sedimentree_id)?;
-            let loaded =
-                Storage::<Async>::load_fragment(&self.inner, sedimentree_id, fragment_head).await?;
-            self.count_loaded(usize::from(loaded.is_some()));
-            Ok(loaded)
-        })
-    }
-
-    fn list_fragment_ids(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Set<CommitId>, Self::Error>> {
-        Async::from_future(async move {
-            self.check(sedimentree_id)?;
-            Ok(Storage::<Async>::list_fragment_ids(&self.inner, sedimentree_id).await?)
-        })
-    }
-
-    fn load_fragments(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Vec<VerifiedMeta<Fragment>>, Self::Error>> {
-        Async::from_future(async move {
-            self.check(sedimentree_id)?;
-            let loaded = Storage::<Async>::load_fragments(&self.inner, sedimentree_id).await?;
-            self.count_loaded(loaded.len());
-            Ok(loaded)
-        })
-    }
-
-    fn load_fragment_metas(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Vec<Fragment>, Self::Error>> {
-        Async::from_future(async move {
-            self.check(sedimentree_id)?;
-            Ok(Storage::<Async>::load_fragment_metas(&self.inner, sedimentree_id).await?)
-        })
-    }
-
-    fn delete_fragment(
-        &self,
-        sedimentree_id: SedimentreeId,
-        fragment_head: CommitId,
-    ) -> Async::Future<'_, Result<(), Self::Error>> {
-        Async::from_future(async move {
-            Ok(
-                Storage::<Async>::delete_fragment(&self.inner, sedimentree_id, fragment_head)
-                    .await?,
-            )
-        })
-    }
-
-    fn delete_fragments(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<(), Self::Error>> {
-        Async::from_future(async move {
-            Ok(Storage::<Async>::delete_fragments(&self.inner, sedimentree_id).await?)
-        })
-    }
-
-    fn save_batch(
-        &self,
-        sedimentree_id: SedimentreeId,
-        commits: Vec<VerifiedMeta<LooseCommit>>,
-        fragments: Vec<VerifiedMeta<Fragment>>,
-    ) -> Async::Future<'_, Result<usize, Self::Error>> {
-        Async::from_future(async move {
-            Ok(
-                Storage::<Async>::save_batch(&self.inner, sedimentree_id, commits, fragments)
-                    .await?,
-            )
         })
     }
 }

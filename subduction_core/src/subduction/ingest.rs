@@ -30,11 +30,11 @@ use crate::{
     peer::id::PeerId,
     policy::storage::StoragePolicy,
     storage::{
-        fetcher::{Fetcher, Metadata},
+        fetcher::Fetcher,
         powerbox::StoragePowerbox,
         putter::Putter,
         state::cache::Resident,
-        traits::Storage,
+        traits::{RecordHeaders, Storage},
     },
 };
 use sedimentree_core::codec::{decode::Decode, encode::Encode};
@@ -91,7 +91,7 @@ pub(crate) async fn recv_batch_sync_response<
     let mut putter_cache: Map<PeerId, Putter<Async, Store>> = Map::new();
 
     // Collect verified commits and fragments grouped by author,
-    // so we can call save_batch once per author instead of once per item.
+    // so we can call save_records once per author instead of once per item.
     let mut commits_by_author: Map<PeerId, Vec<VerifiedMeta<LooseCommit>>> = Map::new();
     let mut fragments_by_author: Map<PeerId, Vec<VerifiedMeta<Fragment>>> = Map::new();
 
@@ -195,7 +195,7 @@ pub(crate) async fn recv_batch_sync_response<
             .push(verified_meta);
     }
 
-    // Flush each author's batch to storage in a single save_batch call,
+    // Flush each author's batch to storage in a single save_records call,
     // then update the in-memory sedimentree for each item.
     let all_authors: Set<PeerId> = commits_by_author
         .keys()
@@ -213,7 +213,7 @@ pub(crate) async fn recv_batch_sync_response<
         let fragments = fragments_by_author.remove(&author_id).unwrap_or_default();
 
         // Newness is judged against the tree *before* persisting, as in
-        // `insert_commit_locally`: a hydrate-on-miss after `save_batch` would
+        // `insert_commit_locally`: a hydrate-on-miss after `save_records` would
         // load the just-written items and report nothing as new. A `None`
         // tree (absent from storage) means everything is new.
         //
@@ -252,7 +252,7 @@ pub(crate) async fn recv_batch_sync_response<
                 .map(|v| (v.signed().clone(), v.blob().clone())),
         );
         putter
-            .save_batch(commits, fragments)
+            .save_records(commits, fragments)
             .await
             .map_err(IoError::from)?;
         ingested.stored_content = true;
@@ -373,12 +373,8 @@ pub(crate) async fn minimize_tree<
 /// rest are kept out — correct because all loads read the same durable
 /// source. Single-flight de-duplication is intentionally not implemented.
 ///
-/// Returns `None` only when the tree does not exist. Existence is recorded
-/// by the sedimentree-id index, *not* by having commits/fragments: a tree
-/// may be registered while empty (for example after a failed batch
-/// save on nontransactional storage), in which case this returns `Some(empty tree)`. A miss with no
-/// stored data therefore consults the id index to distinguish "registered
-/// but empty" (→ `Some`) from "never stored" (→ `None`).
+/// Returns `None` only when the tree does not exist: a sedimentree exists
+/// exactly when it has a record, so a miss with no stored data is `None`.
 pub(crate) async fn get_or_hydrate<
     Async: FutureForm,
     Store: Storage<Async>,
@@ -413,7 +409,7 @@ pub(crate) async fn get_or_hydrate<
 /// this is a single dirty-gated minimize plus the head walk.
 ///
 /// Returns `None` for a nonexistent tree, with the same existence rule as
-/// [`get_or_hydrate`]: a registered-but-empty tree yields `Some(vec![])`.
+/// [`get_or_hydrate`].
 pub(crate) async fn heads_or_hydrate<
     Async: FutureForm,
     Store: Storage<Async>,
@@ -485,14 +481,20 @@ pub(crate) async fn load_record_blob<Async: FutureForm, Store: Storage<Async>>(
 ) -> Result<Option<Blob>, Store::Error> {
     Ok(match record {
         RecordHead::Commit(head) => fetcher
-            .load_loose_commit(head)
+            .load_records(Set::from([head]), Set::new())
             .await?
-            .filter(|verified| verified.payload().blob_meta().digest() == digest)
+            .into_parts()
+            .0
+            .into_iter()
+            .find(|verified| verified.payload().blob_meta().digest() == digest)
             .map(|verified| verified.into_parts().1),
         RecordHead::Fragment(head) => fetcher
-            .load_fragment(head)
+            .load_records(Set::new(), Set::from([head]))
             .await?
-            .filter(|verified| verified.payload().summary().blob_meta().digest() == digest)
+            .into_parts()
+            .1
+            .into_iter()
+            .find(|verified| verified.payload().summary().blob_meta().digest() == digest)
             .map(|verified| verified.into_parts().1),
     })
 }
@@ -505,13 +507,13 @@ pub(crate) async fn load_record_blob<Async: FutureForm, Store: Storage<Async>>(
 /// The tree is **not** minimized here: membership checks can use the full
 /// history without a [`DepthMetric`]. Readers needing the minimal form prepare
 /// the loaded tree before populating the store (see [`get_or_hydrate`]).
-pub(super) fn build_tree(data: Metadata) -> Option<MinimizedSedimentree> {
-    if data.commits.is_empty() && data.fragments.is_empty() {
+pub(super) fn build_tree(headers: RecordHeaders) -> Option<MinimizedSedimentree> {
+    if headers.is_empty() {
         return None;
     }
+    let (commits, fragments) = headers.into_parts();
     Some(MinimizedSedimentree::new(Sedimentree::new(
-        data.fragments,
-        data.commits,
+        fragments, commits,
     )))
 }
 
@@ -568,10 +570,9 @@ where
             .scan_metadata()
             .await?
             .for_cache::<Async, _>(cache, seen);
+        // No records means no tree: a sedimentree exists exactly when it has
+        // a record, so there's nothing more to check.
         let mut loaded = build_tree(metadata);
-        if loaded.is_none() && fetcher.contains_sedimentree_id().await? {
-            loaded = Some(MinimizedSedimentree::default());
-        }
         if let Some(tree) = loaded.as_mut() {
             prepare(tree);
         }
@@ -610,26 +611,23 @@ impl Count {
 
 /// Look up a blob from local storage by its digest.
 ///
-/// Loads every stored loose commit with its blob and returns the first blob
-/// with `digest`. Only if no commit matches does it load every fragment with
-/// its blob. Matching is by blob content digest, so the right blob is found
-/// even under equivocation (two payloads with the same head but different
-/// blobs).
+/// Loads every stored record with its blob and returns the first blob with
+/// `digest`, checking commits before fragments. Matching is by blob content
+/// digest, so the right blob is found even under equivocation (two payloads
+/// with the same head but different blobs).
 pub(crate) async fn get_blob<Async: FutureForm, Store: Storage<Async>>(
     fetcher: &Fetcher<Async, Store>,
     digest: Digest<Blob>,
 ) -> Result<Option<Blob>, Store::Error> {
-    for verified in fetcher.load_loose_commits().await? {
-        if verified.payload().blob_meta().digest() == digest {
-            return Ok(Some(verified.into_parts().1));
-        }
-    }
-
-    for verified in fetcher.load_fragments().await? {
-        if verified.payload().summary().blob_meta().digest() == digest {
-            return Ok(Some(verified.into_parts().1));
-        }
-    }
-
-    Ok(None)
+    let (commits, fragments) = fetcher.read_records_immediately().await?.into_parts();
+    let commit_blob = commits
+        .into_iter()
+        .find(|verified| verified.payload().blob_meta().digest() == digest)
+        .map(|verified| verified.into_parts().1);
+    Ok(commit_blob.or_else(|| {
+        fragments
+            .into_iter()
+            .find(|verified| verified.payload().summary().blob_meta().digest() == digest)
+            .map(|verified| verified.into_parts().1)
+    }))
 }

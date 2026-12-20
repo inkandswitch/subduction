@@ -47,11 +47,12 @@ test('only Subduction is exported as a library class', () => {
 
 test('raw mixed batches, signed storage records and streams are recursively plain', async t => {
     const storage = createMemoryStorage();
-    const save = storage.saveBatchAll;
-    storage.saveBatchAll = async (tree, commits, fragments) => {
+    const save = storage.saveRecords;
+    storage.saveRecords = async (tree, commits, fragments) => {
         assert.equal(tree, id(171)); plain(commits); plain(fragments);
-        assert.ok(commits[0].signedCommit instanceof Uint8Array);
-        assert.ok(fragments[0].signedFragment instanceof Uint8Array);
+        assert.equal(commits[0].head, id(2));
+        assert.ok(commits[0].signed instanceof Uint8Array);
+        assert.ok(fragments[0].signed instanceof Uint8Array);
         return save(tree, commits, fragments);
     };
     const n = node(t, { storage });
@@ -65,7 +66,8 @@ test('raw mixed batches, signed storage records and streams are recursively plai
     assert.equal(commits[0].head, id(2));
     assert.equal(commits[0].blobMeta.sizeBytes, 2n);
     assert.deepEqual(fragments[0].checkpoints, ['ab'.repeat(12)]);
-    const stored = await storage.loadCommit(id(171), id(2));
+    const { commits: [stored] } = await storage.loadRecords(id(171), [id(2)], []);
+    plain(stored);
     assert.ok(stored.signed instanceof Uint8Array);
     const reloaded = node(t, { storage });
     assert.deepEqual(await reloaded.getCommits(id(171)), commits);
@@ -101,8 +103,8 @@ test('all batch validation precedes signing/writing and errors identify field pa
     const signer = createMemorySigner();
     let signed = 0, written = 0;
     const storage = createMemoryStorage();
-    const save = storage.saveBatchAll;
-    storage.saveBatchAll = (...args) => { written++; return save(...args); };
+    const save = storage.saveRecords;
+    storage.saveRecords = (...args) => { written++; return save(...args); };
     const n = node(t, { storage, signer: { verifyingKey: () => signer.verifyingKey(), sign: bytes => { signed++; return signer.sign(bytes); } } });
     await assert.rejects(n.add(id(1), { commits: [input(), { ...input(3), head: 'zz'.repeat(32) }] }), /commits\[1\].head/);
     assert.equal(signed, 0); assert.equal(written, 0);
@@ -144,15 +146,16 @@ test('callback storage failures retain their cause and corrupt blobs are rejecte
     const storage = createMemoryStorage();
     const n = node(t, { storage });
     await n.add(id(1), { commits: [input()] });
-    const stored = await storage.loadCommit(id(1), id(2));
+    const { commits: [stored] } = await storage.loadRecords(id(1), [id(2)], []);
     const cause = new Error('backend failure');
-    const loadMetas = storage.loadAllCommitMetas;
-    storage.loadAllCommitMetas = () => { throw cause; };
-    // A fresh node has no resident metadata and must load through the callback.
+    const loadAllSigned = storage.loadAllSigned;
+    storage.loadAllSigned = () => { throw cause; };
+    // A fresh node has no resident metadata and must hydrate through the callback.
     const other = node(t, { storage });
     await assert.rejects(other.getHeads(id(1)), error => error.name === 'SedimentreeStorageError' && error.cause === cause);
-    storage.loadAllCommitMetas = loadMetas;
-    storage.loadAllCommits = async () => [{ signed: stored.signed, blob: Uint8Array.of(99) }];
+    storage.loadAllSigned = loadAllSigned;
+    // Blob reads go through `loadAllRecords`, which checks each blob against its metadata.
+    storage.loadAllRecords = async () => ({ commits: [{ signed: stored.signed, blob: Uint8Array.of(99) }], fragments: [] });
     const third = node(t, { storage });
     await assert.rejects(third.getBlobs(id(1)), error => error.name === 'SedimentreeStorageError');
 });
@@ -446,18 +449,21 @@ test('JS storage copies foreign-realm views and distinguishes shared from detach
         const foreign = vm.runInNewContext('Uint8Array.of(7, 8, 9).subarray(1)');
         // User-defined accessors must not hide a view's actual buffer or offset.
         Object.defineProperty(foreign, 'buffer', { get() { throw new Error('not intrinsic'); } });
-        await storage.saveCommit(id(1), id(2), foreign, foreign);
+        await storage.saveRecords(id(1), [{ head: id(2), signed: foreign, blob: foreign }], []);
         foreign.fill(0);
-        const saved = await storage.loadCommit(id(1), id(2));
+        const { commits: [saved] } = await storage.loadRecords(id(1), [id(2)], []);
         assert.deepEqual([...saved.signed], [8, 9]);
         assert.deepEqual([...saved.blob], [8, 9]);
         const shared = vm.runInNewContext('new Uint8Array(new SharedArrayBuffer(2))');
-        await assert.rejects(storage.saveCommit(id(1), id(3), shared, shared), /shared-memory/);
+        const good = { head: id(4), signed: Uint8Array.of(1), blob: Uint8Array.of(1) };
+        // A bad record fails the whole call before anything, including the id, is written.
+        await assert.rejects(storage.saveRecords(id(5), [good, { head: id(3), signed: shared, blob: shared }], []), /shared-memory/);
         const detached = Uint8Array.of(1);
         structuredClone(detached.buffer, { transfer: [detached.buffer] });
-        await assert.rejects(storage.saveCommit(id(1), id(3), detached, detached), e =>
+        await assert.rejects(storage.saveRecords(id(5), [], [good, { head: id(3), signed: detached, blob: detached }]), e =>
             e instanceof TypeError && !e.message.includes('shared-memory'));
-        assert.equal(await storage.loadCommit(id(1), id(3)), null);
+        assert.deepEqual(await storage.loadRecords(id(5), [id(3), id(4)], [id(3), id(4)]), { commits: [], fragments: [] });
+        assert.equal(await storage.containsSedimentreeId(id(5)), false);
     }
 });
 
@@ -848,4 +854,55 @@ test('a signal that is not an AbortSignal is a TypeError naming it', t => {
         n.remoteHeads({ signal }).close();
         n.loadAndWatch(id(1), { signal }).close();
     }
+});
+
+test('built-in storages hold a tree exactly while it has records', async t => {
+    const db = await createIndexedDbStorage(indexedDB, `records-${Date.now()}`);
+    t.after(() => db.close());
+    const rec = (n, blob = n) => ({ head: id(n), signed: Uint8Array.of(n), blob: Uint8Array.of(blob) });
+    const out = r => ({ signed: r.signed, blob: r.blob });
+    const sorted = list => [...list].sort((a, b) => a.signed[0] - b.signed[0]);
+    for (const storage of [createMemoryStorage(), db]) {
+        assert.equal(await storage.containsSedimentreeId(id(2)), false);
+
+        await storage.saveRecords(id(2).toUpperCase(), [rec(3), rec(4)], [rec(5)]);
+        await storage.saveRecords(id(2), [rec(3)], []); // idempotent
+        assert.equal(await storage.containsSedimentreeId(id(2)), true);
+        assert.deepEqual(await storage.loadAllSedimentreeIds(), [id(2)]);
+        const all = await storage.loadAllRecords(id(2));
+        plain(all);
+        assert.deepEqual(sorted(all.commits), [out(rec(3)), out(rec(4))]);
+        assert.deepEqual(all.fragments, [out(rec(5))]);
+        // Commits and fragments are separate namespaces; missing heads are omitted.
+        assert.deepEqual(await storage.loadRecords(id(2), [id(4), id(5), id(9)], [id(3), id(5)]),
+            { commits: [out(rec(4))], fragments: [out(rec(5))] });
+
+        await storage.deleteSedimentree(id(2));
+        assert.deepEqual(await storage.loadAllRecords(id(2)), { commits: [], fragments: [] });
+        assert.equal(await storage.containsSedimentreeId(id(2)), false);
+        assert.deepEqual(await storage.loadAllSedimentreeIds(), []);
+        await storage.deleteSedimentree(id(2)); // deleting a missing tree is a no-op
+        await assert.rejects(storage.loadRecords(id(1), id(2), []), /expected an array/);
+    }
+});
+
+test('loadAllSigned hydrates headers without blobs', async t => {
+    const inner = createMemoryStorage();
+    const writer = node(t, { storage: inner });
+    await writer.add(id(1), { commits: [input(2)], fragments: [{ head: id(3), boundary: [id(2)], checkpoints: [], blob: Uint8Array.of(4) }] });
+    let signedLoads = 0;
+    const storage = {
+        ...inner,
+        async loadAllSigned(tree) {
+            signedLoads++;
+            const { commits, fragments } = await inner.loadAllRecords(tree);
+            return { commits: commits.map(r => r.signed), fragments: fragments.map(r => r.signed) };
+        },
+    };
+    const reader = node(t, { storage });
+    assert.deepEqual(await reader.getHeads(id(1)), await writer.getHeads(id(1)));
+    assert.ok(signedLoads > 0);
+    assert.deepEqual(await reader.getCommits(id(1)), await writer.getCommits(id(1)));
+    storage.loadAllSigned = async () => ({ commits: [Uint8Array.of(1, 2, 3)], fragments: [] });
+    await assert.rejects(node(t, { storage }).getHeads(id(1)), error => error.name === 'SedimentreeStorageError');
 });

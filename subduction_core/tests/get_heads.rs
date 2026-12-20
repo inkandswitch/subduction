@@ -30,7 +30,7 @@ use subduction_core::{
     effects::config::Config,
     handler::sync::SyncHandler,
     policy::open::OpenPolicy,
-    storage::traits::Storage,
+    storage::traits::{Records, Storage},
     subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
     test_utils::{
         commit_record, fragment_record,
@@ -278,15 +278,16 @@ fn prop_heads_with_fragments_match_sedimentree_heads() {
 }
 
 #[tokio::test]
-async fn unknown_is_none_and_registered_empty_is_some_empty() -> TestResult {
+async fn a_tree_without_records_is_none() -> TestResult {
     let storage = ProbeStorage::default();
     let empty = SedimentreeId::new([2u8; 32]);
-    Storage::<Sendable>::save_sedimentree_id(&storage, empty).await?;
+    // An empty save creates nothing: the tree is as unknown as any other.
+    Storage::<Sendable>::save_records(&storage, empty, Records::default()).await?;
     let sd = node_over(storage);
 
     assert_eq!(sd.get_heads(SedimentreeId::new([3u8; 32])).await?, None);
-    assert_eq!(sd.get_heads(empty).await?, Some(Vec::new()), "cold");
-    assert_eq!(sd.get_heads(empty).await?, Some(Vec::new()), "resident");
+    assert_eq!(sd.get_heads(empty).await?, None, "cold");
+    assert_eq!(sd.get_heads(empty).await?, None, "after a read");
     Ok(())
 }
 

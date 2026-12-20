@@ -23,12 +23,9 @@ pub(super) async fn items<Async: FutureForm, Store: Storage<Async>>(
         let Some(records) = scan.accept(watch) else {
             continue;
         };
-        let commits = records
-            .commits
-            .into_iter()
-            .map(|v| StoredItem::Commit(Arc::new(v)));
-        let fragments = records
-            .fragments
+        let (commits, fragments) = records.into_parts();
+        let commits = commits.into_iter().map(|v| StoredItem::Commit(Arc::new(v)));
+        let fragments = fragments
             .into_iter()
             .map(|v| StoredItem::Fragment(Arc::new(v)));
         return Ok(commits.chain(fragments).collect());

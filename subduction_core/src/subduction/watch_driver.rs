@@ -21,6 +21,7 @@ use alloc::{boxed::Box, string::ToString, sync::Arc, vec::Vec};
 use event_listener::EventListener;
 use future_form::FutureForm;
 use futures::future::{Either, select};
+use sedimentree_core::collections::Set;
 
 #[cfg(test)]
 mod connection_tests;
@@ -33,18 +34,25 @@ async fn load<Async: FutureForm, Store: Storage<Async>>(
     record: RecordRef,
 ) -> Result<Option<StoredItem>, LoadError> {
     let error = |e: Store::Error| LoadError::Operation(e.to_string());
+    let heads = Set::from([record.head]);
     Ok(match record.kind {
         RecordKind::Commit => fetcher
-            .load_loose_commit(record.head)
+            .load_records(heads, Set::new())
             .await
             .map_err(error)?
-            .filter(|c| record_digest(c.payload()) == record.digest)
+            .into_parts()
+            .0
+            .into_iter()
+            .find(|c| record_digest(c.payload()) == record.digest)
             .map(|c| StoredItem::Commit(Arc::new(c))),
         RecordKind::Fragment => fetcher
-            .load_fragment(record.head)
+            .load_records(Set::new(), heads)
             .await
             .map_err(error)?
-            .filter(|f| record_digest(f.payload()) == record.digest)
+            .into_parts()
+            .1
+            .into_iter()
+            .find(|f| record_digest(f.payload()) == record.digest)
             .map(|f| StoredItem::Fragment(Arc::new(f))),
     })
 }

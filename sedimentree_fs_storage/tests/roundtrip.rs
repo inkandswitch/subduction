@@ -11,13 +11,17 @@ use std::collections::BTreeSet;
 use future_form::Sendable;
 use sedimentree_core::{
     blob::{Blob, verified::VerifiedBlobMeta},
+    collections::Set,
     crypto::digest::Digest,
     fragment::Fragment,
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
 };
-use sedimentree_fs_storage::FsStorage;
-use subduction_core::storage::{conformance, traits::Storage};
+use sedimentree_fs_storage::{FsStorage, FsStorageError};
+use subduction_core::storage::{
+    conformance,
+    traits::{Records, Storage},
+};
 use subduction_crypto::{signer::memory::MemorySigner, verified_meta::VerifiedMeta};
 
 fn test_signer() -> MemorySigner {
@@ -28,7 +32,55 @@ fn make_sedimentree_id(seed: u8) -> SedimentreeId {
     SedimentreeId::new([seed; 32])
 }
 
-/// Save a `LooseCommit` via `FsStorage`, reload via `load_loose_commits`, and verify byte identity.
+async fn save_commit(
+    storage: &FsStorage,
+    id: SedimentreeId,
+    commit: VerifiedMeta<LooseCommit>,
+) -> Result<(), FsStorageError> {
+    Storage::<Sendable>::save_records(storage, id, Records::new(vec![commit], Vec::new())).await
+}
+
+async fn save_fragment(
+    storage: &FsStorage,
+    id: SedimentreeId,
+    fragment: VerifiedMeta<Fragment>,
+) -> Result<(), FsStorageError> {
+    Storage::<Sendable>::save_records(storage, id, Records::new(Vec::new(), vec![fragment])).await
+}
+
+async fn load_commits(
+    storage: &FsStorage,
+    id: SedimentreeId,
+) -> Result<Vec<VerifiedMeta<LooseCommit>>, FsStorageError> {
+    Ok(Storage::<Sendable>::load_all_records(storage, id)
+        .await?
+        .into_parts()
+        .0)
+}
+
+/// Load one commit by id through `load_records`.
+async fn load_commit(
+    storage: &FsStorage,
+    id: SedimentreeId,
+    head: CommitId,
+) -> Result<Option<VerifiedMeta<LooseCommit>>, FsStorageError> {
+    let records =
+        Storage::<Sendable>::load_records(storage, id, Set::from([head]), Set::new()).await?;
+    Ok(records.into_parts().0.into_iter().next())
+}
+
+/// Load one fragment by head through `load_records`.
+async fn load_fragment(
+    storage: &FsStorage,
+    id: SedimentreeId,
+    head: CommitId,
+) -> Result<Option<VerifiedMeta<Fragment>>, FsStorageError> {
+    let records =
+        Storage::<Sendable>::load_records(storage, id, Set::new(), Set::from([head])).await?;
+    Ok(records.into_parts().1.into_iter().next())
+}
+
+/// Save a `LooseCommit` via `FsStorage`, reload via `load_all_records`, and verify byte identity.
 #[tokio::test]
 async fn save_load_loose_commit_roundtrip() -> testresult::TestResult {
     let dir = tempfile::tempdir()?;
@@ -47,11 +99,10 @@ async fn save_load_loose_commit_roundtrip() -> testresult::TestResult {
     let original_blob_bytes = verified.blob().contents().clone();
 
     // Save
-    Storage::<Sendable>::save_sedimentree_id(&storage, id).await?;
-    Storage::<Sendable>::save_loose_commit(&storage, id, verified).await?;
+    save_commit(&storage, id, verified).await?;
 
     // Reload via bulk load
-    let loaded_all = Storage::<Sendable>::load_loose_commits(&storage, id).await?;
+    let loaded_all = load_commits(&storage, id).await?;
     assert_eq!(loaded_all.len(), 1, "expected exactly one commit");
     let loaded = &loaded_all[0];
 
@@ -103,10 +154,9 @@ async fn save_load_loose_commit_with_parents_roundtrip() -> testresult::TestResu
 
     let original_signed_bytes = verified.signed().as_bytes().to_vec();
 
-    Storage::<Sendable>::save_sedimentree_id(&storage, id).await?;
-    Storage::<Sendable>::save_loose_commit(&storage, id, verified).await?;
+    save_commit(&storage, id, verified).await?;
 
-    let loaded_all = Storage::<Sendable>::load_loose_commits(&storage, id).await?;
+    let loaded_all = load_commits(&storage, id).await?;
     assert_eq!(loaded_all.len(), 1, "expected exactly one commit");
     let loaded = &loaded_all[0];
 
@@ -149,10 +199,9 @@ async fn save_load_fragment_roundtrip() -> testresult::TestResult {
     let original_blob_bytes = verified.blob().contents().clone();
     let fragment_head = verified.payload().head();
 
-    Storage::<Sendable>::save_sedimentree_id(&storage, id).await?;
-    Storage::<Sendable>::save_fragment(&storage, id, verified).await?;
+    save_fragment(&storage, id, verified).await?;
 
-    let loaded = Storage::<Sendable>::load_fragment(&storage, id, fragment_head)
+    let loaded = load_fragment(&storage, id, fragment_head)
         .await?
         .expect("fragment should exist after save");
 
@@ -194,10 +243,9 @@ async fn fragment_digest_matches_storage_key() -> testresult::TestResult {
     let fragment_head = verified.payload().head();
     let digest_from_hash = Digest::hash(verified.payload());
 
-    Storage::<Sendable>::save_sedimentree_id(&storage, id).await?;
-    Storage::<Sendable>::save_fragment(&storage, id, verified).await?;
+    save_fragment(&storage, id, verified).await?;
 
-    let loaded = Storage::<Sendable>::load_fragment(&storage, id, fragment_head)
+    let loaded = load_fragment(&storage, id, fragment_head)
         .await?
         .expect("fragment must be loadable by head CommitId");
 
@@ -210,15 +258,13 @@ async fn fragment_digest_matches_storage_key() -> testresult::TestResult {
     Ok(())
 }
 
-/// Save multiple commits, `load_loose_commits` returns all of them.
+/// Save multiple commits, `load_all_records` returns all of them.
 #[tokio::test]
 async fn save_load_multiple_commits_roundtrip() -> testresult::TestResult {
     let dir = tempfile::tempdir()?;
     let storage = FsStorage::new(dir.path().to_path_buf())?;
     let signer = test_signer();
     let id = make_sedimentree_id(0x04);
-
-    Storage::<Sendable>::save_sedimentree_id(&storage, id).await?;
 
     let mut expected_ids = BTreeSet::new();
 
@@ -234,13 +280,13 @@ async fn save_load_multiple_commits_roundtrip() -> testresult::TestResult {
             VerifiedMeta::seal::<Sendable, _>(&signer, (id, head, BTreeSet::new()), verified_blob)
                 .await?;
         expected_ids.insert(verified.payload().head());
-        if let Err(e) = Storage::<Sendable>::save_loose_commit(&storage, id, verified).await {
-            eprintln!("save_loose_commit failed: {e:?}");
+        if let Err(e) = save_commit(&storage, id, verified).await {
+            eprintln!("save_commit failed: {e:?}");
             return Err(e.into());
         }
     }
 
-    let loaded = Storage::<Sendable>::load_loose_commits(&storage, id).await?;
+    let loaded = load_commits(&storage, id).await?;
 
     let loaded_ids: BTreeSet<_> = loaded.iter().map(|v| v.payload().head()).collect();
 
@@ -286,8 +332,8 @@ async fn sedimentree_ids_roundtrip_through_sharded_layout() -> testresult::TestR
 
     {
         let storage = FsStorage::new(dir.path().to_path_buf())?;
-        for id in &expected {
-            Storage::<Sendable>::save_sedimentree_id(&storage, *id).await?;
+        for (seed, id) in (1u8..).zip(&expected) {
+            save_commit(&storage, *id, commit(*id, seed).await?).await?;
         }
     }
 
@@ -323,12 +369,11 @@ async fn commit_readable_after_reopen_under_sharding() -> testresult::TestResult
         let verified: VerifiedMeta<LooseCommit> =
             VerifiedMeta::seal::<Sendable, _>(&signer, (id, head, BTreeSet::new()), verified_blob)
                 .await?;
-        Storage::<Sendable>::save_sedimentree_id(&storage, id).await?;
-        Storage::<Sendable>::save_loose_commit(&storage, id, verified).await?;
+        save_commit(&storage, id, verified).await?;
     }
 
     let reopened = FsStorage::new(dir.path().to_path_buf())?;
-    let loaded = Storage::<Sendable>::load_loose_commit(&reopened, id, head)
+    let loaded = load_commit(&reopened, id, head)
         .await?
         .expect("commit must be loadable from the sharded path after reopen");
 
@@ -337,34 +382,24 @@ async fn commit_readable_after_reopen_under_sharding() -> testresult::TestResult
     Ok(())
 }
 
-/// A tree registered with NO commits or fragments must still persist across a
-/// reopen. This guards the invariant the cache-gated `save_sedimentree_id`
-/// optimization leans on: the *first* save must materialize the on-disk leaf
-/// directory (via creating its `commits`/`fragments` children) so boot-time
-/// `load_tree_ids` can rediscover the id, and a *repeated* save for an
-/// already-cached id must be a harmless no-op.
+/// A sedimentree exists exactly when it has a record: an empty save leaves
+/// nothing behind, before or after a reopen.
 #[tokio::test]
-async fn empty_registered_tree_survives_reopen() -> testresult::TestResult {
+async fn an_empty_save_creates_no_tree() -> testresult::TestResult {
     let dir = tempfile::tempdir()?;
     let id = make_sedimentree_id(0x5E);
-
     {
         let storage = FsStorage::new(dir.path().to_path_buf())?;
-        // Register the id (creates dirs on the first call)...
-        Storage::<Sendable>::save_sedimentree_id(&storage, id).await?;
-        // ...and again (cache-gated no-op; must not error or lose the id).
-        Storage::<Sendable>::save_sedimentree_id(&storage, id).await?;
+        Storage::<Sendable>::save_records(&storage, id, Records::default()).await?;
+        assert!(!Storage::<Sendable>::contains_sedimentree_id(&storage, id).await?);
     }
 
-    // Reopen: id discovery walks the on-disk leaf layout, not a warm cache.
     let reopened = FsStorage::new(dir.path().to_path_buf())?;
-    let ids = Storage::<Sendable>::load_all_sedimentree_ids(&reopened).await?;
-
     assert!(
-        ids.contains(&id),
-        "an empty registered tree's id must survive reopen, but it was not rediscovered from disk"
+        !Storage::<Sendable>::load_all_sedimentree_ids(&reopened)
+            .await?
+            .contains(&id)
     );
-
     Ok(())
 }
 
@@ -413,10 +448,9 @@ async fn corrupt_meta_self_heals_on_resave() -> testresult::TestResult {
         .expect("valid metadata")
     };
 
-    Storage::<Sendable>::save_sedimentree_id(&storage, id).await?;
     let original = make_verified().await;
     let expected_signed_bytes = original.signed().as_bytes().to_vec();
-    Storage::<Sendable>::save_loose_commit(&storage, id, original).await?;
+    save_commit(&storage, id, original).await?;
 
     // Simulate the crash artifact: the `.meta` exists but is empty.
     let metas = find_meta_files(dir.path());
@@ -424,7 +458,7 @@ async fn corrupt_meta_self_heals_on_resave() -> testresult::TestResult {
     std::fs::write(&metas[0], [])?;
 
     // The corrupt entry is skipped on load (not returned, not an error)...
-    let loaded = Storage::<Sendable>::load_loose_commits(&storage, id).await?;
+    let loaded = load_commits(&storage, id).await?;
     assert!(
         loaded.is_empty(),
         "truncated .meta must be skipped on load, got {} items",
@@ -432,9 +466,9 @@ async fn corrupt_meta_self_heals_on_resave() -> testresult::TestResult {
     );
 
     // ...and a re-save of the same content must rewrite it, not no-op.
-    Storage::<Sendable>::save_loose_commit(&storage, id, make_verified().await).await?;
+    save_commit(&storage, id, make_verified().await).await?;
 
-    let healed = Storage::<Sendable>::load_loose_commits(&storage, id).await?;
+    let healed = load_commits(&storage, id).await?;
     assert_eq!(healed.len(), 1, "commit must be loadable after re-save");
     assert_eq!(
         healed[0].signed().as_bytes(),
@@ -495,16 +529,15 @@ async fn failed_batch_leaves_no_temp_files() -> testresult::TestResult {
     let signer = test_signer();
     let id = make_sedimentree_id(0x6D);
 
-    // Register the tree so the commits/ dir exists.
-    Storage::<Sendable>::save_sedimentree_id(&storage, id).await?;
+    // Create the tree's commits/ dir on disk for the roadblock.
+    std::fs::create_dir_all(tree_dir(dir.path(), id).join("commits"))?;
 
     let good_head = CommitId::new([0x01; 32]);
     let blocked_head = CommitId::new([0x02; 32]);
 
     // Block the second commit's id_dir with a regular file
     // (trees/{bucket}/{leaf}/commits/{commit_id_hex}).
-    let commits_dir =
-        find_dir_named(dir.path(), "commits").expect("commits dir must exist after registration");
+    let commits_dir = find_dir_named(dir.path(), "commits").expect("commits dir must exist");
     let mut blocked_hex = String::with_capacity(64);
     for byte in blocked_head.as_bytes() {
         use std::fmt::Write as _;
@@ -527,7 +560,8 @@ async fn failed_batch_leaves_no_temp_files() -> testresult::TestResult {
     };
 
     let commits = vec![make(good_head).await, make(blocked_head).await];
-    let result = Storage::<Sendable>::save_batch(&storage, id, commits, Vec::new()).await;
+    let result =
+        Storage::<Sendable>::save_records(&storage, id, Records::new(commits, Vec::new())).await;
     assert!(result.is_err(), "batch must fail on the blocked id_dir");
 
     assert_eq!(
@@ -539,11 +573,11 @@ async fn failed_batch_leaves_no_temp_files() -> testresult::TestResult {
     Ok(())
 }
 
-/// Cross-backend `Storage` contract: persisting any item registers its
-/// sedimentree id — including across a reopen (recovered from the on-disk
-/// layout).
+/// Cross-backend `Storage` contract: every save, including an empty one,
+/// registers its sedimentree id — also across a reopen (recovered from the
+/// on-disk layout).
 #[tokio::test]
-async fn saves_register_tree_id_conformance() -> testresult::TestResult {
+async fn saved_trees_exist_conformance() -> testresult::TestResult {
     let dir = tempfile::tempdir()?;
     let storage = FsStorage::new(dir.path().to_path_buf())?;
     let signer = test_signer();
@@ -555,7 +589,13 @@ async fn saves_register_tree_id_conformance() -> testresult::TestResult {
         VerifiedBlobMeta::new(Blob::new(vec![1; 16])),
     )
     .await?;
-    conformance::assert_commit_save_registers_tree_id::<Sendable, _>(&storage, commit).await;
+    conformance::assert_save_creates_tree::<Sendable, _>(
+        &storage,
+        commit_tree,
+        vec![commit],
+        Vec::new(),
+    )
+    .await;
 
     let fragment_tree = make_sedimentree_id(0x71);
     let fragment: VerifiedMeta<Fragment> = VerifiedMeta::seal::<Sendable, _>(
@@ -569,7 +609,13 @@ async fn saves_register_tree_id_conformance() -> testresult::TestResult {
         VerifiedBlobMeta::new(Blob::new(vec![2; 16])),
     )
     .await?;
-    conformance::assert_fragment_save_registers_tree_id::<Sendable, _>(&storage, fragment).await;
+    conformance::assert_save_creates_tree::<Sendable, _>(
+        &storage,
+        fragment_tree,
+        Vec::new(),
+        vec![fragment],
+    )
+    .await;
 
     let batch_tree = make_sedimentree_id(0x72);
     let batch_commit: VerifiedMeta<LooseCommit> = VerifiedMeta::seal::<Sendable, _>(
@@ -578,20 +624,43 @@ async fn saves_register_tree_id_conformance() -> testresult::TestResult {
         VerifiedBlobMeta::new(Blob::new(vec![3; 16])),
     )
     .await?;
-    conformance::assert_batch_save_registers_tree_id::<Sendable, _>(
+    let batch_fragment: VerifiedMeta<Fragment> = VerifiedMeta::seal::<Sendable, _>(
+        &signer,
+        (
+            batch_tree,
+            CommitId::new([0x15; 32]),
+            BTreeSet::from([CommitId::new([0x14; 32])]),
+            Vec::new(),
+        ),
+        VerifiedBlobMeta::new(Blob::new(vec![4; 16])),
+    )
+    .await?;
+    conformance::assert_save_creates_tree::<Sendable, _>(
         &storage,
         batch_tree,
         vec![batch_commit],
+        vec![batch_fragment],
+    )
+    .await;
+
+    // An empty save registers the tree too.
+    let empty_tree = make_sedimentree_id(0x7A);
+    conformance::assert_save_creates_tree::<Sendable, _>(
+        &storage,
+        empty_tree,
+        Vec::new(),
         Vec::new(),
     )
     .await;
 
-    // Registration survives reopen (rediscovered from the directory layout).
+    // Survives reopen (rediscovered from the directory layout); the empty
+    // save left nothing to rediscover.
     drop(storage);
     let reopened = FsStorage::new(dir.path().to_path_buf())?;
     assert!(Storage::<Sendable>::contains_sedimentree_id(&reopened, commit_tree).await?);
     assert!(Storage::<Sendable>::contains_sedimentree_id(&reopened, fragment_tree).await?);
     assert!(Storage::<Sendable>::contains_sedimentree_id(&reopened, batch_tree).await?);
+    assert!(!Storage::<Sendable>::contains_sedimentree_id(&reopened, empty_tree).await?);
 
     Ok(())
 }
@@ -622,7 +691,7 @@ async fn missing_blob_self_heals_on_resave() -> testresult::TestResult {
 
     let original = make().await;
     let expected_blob = original.blob().contents().clone();
-    Storage::<Sendable>::save_loose_commit(&storage, id, original).await?;
+    save_commit(&storage, id, original).await?;
 
     // Simulate the crash artifact: the `.blob` vanishes, the `.meta` stays.
     let commits_dir =
@@ -641,16 +710,16 @@ async fn missing_blob_self_heals_on_resave() -> testresult::TestResult {
     assert_eq!(removed, 1, "expected exactly one .blob to remove");
 
     // The incomplete pair is skipped on load...
-    let loaded = Storage::<Sendable>::load_loose_commits(&storage, id).await?;
+    let loaded = load_commits(&storage, id).await?;
     assert!(
         loaded.is_empty(),
         "meta-without-blob must be skipped on load"
     );
 
     // ...and a re-save of the same content must restore it, not no-op.
-    Storage::<Sendable>::save_loose_commit(&storage, id, make().await).await?;
+    save_commit(&storage, id, make().await).await?;
 
-    let healed = Storage::<Sendable>::load_loose_commits(&storage, id).await?;
+    let healed = load_commits(&storage, id).await?;
     assert_eq!(healed.len(), 1, "commit must be loadable after re-save");
     assert_eq!(
         healed[0].blob().contents(),
@@ -692,14 +761,13 @@ async fn bulk_load_fans_out_beyond_chunk_size_correctly() -> testresult::TestRes
         commits.push(verified);
     }
 
-    Storage::<Sendable>::save_batch(&storage, id, commits, Vec::new()).await?;
+    Storage::<Sendable>::save_records(&storage, id, Records::new(commits, Vec::new())).await?;
 
-    let loaded: std::collections::BTreeSet<_> =
-        Storage::<Sendable>::load_loose_commits(&storage, id)
-            .await?
-            .iter()
-            .map(|v| (v.signed().as_bytes().to_vec(), v.blob().contents().clone()))
-            .collect();
+    let loaded: std::collections::BTreeSet<_> = load_commits(&storage, id)
+        .await?
+        .iter()
+        .map(|v| (v.signed().as_bytes().to_vec(), v.blob().contents().clone()))
+        .collect();
     assert_eq!(
         loaded, expected,
         "the fan-out path must return every item byte-identically"
@@ -733,14 +801,14 @@ async fn concurrent_saves_through_cloned_handles_all_land() -> testresult::TestR
             )
             .await
             .expect("valid metadata");
-            Storage::<Sendable>::save_loose_commit(&storage, id, verified).await
+            save_commit(&storage, id, verified).await
         }));
     }
     for handle in handles {
         handle.await??;
     }
 
-    let loaded = Storage::<Sendable>::load_loose_commits(&storage, id).await?;
+    let loaded = load_commits(&storage, id).await?;
     let heads: std::collections::BTreeSet<_> = loaded.iter().map(|v| v.payload().head()).collect();
     let expected: std::collections::BTreeSet<_> =
         (0..8u8).map(|i| CommitId::new([i; 32])).collect();
@@ -787,10 +855,10 @@ async fn equivocating_commits_resolve_to_one_item() -> testresult::TestResult {
             VerifiedBlobMeta::new(Blob::new(blob)),
         )
         .await?;
-        Storage::<Sendable>::save_loose_commit(&storage, id, verified).await?;
+        save_commit(&storage, id, verified).await?;
     }
 
-    let loaded = Storage::<Sendable>::load_loose_commits(&storage, id).await?;
+    let loaded = load_commits(&storage, id).await?;
     assert_eq!(
         loaded.len(),
         1,
@@ -803,7 +871,7 @@ async fn equivocating_commits_resolve_to_one_item() -> testresult::TestResult {
     );
 
     // Deterministic: the representative does not depend on readdir order.
-    let again = Storage::<Sendable>::load_loose_commits(&storage, id).await?;
+    let again = load_commits(&storage, id).await?;
     assert_eq!(
         again.len(),
         1,
@@ -817,30 +885,26 @@ async fn equivocating_commits_resolve_to_one_item() -> testresult::TestResult {
 
     // Parity: the metadata-only load resolves to the *same* representative as
     // the full load (compared by payload digest), even under equivocation.
-    conformance::assert_metas_match_full_load::<Sendable, _>(&storage, id).await;
+    conformance::assert_headers_match_full_load::<Sendable, _>(&storage, id).await;
 
     Ok(())
 }
 
-/// Negative registration contract via the shared conformance helper: a
-/// single-item save that fails must not register the tree id (the batch
-/// twin is `failed_batch_does_not_register_tree_id`).
+/// Via the shared conformance helper: a single-item save that fails must not
+/// make the tree appear (the batch twin is `failed_batch_leaves_no_tree`).
 #[tokio::test]
-async fn failed_single_save_does_not_register_tree_id() -> testresult::TestResult {
+async fn failed_single_save_leaves_no_tree() -> testresult::TestResult {
     let dir = tempfile::tempdir()?;
     let storage = FsStorage::new(dir.path().to_path_buf())?;
     let signer = test_signer();
     let id = make_sedimentree_id(0x75);
 
-    // Same poison as the batch twin: register via a helper instance so the
-    // on-disk commits/ dir exists, plant a roadblock file at the commit's
-    // id_dir, and keep the instance under test's id cache clean.
-    let helper = FsStorage::new(dir.path().to_path_buf())?;
-    Storage::<Sendable>::save_sedimentree_id(&helper, id).await?;
+    // Same poison as the batch twin: create the tree's commits/ dir on disk
+    // and plant a roadblock file at the commit's id_dir.
+    std::fs::create_dir_all(tree_dir(dir.path(), id).join("commits"))?;
 
     let blocked_head = CommitId::new([0x04; 32]);
-    let commits_dir =
-        find_dir_named(dir.path(), "commits").expect("commits dir must exist after registration");
+    let commits_dir = find_dir_named(dir.path(), "commits").expect("commits dir must exist");
     let mut blocked_hex = String::with_capacity(64);
     for byte in blocked_head.as_bytes() {
         use std::fmt::Write as _;
@@ -855,42 +919,34 @@ async fn failed_single_save_does_not_register_tree_id() -> testresult::TestResul
     )
     .await?;
 
-    conformance::assert_failed_commit_save_does_not_register_tree_id::<Sendable, _>(
-        &storage, commit,
+    conformance::assert_failed_save_leaves_no_tree::<Sendable, _>(
+        &storage,
+        id,
+        vec![commit],
+        Vec::new(),
     )
     .await;
 
     Ok(())
 }
 
-/// A batch that fails mid-write must not leave the tree id registered:
-/// `save_batch` registers the id *after* the durable writes (mirroring the
-/// single-item saves), so a failed batch can't strand a
-/// registered-but-empty tree.
-///
-/// Setup uses two instances over the same root: `helper` registers the
-/// tree on disk (so the roadblock can be planted in its `commits/` dir),
-/// while `storage` — constructed before those directories existed — keeps
-/// a clean in-memory id cache. The failed batch must leave that cache
-/// clean.
+/// A batch that fails mid-write must not make the tree appear: `save_records`
+/// caches the id only *after* the durable writes.
 #[tokio::test]
-async fn failed_batch_does_not_register_tree_id() -> testresult::TestResult {
+async fn failed_batch_leaves_no_tree() -> testresult::TestResult {
     let dir = tempfile::tempdir()?;
     let storage = FsStorage::new(dir.path().to_path_buf())?;
     let signer = test_signer();
     let id = make_sedimentree_id(0x6F);
 
-    // Register via a *separate* instance so `storage`'s id cache stays
-    // empty while the on-disk commits/ dir exists for the roadblock.
-    let helper = FsStorage::new(dir.path().to_path_buf())?;
-    Storage::<Sendable>::save_sedimentree_id(&helper, id).await?;
+    // Create the tree's commits/ dir on disk for the roadblock.
+    std::fs::create_dir_all(tree_dir(dir.path(), id).join("commits"))?;
 
     let blocked_head = CommitId::new([0x03; 32]);
 
     // Block the commit's id_dir with a regular file
     // (trees/{bucket}/{leaf}/commits/{commit_id_hex}).
-    let commits_dir =
-        find_dir_named(dir.path(), "commits").expect("commits dir must exist after registration");
+    let commits_dir = find_dir_named(dir.path(), "commits").expect("commits dir must exist");
     let mut blocked_hex = String::with_capacity(64);
     for byte in blocked_head.as_bytes() {
         use std::fmt::Write as _;
@@ -906,12 +962,14 @@ async fn failed_batch_does_not_register_tree_id() -> testresult::TestResult {
     )
     .await?;
 
-    let result = Storage::<Sendable>::save_batch(&storage, id, vec![commit], Vec::new()).await;
+    let result =
+        Storage::<Sendable>::save_records(&storage, id, Records::new(vec![commit], Vec::new()))
+            .await;
     assert!(result.is_err(), "batch must fail on the blocked id_dir");
 
     assert!(
         !Storage::<Sendable>::contains_sedimentree_id(&storage, id).await?,
-        "failed batch must not register the tree id"
+        "a failed batch must not make the tree appear"
     );
 
     Ok(())
@@ -936,9 +994,9 @@ async fn empty_blob_roundtrips() -> testresult::TestResult {
     .await?;
     let original_signed = verified.signed().as_bytes().to_vec();
 
-    Storage::<Sendable>::save_loose_commit(&storage, id, verified).await?;
+    save_commit(&storage, id, verified).await?;
 
-    let loaded = Storage::<Sendable>::load_loose_commits(&storage, id).await?;
+    let loaded = load_commits(&storage, id).await?;
     assert_eq!(loaded.len(), 1, "the empty-blob commit must load");
     assert_eq!(loaded[0].signed().as_bytes(), &original_signed[..]);
     assert!(
@@ -954,13 +1012,8 @@ async fn empty_blob_roundtrips() -> testresult::TestResult {
         VerifiedBlobMeta::new(Blob::new(Vec::new())),
     )
     .await?;
-    Storage::<Sendable>::save_loose_commit(&storage, id, again).await?;
-    assert_eq!(
-        Storage::<Sendable>::load_loose_commits(&storage, id)
-            .await?
-            .len(),
-        1
-    );
+    save_commit(&storage, id, again).await?;
+    assert_eq!(load_commits(&storage, id).await?.len(), 1);
 
     Ok(())
 }
@@ -970,7 +1023,7 @@ async fn empty_blob_roundtrips() -> testresult::TestResult {
 ///
 /// ```text
 /// forall specs (deduped by head).
-///   load_loose_commits(save_batch(specs)) ≅ specs
+///   load_all_records(save_records(specs)) ≅ specs
 ///     as multisets of (signed_bytes, blob_bytes)
 /// ```
 ///
@@ -1018,17 +1071,16 @@ fn prop_batch_save_load_roundtrip() {
                 if commits.is_empty() {
                     return;
                 }
-                Storage::<Sendable>::save_batch(&storage, id, commits, Vec::new())
+                Storage::<Sendable>::save_records(&storage, id, Records::new(commits, Vec::new()))
                     .await
-                    .expect("save_batch");
+                    .expect("save_records");
 
-                let loaded: std::collections::BTreeSet<_> =
-                    Storage::<Sendable>::load_loose_commits(&storage, id)
-                        .await
-                        .expect("load")
-                        .iter()
-                        .map(|v| (v.signed().as_bytes().to_vec(), v.blob().contents().clone()))
-                        .collect();
+                let loaded: std::collections::BTreeSet<_> = load_commits(&storage, id)
+                    .await
+                    .expect("load")
+                    .iter()
+                    .map(|v| (v.signed().as_bytes().to_vec(), v.blob().contents().clone()))
+                    .collect();
                 assert_eq!(
                     loaded, expected,
                     "batch save/load must be a multiset roundtrip"
@@ -1055,7 +1107,7 @@ async fn metas_match_full_load() -> testresult::TestResult {
             VerifiedBlobMeta::new(Blob::new(vec![7u8; size])),
         )
         .await?;
-        Storage::<Sendable>::save_loose_commit(&storage, id, verified).await?;
+        save_commit(&storage, id, verified).await?;
     }
 
     let fragment = VerifiedMeta::<Fragment>::seal::<Sendable, _>(
@@ -1069,9 +1121,137 @@ async fn metas_match_full_load() -> testresult::TestResult {
         VerifiedBlobMeta::new(Blob::new(vec![3u8; 2048])),
     )
     .await?;
-    Storage::<Sendable>::save_fragment(&storage, id, fragment).await?;
+    save_fragment(&storage, id, fragment).await?;
 
-    conformance::assert_metas_match_full_load::<Sendable, _>(&storage, id).await;
+    conformance::assert_headers_match_full_load::<Sendable, _>(&storage, id).await;
+
+    Ok(())
+}
+
+async fn seal_commit(
+    signer: &MemorySigner,
+    id: SedimentreeId,
+    head: CommitId,
+    blob: Vec<u8>,
+) -> VerifiedMeta<LooseCommit> {
+    VerifiedMeta::<LooseCommit>::seal::<Sendable, _>(
+        signer,
+        (id, head, BTreeSet::new()),
+        VerifiedBlobMeta::new(Blob::new(blob)),
+    )
+    .await
+    .expect("valid metadata")
+}
+
+async fn seal_fragment(
+    signer: &MemorySigner,
+    id: SedimentreeId,
+    head: CommitId,
+    blob: Vec<u8>,
+) -> VerifiedMeta<Fragment> {
+    VerifiedMeta::<Fragment>::seal::<Sendable, _>(
+        signer,
+        (
+            id,
+            head,
+            BTreeSet::from([CommitId::new([0xEE; 32])]),
+            Vec::new(),
+        ),
+        VerifiedBlobMeta::new(Blob::new(blob)),
+    )
+    .await
+    .expect("valid metadata")
+}
+
+/// By-id load and delete contracts via the shared conformance helper, over a
+/// tree mixing commits, fragments, and an equivocating commit. After
+/// `delete_sedimentree`, a reopen must not rediscover the tree from disk.
+#[tokio::test]
+async fn records_by_id_conformance() -> testresult::TestResult {
+    let dir = tempfile::tempdir()?;
+    let storage = FsStorage::new(dir.path().to_path_buf())?;
+    let signer = test_signer();
+    let id = make_sedimentree_id(0x7B);
+
+    let commits = vec![
+        seal_commit(&signer, id, CommitId::new([0x01; 32]), vec![1; 16]).await,
+        seal_commit(&signer, id, CommitId::new([0x02; 32]), vec![2; 4096]).await,
+        // Equivocation: two payloads for one id.
+        seal_commit(&signer, id, CommitId::new([0x03; 32]), vec![3; 16]).await,
+        seal_commit(&signer, id, CommitId::new([0x03; 32]), vec![4; 16]).await,
+    ];
+    let fragments = vec![
+        seal_fragment(&signer, id, CommitId::new([0x10; 32]), vec![5; 32]).await,
+        seal_fragment(&signer, id, CommitId::new([0x11; 32]), vec![6; 2048]).await,
+    ];
+    Storage::<Sendable>::save_records(&storage, id, Records::new(commits, fragments)).await?;
+
+    conformance::assert_headers_match_full_load::<Sendable, _>(&storage, id).await;
+    conformance::assert_records_by_id::<Sendable, _>(&storage, id, CommitId::new([0xAB; 32])).await;
+
+    drop(storage);
+    let reopened = FsStorage::new(dir.path().to_path_buf())?;
+    assert!(
+        !Storage::<Sendable>::contains_sedimentree_id(&reopened, id).await?,
+        "a deleted sedimentree must not be rediscovered on reopen"
+    );
+
+    Ok(())
+}
+
+/// Under equivocation, `load_records` returns one record for the id, and it is
+/// the same lowest-content-digest representative `load_all_records` picks.
+#[tokio::test]
+async fn load_records_resolves_equivocation_like_full_load() -> testresult::TestResult {
+    let dir = tempfile::tempdir()?;
+    let storage = FsStorage::new(dir.path().to_path_buf())?;
+    let signer = test_signer();
+    let id = make_sedimentree_id(0x7D);
+    let head = CommitId::new([0x31; 32]);
+
+    let equivocating = vec![
+        seal_commit(&signer, id, head, vec![0xAA; 16]).await,
+        seal_commit(&signer, id, head, vec![0xBB; 16]).await,
+    ];
+    Storage::<Sendable>::save_records(&storage, id, Records::new(equivocating, Vec::new())).await?;
+
+    let by_id = Storage::<Sendable>::load_records(&storage, id, Set::from([head]), Set::new())
+        .await?
+        .into_parts()
+        .0;
+    let full = load_commits(&storage, id).await?;
+    assert_eq!(by_id.len(), 1, "one representative per equivocating id");
+    assert_eq!(full.len(), 1, "one representative per equivocating id");
+    assert_eq!(
+        by_id[0].signed().as_bytes(),
+        full[0].signed().as_bytes(),
+        "load_records and load_all_records must pick the same representative"
+    );
+
+    Ok(())
+}
+
+/// The `Local` impl delegates to the `Sendable` one: a save through `Local`
+/// registers the tree and its records load back through `Local`.
+#[tokio::test]
+async fn local_impl_roundtrips() -> testresult::TestResult {
+    use future_form::Local;
+
+    let dir = tempfile::tempdir()?;
+    let storage = FsStorage::new(dir.path().to_path_buf())?;
+    let signer = test_signer();
+    let id = make_sedimentree_id(0x7F);
+    let head = CommitId::new([0x41; 32]);
+
+    conformance::assert_save_creates_tree::<Local, _>(
+        &storage,
+        id,
+        vec![seal_commit(&signer, id, head, vec![9; 8]).await],
+        Vec::new(),
+    )
+    .await;
+    conformance::assert_headers_match_full_load::<Local, _>(&storage, id).await;
+    conformance::assert_records_by_id::<Local, _>(&storage, id, CommitId::new([0xCD; 32])).await;
 
     Ok(())
 }
@@ -1103,11 +1283,11 @@ async fn a_deleted_tree_stays_deleted_after_reopen() -> testresult::TestResult {
     let id = make_sedimentree_id(0x7A);
     {
         let storage = FsStorage::new(dir.path().to_path_buf())?;
-        Storage::<Sendable>::save_loose_commit(&storage, id, commit(id, 1).await?).await?;
-        Storage::<Sendable>::delete_sedimentree_id(&storage, id).await?;
+        save_commit(&storage, id, commit(id, 1).await?).await?;
+        Storage::<Sendable>::delete_sedimentree(&storage, id).await?;
         assert!(!Storage::<Sendable>::contains_sedimentree_id(&storage, id).await?);
         // Deleting what's already gone is a no-op.
-        Storage::<Sendable>::delete_sedimentree_id(&storage, id).await?;
+        Storage::<Sendable>::delete_sedimentree(&storage, id).await?;
     }
 
     let reopened = FsStorage::new(dir.path().to_path_buf())?;
@@ -1117,7 +1297,7 @@ async fn a_deleted_tree_stays_deleted_after_reopen() -> testresult::TestResult {
             .contains(&id)
     );
     assert!(
-        Storage::<Sendable>::load_loose_commits(&reopened, id)
+        Storage::<Sendable>::load_all_records(&reopened, id)
             .await?
             .is_empty()
     );
@@ -1136,7 +1316,7 @@ async fn an_interrupted_delete_is_finished_on_open() -> testresult::TestResult {
     let id = make_sedimentree_id(0x7B);
     {
         let storage = FsStorage::new(dir.path().to_path_buf())?;
-        Storage::<Sendable>::save_loose_commit(&storage, id, commit(id, 2).await?).await?;
+        save_commit(&storage, id, commit(id, 2).await?).await?;
     }
     std::fs::rename(
         tree_dir(dir.path(), id),

@@ -15,7 +15,7 @@ use subduction_core::{
     effects::config::Config,
     handler::sync::SyncHandler,
     policy::open::OpenPolicy,
-    storage::{memory::MemoryStorage, traits::Storage},
+    storage::memory::MemoryStorage,
     subduction::{
         Subduction,
         batch::{AddOptions, WriteSync},
@@ -154,9 +154,7 @@ async fn first_available_peer_finishes_before_wedged_peer_and_keeps_streaming() 
 async fn empty_successful_round_marks_peer_as_synced_but_does_not_supply_a_document() {
     let id = SedimentreeId::new([31; 32]);
     let storage = MemoryStorage::new();
-    Storage::<Sendable>::save_batch(&storage, id, vec![], vec![])
-        .await
-        .expect("register empty tree");
+    // B holds nothing for `id`: its round is empty but successful.
     let a = node(6, MemoryStorage::new());
     let b = node(7, storage);
     connect(&a, &b).await;
@@ -851,9 +849,6 @@ async fn collecting_unknown_tree_uses_supplier_readiness_and_establishes_no_subs
     let a = node(60, MemoryStorage::new());
     let empty_store = MemoryStorage::new();
     let id = SedimentreeId::new([50; 32]);
-    Storage::<Sendable>::save_batch(&empty_store, id, vec![], vec![])
-        .await
-        .expect("empty candidate");
     let empty = node(61, empty_store);
     let supplier = node(62, MemoryStorage::new());
     let wedged = node(63, MemoryStorage::new());

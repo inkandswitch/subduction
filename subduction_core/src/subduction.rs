@@ -1033,11 +1033,11 @@ where
             .local_fetcher(id)
             .read_records_immediately()
             .await?;
-        let blobs = records
-            .commits
+        let (commits, fragments) = records.into_parts();
+        let blobs = commits
             .into_iter()
             .map(|v| v.into_parts().1)
-            .chain(records.fragments.into_iter().map(|v| v.into_parts().1));
+            .chain(fragments.into_iter().map(|v| v.into_parts().1));
         Ok(NonEmpty::from_vec(blobs.collect()))
     }
 
@@ -1094,11 +1094,11 @@ where
         &self,
         id: SedimentreeId,
     ) -> Result<(), IoError<Async, E::Storage, Conn, Hdl::Message>> {
-        // Delete independently of residency. Invalidation and registration
-        // removal belong to the owned mutation, not its cancellable waiter.
+        // Delete independently of residency. Invalidation belongs to the owned
+        // mutation, not its cancellable waiter.
         self.storage
             .local_destroyer(id)
-            .delete_tree()
+            .delete_sedimentree()
             .await
             .map_err(IoError::from)?;
 
@@ -1206,7 +1206,7 @@ where
         });
         self.storage
             .local_putter(id)
-            .save_batch(commits, fragments)
+            .save_records(commits, fragments)
             .await?;
         self.minimize_tree(id).await;
         // Read the heads and stamp the counters before returning, so a later
@@ -2015,34 +2015,28 @@ where
 
         // Load commits and fragments from storage (compound with blobs), build wire messages
         let (commit_messages, fragment_messages) = {
-            // With compound storage, load_loose_commits returns VerifiedMeta which contains both signed data and blob
-            let commit_by_id: Map<CommitId, VerifiedMeta<LooseCommit>> =
-                if requested_commit_ids.is_empty() {
-                    Map::default()
-                } else {
-                    let mut map = Map::new();
-                    for vm in fetcher
-                        .load_loose_commits()
-                        .await
-                        .map_err(IoError::Storage)?
-                    {
-                        map.entry(vm.payload().head()).or_insert(vm);
-                    }
-                    map
-                };
-
-            let fragment_by_id: Map<CommitId, VerifiedMeta<Fragment>> =
-                if requested_fragment_ids.is_empty() {
-                    Map::default()
+            // Records carry both the signed payload and the blob.
+            let (loaded_commits, loaded_fragments) =
+                if requested_commit_ids.is_empty() && requested_fragment_ids.is_empty() {
+                    (Vec::new(), Vec::new())
                 } else {
                     fetcher
-                        .load_fragments()
+                        .load_records(
+                            requested_commit_ids.iter().copied().collect(),
+                            requested_fragment_ids.iter().copied().collect(),
+                        )
                         .await
                         .map_err(IoError::Storage)?
-                        .into_iter()
-                        .map(|vm| (vm.payload().head(), vm))
-                        .collect()
+                        .into_parts()
                 };
+            let mut commit_by_id: Map<CommitId, VerifiedMeta<LooseCommit>> = Map::new();
+            for vm in loaded_commits {
+                commit_by_id.entry(vm.payload().head()).or_insert(vm);
+            }
+            let mut fragment_by_id: Map<CommitId, VerifiedMeta<Fragment>> = Map::new();
+            for vm in loaded_fragments {
+                fragment_by_id.entry(vm.payload().head()).or_insert(vm);
+            }
 
             let mut commit_msgs = Vec::new();
             for commit_id in &requested_commit_ids {
@@ -2269,7 +2263,7 @@ where
     }
 
     /// Whether anything is held for `fetcher`'s sedimentree, resident or
-    /// durable. An explicitly registered empty tree counts as held.
+    /// durable: a resident tree, or at least one stored record.
     ///
     /// Deliberately cheap: neither clones nor minimizes a resident tree, nor
     /// hydrates a cold one. A storage error is treated as "held" so that a
@@ -3641,18 +3635,9 @@ mod tests {
 
         // Reconstruct purely from storage, exactly as hydration does.
         let access = storage.local_fetcher(id);
-        let loaded_commits: Vec<LooseCommit> = access
-            .load_loose_commits()
-            .await?
-            .into_iter()
-            .map(|vm| vm.payload().clone())
-            .collect();
-        let loaded_fragments: Vec<Fragment> = access
-            .load_fragments()
-            .await?
-            .into_iter()
-            .map(|vm| vm.payload().clone())
-            .collect();
+        let (loaded_commits, loaded_fragments): (Vec<LooseCommit>, Vec<Fragment>) =
+            crate::storage::traits::RecordHeaders::from(access.read_records_immediately().await?)
+                .into_parts();
 
         assert!(
             !loaded_commits.is_empty() || !loaded_fragments.is_empty(),
