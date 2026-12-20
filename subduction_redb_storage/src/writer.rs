@@ -28,7 +28,7 @@ mod ack;
 
 use std::sync::{Arc, Weak};
 
-use redb::Database;
+use redb::{Database, ReadableTable};
 use sedimentree_core::id::SedimentreeId;
 use tokio::sync::{mpsc, oneshot};
 
@@ -91,9 +91,9 @@ async fn run(mut rx: mpsc::Receiver<WriteJob>, db: Weak<Database>, inline_thresh
                 None => return,
             },
         };
-        let (jobs, records) = fill_drain(first, &mut rx, &mut carried);
+        let jobs = fill_drain(first, &mut rx, &mut carried);
         #[cfg(feature = "metrics")]
-        subduction_core::metrics::redb_drain(records);
+        subduction_core::metrics::redb_drain(jobs.iter().map(WriteJob::records).sum());
 
         // Upgrade only for the write: a live caller awaiting its ack keeps the
         // storage (hence the database) alive, so this succeeds whenever there's
@@ -133,12 +133,12 @@ async fn run(mut rx: mpsc::Receiver<WriteJob>, db: Weak<Database>, inline_thresh
 /// Coalesce `first` with whatever is already queued, up to
 /// [`WRITER_DRAIN_RECORDS`] records. A call that would overflow the budget is
 /// left in `carried` to open the next drain; `first` is always taken, so a
-/// single larger call drains alone. Returns the drain and its record count.
+/// single larger call drains alone.
 fn fill_drain(
     first: WriteJob,
     rx: &mut mpsc::Receiver<WriteJob>,
     carried: &mut Option<WriteJob>,
-) -> (Vec<WriteJob>, usize) {
+) -> Vec<WriteJob> {
     let mut records = first.records();
     let mut jobs = vec![first];
     while records < WRITER_DRAIN_RECORDS {
@@ -150,7 +150,7 @@ fn fill_drain(
         records += job.records();
         jobs.push(job);
     }
-    (jobs, records)
+    jobs
 }
 
 /// Write a whole drain in one transaction, returning each waiter's channel
@@ -198,7 +198,10 @@ fn flush(
         let mut commit_first = txn.open_table(COMMIT_FIRST)?;
         let mut fragment_first = txn.open_table(FRAGMENT_FIRST)?;
         for job in jobs {
-            trees.insert(job.tree.as_bytes(), ())?;
+            // A redundant insert would still rewrite the index's leaf page.
+            if trees.get(job.tree.as_bytes())?.is_none() {
+                trees.insert(job.tree.as_bytes(), ())?;
+            }
             for insert in &job.commits {
                 insert_compound(&mut commits, &mut commit_first, insert, inline_threshold)?;
             }
@@ -245,10 +248,8 @@ mod tests {
         let mut carried = None;
         let mut out = Vec::new();
         while let Some(first) = carried.take().or_else(|| rx.try_recv().ok()) {
-            let (jobs, records) = fill_drain(first, &mut rx, &mut carried);
-            let sizes: Vec<usize> = jobs.iter().map(WriteJob::records).collect();
-            assert_eq!(records, sizes.iter().sum::<usize>());
-            out.push(sizes);
+            let jobs = fill_drain(first, &mut rx, &mut carried);
+            out.push(jobs.iter().map(WriteJob::records).collect());
         }
         Ok(out)
     }
