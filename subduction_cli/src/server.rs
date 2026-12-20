@@ -1417,7 +1417,7 @@ async fn handle_websocket<H: CliWireHandler>(
     server_peer_id: PeerId,
     discovery_audience: Option<Audience>,
 ) {
-    let mut ws_config = WebSocketConfig::default();
+    let mut ws_config = WebSocketConfig::default().read_buffer_size(16 * 1024);
     ws_config.max_message_size = Some(max_message_size);
     ws_config.max_frame_size = Some(max_frame_size);
 
