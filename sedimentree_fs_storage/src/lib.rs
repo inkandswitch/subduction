@@ -1009,7 +1009,7 @@ impl FsStorage {
         verified: &VerifiedMeta<LooseCommit>,
     ) -> Result<PendingWrite, FsStorageError> {
         let commit_id = verified.payload().head();
-        let digest = Digest::hash(verified.payload());
+        let digest = verified.digest();
         let signed_data = verified.signed().as_bytes().to_vec();
         let min_size =
             <LooseCommit as sedimentree_core::codec::decode::DecodeFields>::MIN_SIGNED_SIZE;
@@ -1043,7 +1043,7 @@ impl FsStorage {
         verified: &VerifiedMeta<Fragment>,
     ) -> Result<PendingWrite, FsStorageError> {
         let fragment_head = verified.payload().head();
-        let digest = Digest::hash(verified.payload());
+        let digest = verified.digest();
         let signed_data = verified.signed().as_bytes().to_vec();
         let min_size = <Fragment as sedimentree_core::codec::decode::DecodeFields>::MIN_SIGNED_SIZE;
         if signed_data.len() < min_size {

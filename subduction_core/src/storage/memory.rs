@@ -217,7 +217,7 @@ impl<Async: FutureForm> Storage<Async> for MemoryStorage {
     ) -> Async::Future<'_, Result<(), Self::Error>> {
         Async::from_future(async move {
             let commit_id = verified.payload().head();
-            let digest = Digest::hash(verified.payload());
+            let digest = verified.digest();
             tracing::trace!(?sedimentree_id, ?digest, "MemoryStorage::save_loose_commit");
 
             // Contract: persisting an item registers its sedimentree id.
@@ -373,7 +373,7 @@ impl<Async: FutureForm> Storage<Async> for MemoryStorage {
     ) -> Async::Future<'_, Result<(), Self::Error>> {
         Async::from_future(async move {
             let fragment_head = verified.payload().head();
-            let digest = Digest::hash(verified.payload());
+            let digest = verified.digest();
             tracing::trace!(?sedimentree_id, ?digest, "MemoryStorage::save_fragment");
 
             // Contract: persisting an item registers its sedimentree id.
@@ -539,7 +539,7 @@ impl<Async: FutureForm> Storage<Async> for MemoryStorage {
                 let entry = shard.entry(sedimentree_id).or_default();
                 for verified in commits {
                     let commit_id = verified.payload().head();
-                    let digest = Digest::hash(verified.payload());
+                    let digest = verified.digest();
                     let (signed, _payload, blob) = verified.into_full_parts();
                     entry.entry(digest).or_insert((commit_id, signed, blob));
                 }
@@ -550,7 +550,7 @@ impl<Async: FutureForm> Storage<Async> for MemoryStorage {
                 let entry = shard.entry(sedimentree_id).or_default();
                 for verified in fragments {
                     let fragment_head = verified.payload().head();
-                    let digest = Digest::hash(verified.payload());
+                    let digest = verified.digest();
                     let (signed, _payload, blob) = verified.into_full_parts();
                     entry.entry(digest).or_insert((fragment_head, signed, blob));
                 }

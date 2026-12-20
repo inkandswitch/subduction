@@ -10,8 +10,7 @@ use std::path::Path;
 
 use redb::ReadableTable;
 use sedimentree_core::{
-    blob::has_meta::HasBlobMeta, crypto::digest::Digest, fragment::Fragment, id::SedimentreeId,
-    loose_commit::LooseCommit,
+    blob::has_meta::HasBlobMeta, fragment::Fragment, id::SedimentreeId, loose_commit::LooseCommit,
 };
 use subduction_crypto::verified_meta::VerifiedMeta;
 
@@ -37,8 +36,8 @@ pub(crate) fn pending_commit(
     tree: SedimentreeId,
     verified: VerifiedMeta<LooseCommit>,
 ) -> PendingInsert {
+    let digest = verified.digest();
     let (signed, payload, blob) = verified.into_full_parts();
-    let digest = Digest::hash(&payload);
     PendingInsert {
         key: key96(tree, payload.head(), digest.as_bytes()),
         meta: signed.as_bytes().to_vec(),
@@ -53,8 +52,8 @@ pub(crate) fn pending_fragment(
     tree: SedimentreeId,
     verified: VerifiedMeta<Fragment>,
 ) -> PendingInsert {
+    let digest = verified.digest();
     let (signed, payload, blob) = verified.into_full_parts();
-    let digest = Digest::hash(&payload);
     PendingInsert {
         key: key96(tree, payload.head(), digest.as_bytes()),
         meta: signed.as_bytes().to_vec(),

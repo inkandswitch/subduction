@@ -275,7 +275,7 @@ where
         {
             full_commits
                 .entry(vm.payload().head())
-                .or_insert_with(|| Digest::hash(vm.payload()));
+                .or_insert_with(|| vm.digest());
         }
         let mut meta_commits: BTreeMap<CommitId, Digest<LooseCommit>> = BTreeMap::new();
         for payload in storage
@@ -299,7 +299,7 @@ where
         {
             full_fragments
                 .entry(vm.payload().head())
-                .or_insert_with(|| Digest::hash(vm.payload()));
+                .or_insert_with(|| vm.digest());
         }
         let mut meta_fragments: BTreeMap<CommitId, Digest<Fragment>> = BTreeMap::new();
         for payload in storage

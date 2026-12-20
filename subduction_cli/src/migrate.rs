@@ -377,7 +377,7 @@ mod tests {
             .await
             .wrap_err("load commits")?
             .iter()
-            .map(|vm| Digest::hash(vm.payload()))
+            .map(VerifiedMeta::digest)
             .collect())
     }
 
@@ -390,7 +390,7 @@ mod tests {
             .await
             .wrap_err("load fragments")?
             .iter()
-            .map(|vm| Digest::hash(vm.payload()))
+            .map(VerifiedMeta::digest)
             .collect())
     }
 
