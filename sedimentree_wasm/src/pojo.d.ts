@@ -41,43 +41,48 @@ export interface BuiltBatchInput {
     readonly fragments?: readonly BuiltFragmentInput[];
 }
 export interface SedimentreeData { commits: CommitMetadata[]; fragments: FragmentMetadata[] }
-/** A stored commit or fragment: its signed envelope and its blob. */
+/** A stored commit or fragment, as loaded: its signed envelope and its blob. */
 export interface StoredRecord { signed: Uint8Array; blob: Uint8Array }
-export interface StoredRecords { commits: StoredRecord[]; fragments: StoredRecord[] }
-/** A record to save. `head` is the commit ID (or the fragment's head). */
-export interface RecordInput { head: CommitId; signed: Uint8Array; blob: Uint8Array }
+export interface LoadedRecords { commits: StoredRecord[]; fragments: StoredRecord[] }
+/** One record to store. `head` is the commit ID (or the fragment's head).
+ * `digest` is canonical, computed by Subduction: key records by
+ * `[tree, head, digest]`, and never compute your own. */
+export interface RecordInput { head: CommitId; digest: Digest; signed: Uint8Array; blob: Uint8Array }
+export interface RecordInputs { commits: RecordInput[]; fragments: RecordInput[] }
+/** Heads to load: commit IDs, and fragment heads. */
+export interface RecordIds { commits: CommitId[]; fragments: CommitId[] }
 /** Signed envelopes only, without blobs. */
-export interface StoredSigned { commits: Uint8Array[]; fragments: Uint8Array[] }
+export interface RecordMetas { commits: Uint8Array[]; fragments: Uint8Array[] }
 /** Trusted, record-level persistence of locally signed or previously verified
- * envelopes. Reloads check encoding and blob agreement, not signatures again.
- * Never use these callbacks to admit unverified externally supplied records.
+ * envelopes, with the same contract as the Rust `Storage` trait. Reloads
+ * check encoding and blob agreement, not signatures again. Never use these
+ * callbacks to admit unverified externally supplied records.
  *
- * A record is a commit or fragment with its blob, keyed within a sedimentree by
- * its head. Each record and its blob are stored together or not at all.
- * Saving a record that is already stored is a no-op. */
+ * A record is a commit or fragment with its blob. Each record and its blob
+ * are stored together or not at all, and saving a record already stored is a
+ * no-op. A head can have several records (different blobs, say, one of them
+ * bad): keep every distinct one, by digest, up to 4 per head, drop any
+ * beyond that, and remember which was stored first. Every load returns
+ * exactly one record per head: the first one stored. */
 export interface SedimentreeStorage {
-    /** Save records and return how many were given (commits + fragments).
-     *
-     * A sedimentree exists exactly when it has a record; Subduction never
-     * calls this with both lists empty.
+    /** Save records. A sedimentree exists exactly when it has a record;
+     * Subduction never calls this with both lists empty.
      *
      * Ordering: once this resolves, no later save (to any sedimentree) is ever
      * persisted without these records. A crash may lose recent saves, never an
      * earlier save while it keeps a later one. One IndexedDB readwrite
      * transaction per call satisfies this, because transactions on the same
      * stores commit in order. Browsers do not promise fsync on resolve. */
-    saveRecords(id: SedimentreeId, commits: RecordInput[], fragments: RecordInput[]): Promise<void>;
-    /** Load the requested commits and fragments by head. Omit missing heads. */
-    loadRecords(id: SedimentreeId, commits: CommitId[], fragments: CommitId[]): Promise<StoredRecords>;
-    /** Load every record in a sedimentree. If several payloads share one head,
-     * return at least one of them. */
-    loadAllRecords(id: SedimentreeId): Promise<StoredRecords>;
-    /** The signed envelopes of every record, without blobs: the hydration
-     * read. It must describe the same records as `loadAllRecords`, with the
-     * same representatives for duplicate heads. Stores that keep blobs apart
-     * from envelopes should not read the blobs here; stores that keep them
-     * together can read the same rows and drop the blobs. */
-    loadAllSigned(id: SedimentreeId): Promise<StoredSigned>;
+    saveRecords(id: SedimentreeId, records: RecordInputs): Promise<void>;
+    /** For each requested head found, the first record stored. Omit missing heads. */
+    loadRecords(id: SedimentreeId, ids: RecordIds): Promise<LoadedRecords>;
+    /** Every head in the tree, each with its first record stored. */
+    loadAllRecords(id: SedimentreeId): Promise<LoadedRecords>;
+    /** Optional: the signed envelopes, without blobs, of exactly the records
+     * `loadAllRecords` returns. Hydration reads through it, so a store that
+     * keeps blobs apart from envelopes should implement it and not read the
+     * blobs. When absent, Subduction uses `loadAllRecords`. */
+    loadAllRecordMetas?(id: SedimentreeId): Promise<RecordMetas>;
     /** Delete every record in a sedimentree. Deleting a missing one is a no-op. */
     deleteSedimentree(id: SedimentreeId): Promise<void>;
     /** Every sedimentree with at least one record. */

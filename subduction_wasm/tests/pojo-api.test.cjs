@@ -48,12 +48,15 @@ test('only Subduction is exported as a library class', () => {
 test('raw mixed batches, signed storage records and streams are recursively plain', async t => {
     const storage = createMemoryStorage();
     const save = storage.saveRecords;
-    storage.saveRecords = async (tree, commits, fragments) => {
-        assert.equal(tree, id(171)); plain(commits); plain(fragments);
+    storage.saveRecords = async (tree, records) => {
+        assert.equal(tree, id(171)); plain(records);
+        const { commits, fragments } = records;
         assert.equal(commits[0].head, id(2));
+        assert.match(commits[0].digest, /^[0-9a-f]{64}$/);
+        assert.notEqual(commits[0].digest, commits[0].head);
         assert.ok(commits[0].signed instanceof Uint8Array);
         assert.ok(fragments[0].signed instanceof Uint8Array);
-        return save(tree, commits, fragments);
+        return save(tree, records);
     };
     const n = node(t, { storage });
     await n.add(id(171).toUpperCase(), {
@@ -66,7 +69,7 @@ test('raw mixed batches, signed storage records and streams are recursively plai
     assert.equal(commits[0].head, id(2));
     assert.equal(commits[0].blobMeta.sizeBytes, 2n);
     assert.deepEqual(fragments[0].checkpoints, ['ab'.repeat(12)]);
-    const { commits: [stored] } = await storage.loadRecords(id(171), [id(2)], []);
+    const { commits: [stored] } = await storage.loadRecords(id(171), { commits: [id(2)], fragments: [] });
     plain(stored);
     assert.ok(stored.signed instanceof Uint8Array);
     const reloaded = node(t, { storage });
@@ -146,14 +149,14 @@ test('callback storage failures retain their cause and corrupt blobs are rejecte
     const storage = createMemoryStorage();
     const n = node(t, { storage });
     await n.add(id(1), { commits: [input()] });
-    const { commits: [stored] } = await storage.loadRecords(id(1), [id(2)], []);
+    const { commits: [stored] } = await storage.loadRecords(id(1), { commits: [id(2)], fragments: [] });
     const cause = new Error('backend failure');
-    const loadAllSigned = storage.loadAllSigned;
-    storage.loadAllSigned = () => { throw cause; };
+    const loadAllRecordMetas = storage.loadAllRecordMetas;
+    storage.loadAllRecordMetas = () => { throw cause; };
     // A fresh node has no resident metadata and must hydrate through the callback.
     const other = node(t, { storage });
     await assert.rejects(other.getHeads(id(1)), error => error.name === 'SedimentreeStorageError' && error.cause === cause);
-    storage.loadAllSigned = loadAllSigned;
+    storage.loadAllRecordMetas = loadAllRecordMetas;
     // Blob reads go through `loadAllRecords`, which checks each blob against its metadata.
     storage.loadAllRecords = async () => ({ commits: [{ signed: stored.signed, blob: Uint8Array.of(99) }], fragments: [] });
     const third = node(t, { storage });
@@ -405,7 +408,7 @@ test('abort and close preserve lifecycle behavior', async t => {
     assert.throws(() => n.loadAndWatch(id(1)), e => e.name === 'SubductionClosedError');
 });
 
-test('IndexedDB preserves the version-1 record layout and reopens without wrappers', async t => {
+test('IndexedDB keys records by tree, head and digest, and reopens without wrappers', async t => {
     const name = `pojo-${Date.now()}-${Math.random()}`;
     const storage = await createIndexedDbStorage(indexedDB, name);
     t.after(() => storage.close());
@@ -418,12 +421,14 @@ test('IndexedDB preserves the version-1 record layout and reopens without wrappe
     const other = node(t, { storage: reopened });
     assert.deepEqual(await other.getHeads(id(1)), [id(2), id(3)]);
     assert.equal((await other.getCommits(id(1)))[0].head, id(2));
-    const open = indexedDB.open(name, 1);
+    const open = indexedDB.open(name, 2);
     const db = await new Promise((resolve, reject) => { open.onsuccess = () => resolve(open.result); open.onerror = () => reject(open.error); });
     try {
-        const req = db.transaction('commits').objectStore('commits').get([id(1), id(2)]);
-        const persisted = await new Promise((resolve, reject) => { req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
-        assert.equal(persisted.sedimentree_id, id(1)); assert.equal(persisted.digest, id(2));
+        const req = db.transaction('commits').objectStore('commits').index('by_head').getAll([id(1), id(2)]);
+        const [persisted, ...rest] = await new Promise((resolve, reject) => { req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
+        assert.equal(rest.length, 0);
+        assert.equal(persisted.sedimentree_id, id(1)); assert.equal(persisted.head, id(2));
+        assert.match(persisted.digest, /^[0-9a-f]{64}$/); assert.equal(persisted.order, 0);
         assert.ok(persisted.signed instanceof Uint8Array); assert.ok(persisted.blob instanceof Uint8Array);
     } finally { db.close(); }
 });
@@ -449,20 +454,20 @@ test('JS storage copies foreign-realm views and distinguishes shared from detach
         const foreign = vm.runInNewContext('Uint8Array.of(7, 8, 9).subarray(1)');
         // User-defined accessors must not hide a view's actual buffer or offset.
         Object.defineProperty(foreign, 'buffer', { get() { throw new Error('not intrinsic'); } });
-        await storage.saveRecords(id(1), [{ head: id(2), signed: foreign, blob: foreign }], []);
+        await storage.saveRecords(id(1), { commits: [{ head: id(2), digest: id(12), signed: foreign, blob: foreign }], fragments: [] });
         foreign.fill(0);
-        const { commits: [saved] } = await storage.loadRecords(id(1), [id(2)], []);
+        const { commits: [saved] } = await storage.loadRecords(id(1), { commits: [id(2)], fragments: [] });
         assert.deepEqual([...saved.signed], [8, 9]);
         assert.deepEqual([...saved.blob], [8, 9]);
         const shared = vm.runInNewContext('new Uint8Array(new SharedArrayBuffer(2))');
-        const good = { head: id(4), signed: Uint8Array.of(1), blob: Uint8Array.of(1) };
+        const good = { head: id(4), digest: id(14), signed: Uint8Array.of(1), blob: Uint8Array.of(1) };
         // A bad record fails the whole call before anything, including the id, is written.
-        await assert.rejects(storage.saveRecords(id(5), [good, { head: id(3), signed: shared, blob: shared }], []), /shared-memory/);
+        await assert.rejects(storage.saveRecords(id(5), { commits: [good, { head: id(3), digest: id(13), signed: shared, blob: shared }], fragments: [] }), /shared-memory/);
         const detached = Uint8Array.of(1);
         structuredClone(detached.buffer, { transfer: [detached.buffer] });
-        await assert.rejects(storage.saveRecords(id(5), [], [good, { head: id(3), signed: detached, blob: detached }]), e =>
+        await assert.rejects(storage.saveRecords(id(5), { commits: [], fragments: [good, { head: id(3), digest: id(13), signed: detached, blob: detached }] }), e =>
             e instanceof TypeError && !e.message.includes('shared-memory'));
-        assert.deepEqual(await storage.loadRecords(id(5), [id(3), id(4)], [id(3), id(4)]), { commits: [], fragments: [] });
+        assert.deepEqual(await storage.loadRecords(id(5), { commits: [id(3), id(4)], fragments: [id(3), id(4)] }), { commits: [], fragments: [] });
         assert.equal(await storage.containsSedimentreeId(id(5)), false);
     }
 });
@@ -859,14 +864,14 @@ test('a signal that is not an AbortSignal is a TypeError naming it', t => {
 test('built-in storages hold a tree exactly while it has records', async t => {
     const db = await createIndexedDbStorage(indexedDB, `records-${Date.now()}`);
     t.after(() => db.close());
-    const rec = (n, blob = n) => ({ head: id(n), signed: Uint8Array.of(n), blob: Uint8Array.of(blob) });
+    const rec = (n, blob = n) => ({ head: id(n), digest: id(100 + n), signed: Uint8Array.of(n), blob: Uint8Array.of(blob) });
     const out = r => ({ signed: r.signed, blob: r.blob });
     const sorted = list => [...list].sort((a, b) => a.signed[0] - b.signed[0]);
     for (const storage of [createMemoryStorage(), db]) {
         assert.equal(await storage.containsSedimentreeId(id(2)), false);
 
-        await storage.saveRecords(id(2).toUpperCase(), [rec(3), rec(4)], [rec(5)]);
-        await storage.saveRecords(id(2), [rec(3)], []); // idempotent
+        await storage.saveRecords(id(2).toUpperCase(), { commits: [rec(3), rec(4)], fragments: [rec(5)] });
+        await storage.saveRecords(id(2), { commits: [rec(3)], fragments: [] }); // idempotent
         assert.equal(await storage.containsSedimentreeId(id(2)), true);
         assert.deepEqual(await storage.loadAllSedimentreeIds(), [id(2)]);
         const all = await storage.loadAllRecords(id(2));
@@ -874,7 +879,7 @@ test('built-in storages hold a tree exactly while it has records', async t => {
         assert.deepEqual(sorted(all.commits), [out(rec(3)), out(rec(4))]);
         assert.deepEqual(all.fragments, [out(rec(5))]);
         // Commits and fragments are separate namespaces; missing heads are omitted.
-        assert.deepEqual(await storage.loadRecords(id(2), [id(4), id(5), id(9)], [id(3), id(5)]),
+        assert.deepEqual(await storage.loadRecords(id(2), { commits: [id(4), id(5), id(9)], fragments: [id(3), id(5)] }),
             { commits: [out(rec(4))], fragments: [out(rec(5))] });
 
         await storage.deleteSedimentree(id(2));
@@ -882,18 +887,91 @@ test('built-in storages hold a tree exactly while it has records', async t => {
         assert.equal(await storage.containsSedimentreeId(id(2)), false);
         assert.deepEqual(await storage.loadAllSedimentreeIds(), []);
         await storage.deleteSedimentree(id(2)); // deleting a missing tree is a no-op
-        await assert.rejects(storage.loadRecords(id(1), id(2), []), /expected an array/);
+        await assert.rejects(storage.loadRecords(id(1), { commits: id(2), fragments: [] }), /expected an array/);
+        await assert.rejects(storage.loadRecords(id(1), [id(2)]), /expected an array/);
     }
 });
 
-test('loadAllSigned hydrates headers without blobs', async t => {
+test('built-in storages serve the first payload stored per head and keep at most four', async t => {
+    const db = await createIndexedDbStorage(indexedDB, `first-${Date.now()}`);
+    t.after(() => db.close());
+    // Several payloads for head 3: digests 0x10.. and signed bytes n.
+    const rec = n => ({ head: id(3), digest: id(16 + n), signed: Uint8Array.of(n), blob: Uint8Array.of(n) });
+    const out = n => ({ signed: Uint8Array.of(n), blob: Uint8Array.of(n) });
+    for (const storage of [createMemoryStorage(), db]) {
+        // A payload that sorts last is stored first, so "first" can't be "lowest".
+        await storage.saveRecords(id(2), { commits: [rec(5)], fragments: [rec(5)] });
+        for (const n of [1, 2, 3]) await storage.saveRecords(id(2), { commits: [rec(n)], fragments: [] });
+        // The head is now full: a fifth payload is dropped without an error.
+        await storage.saveRecords(id(2), { commits: [rec(4), rec(1)], fragments: [rec(4), rec(1)] });
+        const one = { commits: [out(5)], fragments: [out(5)] };
+        assert.deepEqual(await storage.loadRecords(id(2), { commits: [id(3)], fragments: [id(3)] }), one);
+        assert.deepEqual(await storage.loadAllRecords(id(2)), one);
+        assert.deepEqual(await storage.loadAllRecordMetas(id(2)), { commits: [Uint8Array.of(5)], fragments: [Uint8Array.of(5)] });
+        await storage.deleteSedimentree(id(2));
+        assert.equal(await storage.containsSedimentreeId(id(2)), false);
+    }
+});
+
+test('IndexedDB storage upgrades a version-1 database in place', async t => {
+    const signed = async () => {
+        const storage = createMemoryStorage();
+        await node(t, { storage }).add(id(1), {
+            commits: [input(2)],
+            fragments: [{ head: id(3), boundary: [id(2)], checkpoints: [], blob: Uint8Array.of(4) }],
+        });
+        return storage.loadRecords(id(1), { commits: [id(2)], fragments: [id(3)] });
+    };
+    // Version 1 keyed one record per head by `[tree, head]`, in a field named `digest`.
+    const writeVersion1 = (name, commit, fragment) => new Promise((resolve, reject) => {
+        const opening = indexedDB.open(name, 1);
+        opening.onupgradeneeded = () => {
+            const v1 = opening.result;
+            v1.createObjectStore('sedimentree_ids').put(1, id(1));
+            for (const [store, head, record] of [['commits', id(2), commit], ['fragments', id(3), fragment]]) {
+                const os = v1.createObjectStore(store, { keyPath: ['sedimentree_id', 'digest'] });
+                os.createIndex('by_sedimentree_id', 'sedimentree_id');
+                os.put({ sedimentree_id: id(1), digest: head, ...record });
+            }
+        };
+        opening.onsuccess = () => { opening.result.close(); resolve(); };
+        opening.onerror = () => reject(opening.error);
+    });
+
+    const { commits: [commit], fragments: [fragment] } = await signed();
+    const name = `upgrade-${Date.now()}`;
+    await writeVersion1(name, commit, fragment);
+    const db = await createIndexedDbStorage(indexedDB, name);
+    t.after(() => db.close());
+    assert.deepEqual(await db.loadAllRecords(id(1)), { commits: [commit], fragments: [fragment] });
+    assert.deepEqual(await db.loadAllSedimentreeIds(), [id(1)]);
+    const reader = node(t, { storage: db });
+    assert.deepEqual((await reader.getCommits(id(1))).map(c => c.head), [id(2)]);
+    // The upgraded row is keyed by its canonical digest, so re-saving it is a no-op.
+    const writer = node(t, { storage: db });
+    await writer.add(id(1), { commits: [input(2)] });
+    assert.deepEqual(await db.loadAllRecords(id(1)), { commits: [commit], fragments: [fragment] });
+
+    // A record that doesn't decode aborts the upgrade and leaves version 1 as it was.
+    const bad = `upgrade-bad-${Date.now()}`;
+    await writeVersion1(bad, { signed: Uint8Array.of(1), blob: Uint8Array.of(1) }, fragment);
+    await assert.rejects(createIndexedDbStorage(indexedDB, bad), error => error.name === 'SedimentreeStorageError');
+    const version = await new Promise((resolve, reject) => {
+        const opening = indexedDB.open(bad);
+        opening.onsuccess = () => { const v = opening.result.version; opening.result.close(); resolve(v); };
+        opening.onerror = () => reject(opening.error);
+    });
+    assert.equal(version, 1);
+});
+
+test('loadAllRecordMetas hydrates headers without blobs, and is optional', async t => {
     const inner = createMemoryStorage();
     const writer = node(t, { storage: inner });
     await writer.add(id(1), { commits: [input(2)], fragments: [{ head: id(3), boundary: [id(2)], checkpoints: [], blob: Uint8Array.of(4) }] });
     let signedLoads = 0;
     const storage = {
         ...inner,
-        async loadAllSigned(tree) {
+        async loadAllRecordMetas(tree) {
             signedLoads++;
             const { commits, fragments } = await inner.loadAllRecords(tree);
             return { commits: commits.map(r => r.signed), fragments: fragments.map(r => r.signed) };
@@ -903,6 +981,9 @@ test('loadAllSigned hydrates headers without blobs', async t => {
     assert.deepEqual(await reader.getHeads(id(1)), await writer.getHeads(id(1)));
     assert.ok(signedLoads > 0);
     assert.deepEqual(await reader.getCommits(id(1)), await writer.getCommits(id(1)));
-    storage.loadAllSigned = async () => ({ commits: [Uint8Array.of(1, 2, 3)], fragments: [] });
+    storage.loadAllRecordMetas = async () => ({ commits: [Uint8Array.of(1, 2, 3)], fragments: [] });
     await assert.rejects(node(t, { storage }).getHeads(id(1)), error => error.name === 'SedimentreeStorageError');
+    // Without it, hydration reads full records.
+    delete storage.loadAllRecordMetas;
+    assert.deepEqual(await node(t, { storage }).getHeads(id(1)), await writer.getHeads(id(1)));
 });

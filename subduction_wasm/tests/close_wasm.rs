@@ -27,7 +27,7 @@ export function storage() {
   const s = { reads: 0, released: false, calls: 0,
     loadAllSedimentreeIds: async () => [],
     containsSedimentreeId: async () => false,
-    loadAllRecords: empty, loadAllSigned: empty, loadRecords: empty,
+    loadAllRecords: empty, loadAllRecordMetas: empty, loadRecords: empty,
   };
   // A complete read-only service for the public constructor. Individual tests
   // replace write hooks where needed; unexpected writes must fail loudly.
@@ -47,7 +47,7 @@ export function blockedStorage() {
 }
 export function blockedWriteStorage() {
   const s = storage(); s.writes = 0;
-  s.saveRecords = () => new Promise(resolve => { s.release = () => { s.writes++; resolve(1); }; });
+  s.saveRecords = () => new Promise(resolve => { s.release = () => { s.writes++; resolve(); }; });
   return s;
 }
 export function stalledTransport() {

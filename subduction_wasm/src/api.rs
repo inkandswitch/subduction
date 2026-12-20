@@ -146,7 +146,6 @@ impl SubductionApi {
                 "deleteSedimentree",
                 "loadAllRecords",
                 "loadAllSedimentreeIds",
-                "loadAllSigned",
                 "loadRecords",
                 "saveRecords",
             ],

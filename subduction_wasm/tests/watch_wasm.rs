@@ -78,8 +78,8 @@ export function gateWrite(storage) {
 }
 export function partialBatch(storage) {
     const save = storage.saveRecords.bind(storage);
-    storage.saveRecords = async (id, commits, fragments) => {
-        await save(id, commits.slice(0, 1), []);
+    storage.saveRecords = async (id, { commits }) => {
+        await save(id, { commits: commits.slice(0, 1), fragments: [] });
         throw new Error('failed after first item persisted');
     };
 }

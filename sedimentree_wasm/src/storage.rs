@@ -2,7 +2,10 @@
 //! records contain signed envelope bytes plus blob bytes, never Wasm wrappers.
 
 use crate::pojo as p;
-use alloc::{string::ToString, vec::Vec};
+use alloc::{
+    string::{String, ToString},
+    vec::Vec,
+};
 use future_form::{FutureForm, Local};
 use futures::future::LocalBoxFuture;
 use js_sys::{Array, Function, Promise, Uint8Array};
@@ -10,11 +13,14 @@ use sedimentree_core::{
     blob::{Blob, has_meta::HasBlobMeta},
     codec::{decode::DecodeFields, encode::EncodeFields, error::DecodeError, schema::Schema},
     collections::Set,
+    crypto::digest::Digest,
     fragment::Fragment,
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
 };
-use subduction_core::storage::traits::{RecordHeaders, Records, Storage};
+use subduction_core::storage::traits::{
+    RecordHeaders, Records, Storage, load_all_record_headers_via_full,
+};
 use subduction_crypto::{
     signed::Signed,
     verified_meta::{BlobMismatch, VerifiedMeta},
@@ -103,7 +109,7 @@ fn load_list<T: HasBlobMeta + Schema + EncodeFields + DecodeFields>(
         .collect()
 }
 
-/// Parse a `StoredRecords` value: `{ commits: StoredRecord[], fragments: StoredRecord[] }`.
+/// Parse a `LoadedRecords` value: `{ commits: StoredRecord[], fragments: StoredRecord[] }`.
 fn parse_records(value: &JsValue, name: &str) -> Result<Records, JsStorageError> {
     p::record(value, name).map_err(JsStorageError::JsError)?;
     let commits = p::field(value, "commits").map_err(JsStorageError::JsError)?;
@@ -138,6 +144,7 @@ fn record_inputs<T: HasBlobMeta + Schema + EncodeFields + DecodeFields, F: Fn(&T
     p::values(records.iter().map(|v| {
         p::object(&[
             ("head", head_value(head(v.payload()))),
+            ("digest", p::hex(v.digest().as_bytes()).into()),
             ("signed", Uint8Array::from(v.signed().as_bytes()).into()),
             ("blob", Uint8Array::from(v.blob().as_slice()).into()),
         ])
@@ -146,6 +153,41 @@ fn record_inputs<T: HasBlobMeta + Schema + EncodeFields + DecodeFields, F: Fn(&T
 
 fn heads_value(ids: Set<CommitId>) -> JsValue {
     p::values(ids.into_iter().map(head_value))
+}
+
+/// The canonical digest of a stored commit, as hex: the digest
+/// `saveRecords` passes in each `RecordInput`, computed from its signed
+/// envelope. For a storage migrating records saved without one.
+///
+/// # Errors
+///
+/// Returns a `SedimentreeStorageError` if `signed` is not a signed commit.
+#[wasm_bindgen(js_name = commitRecordDigest)]
+pub fn commit_record_digest(signed: &[u8]) -> Result<String, JsValue> {
+    Ok(record_digest::<LooseCommit>(signed)?)
+}
+
+/// The canonical digest of a stored fragment, as hex. See
+/// [`commit_record_digest`].
+///
+/// # Errors
+///
+/// Returns a `SedimentreeStorageError` if `signed` is not a signed fragment.
+#[wasm_bindgen(js_name = fragmentRecordDigest)]
+pub fn fragment_record_digest(signed: &[u8]) -> Result<String, JsValue> {
+    Ok(record_digest::<Fragment>(signed)?)
+}
+
+fn record_digest<T: Schema + EncodeFields + DecodeFields>(
+    signed: &[u8],
+) -> Result<String, JsStorageError> {
+    let payload = Signed::<T>::try_decode(signed)?.try_decode_trusted_payload()?;
+    Ok(p::hex(Digest::hash(&payload).as_bytes()))
+}
+
+/// A `{ commits, fragments }` object.
+fn kinds(commits: JsValue, fragments: JsValue) -> JsValue {
+    p::object(&[("commits", commits), ("fragments", fragments)])
 }
 
 impl Storage<Local> for JsStorage {
@@ -160,10 +202,11 @@ impl Storage<Local> for JsStorage {
             if records.is_empty() {
                 return Ok(());
             }
-            let commits = record_inputs(records.commits(), LooseCommit::head);
-            let fragments = record_inputs(records.fragments(), Fragment::head);
-            self.call("saveRecords", &[id_value(id), commits, fragments])
-                .await?;
+            let records = kinds(
+                record_inputs(records.commits(), LooseCommit::head),
+                record_inputs(records.fragments(), Fragment::head),
+            );
+            self.call("saveRecords", &[id_value(id), records]).await?;
             Ok(())
         })
     }
@@ -178,7 +221,10 @@ impl Storage<Local> for JsStorage {
             let value = self
                 .call(
                     "loadRecords",
-                    &[id_value(id), heads_value(commits), heads_value(fragments)],
+                    &[
+                        id_value(id),
+                        kinds(heads_value(commits), heads_value(fragments)),
+                    ],
                 )
                 .await?;
             parse_records(&value, "loadRecords")
@@ -200,8 +246,11 @@ impl Storage<Local> for JsStorage {
         id: SedimentreeId,
     ) -> LocalBoxFuture<'_, Result<RecordHeaders, Self::Error>> {
         Local::from_future(async move {
-            let value = self.call("loadAllSigned", &[id_value(id)]).await?;
-            p::record(&value, "loadAllSigned").map_err(JsStorageError::JsError)?;
+            if !self.has_method("loadAllRecordMetas")? {
+                return load_all_record_headers_via_full(self, id).await;
+            }
+            let value = self.call("loadAllRecordMetas", &[id_value(id)]).await?;
+            p::record(&value, "loadAllRecordMetas").map_err(JsStorageError::JsError)?;
             let commits = p::field(&value, "commits").map_err(JsStorageError::JsError)?;
             let fragments = p::field(&value, "fragments").map_err(JsStorageError::JsError)?;
             Ok(RecordHeaders::new(
