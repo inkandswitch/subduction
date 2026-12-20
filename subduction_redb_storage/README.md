@@ -45,9 +45,22 @@ payload, in the same transaction.
 
 ## Durability
 
-redb fsyncs on every transaction commit, so each `save_records` call is durable on return. Every save goes through a group-commit writer that coalesces concurrent saves, of any size and for any trees, into one fsync'd transaction; an empty save is a no-op. Each call stays all-or-nothing: if a shared transaction fails, every call in it is retried alone. External blob files are written by the saving call before it is queued, so a large batch's file I/O never holds up other calls. The tree id is registered in the same transaction as the records.
+redb fsyncs on every transaction commit, so each `save_records` call is durable on return. Every save goes through a group-commit writer that coalesces concurrent saves, of any size and for any trees, into one fsync'd transaction; an empty save is a no-op. Each call stays all-or-nothing: if a shared transaction fails, every call in it is retried alone. External blob files are written by the saving call before it is queued, so a large batch's file I/O never holds up other calls. The tree id index is updated in the same transaction as the records.
 
 External blob files are fully written and fsynced _before_ the referencing database transaction commits, so a stored record always points at a complete blob. A crash in between leaves at most a harmless orphan blob file (content-addressed, so a later save adopts it).
+
+## On btrfs
+
+btrfs copies file data on write and updates its own metadata on every fsync, which roughly doubles what reaches the disk on top of redb's own copy-on-write pages. In a benchmark of 50,000 small commits across 10,000 trees, disabling btrfs copy-on-write halved the bytes written per commit (from about 20 KB to 10 KB) and raised throughput two to seven times.
+
+To disable it, mark the data directory before the database is created; files created inside it inherit the flag:
+
+```sh
+mkdir -p ./data
+chattr +C ./data
+```
+
+The flag has no effect on files that already have data, so for an existing store, mark a new directory and migrate or copy into it. With copy-on-write off, btrfs no longer checksums or compresses those files. redb checksums its own pages; external blob files (those over the inline threshold) lose btrfs's checksums with nothing in their place. Other filesystems need nothing.
 
 ## Migrating from the filesystem backend
 
