@@ -3,8 +3,8 @@
 //!
 //! Keys sort lexicographically, so every item of a tree (or of one
 //! commit/fragment identity) is contiguous and a bulk load is a single
-//! B+tree range scan. The trailing content digest is what lets multiple
-//! payloads share an item id (Byzantine equivocation) without colliding.
+//! B+tree range scan. The trailing content digest is what lets several
+//! payloads share an item id without colliding.
 
 use sedimentree_core::{id::SedimentreeId, loose_commit::id::CommitId};
 
@@ -34,6 +34,36 @@ pub(crate) fn item_range(tree: SedimentreeId, item: CommitId) -> (Key96, Key96) 
     let (mut lo, mut hi) = tree_range(tree);
     lo[32..64].copy_from_slice(item.as_bytes());
     hi[32..64].copy_from_slice(item.as_bytes());
+    (lo, hi)
+}
+
+/// A 64-byte head key: `tree_id ++ item_id`, the prefix every payload of one
+/// commit or fragment head shares.
+pub(crate) type Key64 = [u8; 64];
+
+/// The head key (bytes 0..64) of a composite key.
+pub(crate) const fn head_key_of(key: &Key96) -> Key64 {
+    let (head, _) = key.split_at(64);
+    let mut out = [0u8; 64];
+    out.copy_from_slice(head);
+    out
+}
+
+/// Inclusive range covering every head key under a 32-byte tree prefix.
+pub(crate) fn tree_head_range(tree: SedimentreeId) -> (Key64, Key64) {
+    let mut lo = [0u8; 64];
+    let mut hi = [0xffu8; 64];
+    lo[..32].copy_from_slice(tree.as_bytes());
+    hi[..32].copy_from_slice(tree.as_bytes());
+    (lo, hi)
+}
+
+/// Inclusive composite-key range covering every payload of `key`'s head.
+pub(crate) fn head_range_of(key: &Key96) -> (Key96, Key96) {
+    let mut lo = [0u8; 96];
+    let mut hi = [0xffu8; 96];
+    lo[..64].copy_from_slice(&head_key_of(key));
+    hi[..64].copy_from_slice(&head_key_of(key));
     (lo, hi)
 }
 

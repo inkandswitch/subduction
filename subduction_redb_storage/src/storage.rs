@@ -32,13 +32,13 @@ use sedimentree_core::{
 use subduction_core::storage::traits::{RecordHeaders, Records, Storage};
 
 use crate::{
-    COMMITS, FRAGMENTS, RedbStorage, RedbStorageError, TREES,
+    COMMIT_FIRST, COMMITS, FRAGMENT_FIRST, FRAGMENTS, RedbStorage, RedbStorageError, TREES,
     codec::DecodedCompound,
     insert::{
         PendingInsert, insert_compound, pending_commit, pending_fragment, stage_external_blobs_sync,
     },
     key::{item_range, tree_range},
-    scan::{delete_range, resolve_items, scan_decoded, scan_payloads},
+    scan::{delete_first_entries, delete_range, resolve_items, scan_decoded, scan_payloads},
     writer::WriteKind,
 };
 
@@ -105,13 +105,15 @@ impl<Async: FutureForm> Storage<Async> for RedbStorage {
                         .insert(sedimentree_id.as_bytes(), ())?;
 
                     let mut commits_table = txn.open_table(COMMITS)?;
+                    let mut commit_first = txn.open_table(COMMIT_FIRST)?;
                     for p in &pending_commits {
-                        insert_compound(&mut commits_table, p, threshold)?;
+                        insert_compound(&mut commits_table, &mut commit_first, p, threshold)?;
                     }
 
                     let mut fragments_table = txn.open_table(FRAGMENTS)?;
+                    let mut fragment_first = txn.open_table(FRAGMENT_FIRST)?;
                     for p in &pending_fragments {
-                        insert_compound(&mut fragments_table, p, threshold)?;
+                        insert_compound(&mut fragments_table, &mut fragment_first, p, threshold)?;
                     }
                 }
                 txn.commit()?;
@@ -143,14 +145,22 @@ impl<Async: FutureForm> Storage<Async> for RedbStorage {
 
             // One read transaction (a consistent snapshot) for every lookup;
             // each id is a point range over its `tree ++ id` key prefix, which
-            // returns every equivocating payload stored under that id.
+            // yields that head's first payload.
             let (raw_commits, raw_fragments) = self
                 .with_db(move |db, _blobs_dir| {
                     let txn = db.begin_read()?;
-                    let raw_commits =
-                        scan_ids(&txn.open_table(COMMITS)?, sedimentree_id, &commits)?;
-                    let raw_fragments =
-                        scan_ids(&txn.open_table(FRAGMENTS)?, sedimentree_id, &fragments)?;
+                    let raw_commits = scan_ids(
+                        &txn.open_table(COMMITS)?,
+                        &txn.open_table(COMMIT_FIRST)?,
+                        sedimentree_id,
+                        &commits,
+                    )?;
+                    let raw_fragments = scan_ids(
+                        &txn.open_table(FRAGMENTS)?,
+                        &txn.open_table(FRAGMENT_FIRST)?,
+                        sedimentree_id,
+                        &fragments,
+                    )?;
                     Ok((raw_commits, raw_fragments))
                 })
                 .await?;
@@ -172,8 +182,18 @@ impl<Async: FutureForm> Storage<Async> for RedbStorage {
                 .with_db(move |db, _blobs_dir| {
                     let (lo, hi) = tree_range(sedimentree_id);
                     let txn = db.begin_read()?;
-                    let raw_commits = scan_decoded(&txn.open_table(COMMITS)?, &lo, &hi)?;
-                    let raw_fragments = scan_decoded(&txn.open_table(FRAGMENTS)?, &lo, &hi)?;
+                    let raw_commits = scan_decoded(
+                        &txn.open_table(COMMITS)?,
+                        &txn.open_table(COMMIT_FIRST)?,
+                        &lo,
+                        &hi,
+                    )?;
+                    let raw_fragments = scan_decoded(
+                        &txn.open_table(FRAGMENTS)?,
+                        &txn.open_table(FRAGMENT_FIRST)?,
+                        &lo,
+                        &hi,
+                    )?;
                     Ok((raw_commits, raw_fragments))
                 })
                 .await?;
@@ -195,6 +215,7 @@ impl<Async: FutureForm> Storage<Async> for RedbStorage {
                 let txn = db.begin_read()?;
                 let commits = scan_payloads::<LooseCommit>(
                     &txn.open_table(COMMITS)?,
+                    &txn.open_table(COMMIT_FIRST)?,
                     &lo,
                     &hi,
                     blobs_dir,
@@ -202,6 +223,7 @@ impl<Async: FutureForm> Storage<Async> for RedbStorage {
                 )?;
                 let fragments = scan_payloads::<Fragment>(
                     &txn.open_table(FRAGMENTS)?,
+                    &txn.open_table(FRAGMENT_FIRST)?,
                     &lo,
                     &hi,
                     blobs_dir,
@@ -226,6 +248,8 @@ impl<Async: FutureForm> Storage<Async> for RedbStorage {
                     txn.open_table(TREES)?.remove(sedimentree_id.as_bytes())?;
                     delete_range(&mut txn.open_table(COMMITS)?, &lo, &hi)?;
                     delete_range(&mut txn.open_table(FRAGMENTS)?, &lo, &hi)?;
+                    delete_first_entries(&mut txn.open_table(COMMIT_FIRST)?, sedimentree_id)?;
+                    delete_first_entries(&mut txn.open_table(FRAGMENT_FIRST)?, sedimentree_id)?;
                 }
                 txn.commit()?;
                 Ok(())
@@ -269,19 +293,21 @@ impl<Async: FutureForm> Storage<Async> for RedbStorage {
     }
 }
 
-/// Range-scan each requested id's `tree ++ id` key prefix, in id order.
+/// Range-scan each requested id's `tree ++ id` key prefix, in id order,
+/// keeping each head's first payload.
 ///
 /// Each scan is a B+tree seek plus the (usually single) matching entries, so
 /// the cost is `O(ids · log n)` rather than a whole-tree scan.
 fn scan_ids(
     table: &impl ReadableTable<&'static [u8; 96], &'static [u8]>,
+    first: &impl ReadableTable<&'static [u8; 64], &'static [u8; 32]>,
     tree: SedimentreeId,
     ids: &Set<CommitId>,
 ) -> Result<Vec<DecodedCompound>, RedbStorageError> {
     let mut out = Vec::new();
     for id in ids {
         let (lo, hi) = item_range(tree, *id);
-        out.extend(scan_decoded(table, &lo, &hi)?);
+        out.extend(scan_decoded(table, first, &lo, &hi)?);
     }
     Ok(out)
 }

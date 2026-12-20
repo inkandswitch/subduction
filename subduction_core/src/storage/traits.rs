@@ -29,9 +29,11 @@
 //!   different digests and coexist on disk
 //!
 //! The trait surface addresses records by causal identity: a commit's
-//! [`CommitId`], or a fragment's head. The content hash is purely a storage
-//! concern. On hydration, records are bulk-loaded and re-keyed by
-//! [`CommitId`] (first-loaded-wins on duplicate identities).
+//! [`CommitId`], or a fragment's head. A head names the content, not its
+//! exact bytes: several payloads for one head (a different blob, say, one of
+//! them bad) are all kept, up to [`MAX_PAYLOADS_PER_HEAD`], so an operator
+//! can recover a good one. Loads return one payload per head: the first one
+//! stored, which a later arrival can't displace.
 //!
 //! # Required and optional methods
 //!
@@ -99,7 +101,12 @@ use subduction_crypto::verified_meta::VerifiedMeta;
 ///   once that record is durable.
 /// - _Concurrent calls are allowed_, with no order between them.
 /// - _No compare-and-swap needed._ Everything above works with blind writes
-///   and reads.
+///   and reads. Two rules need more, and degrade without it: "first payload
+///   stored" is exact within one process, and across processes only where
+///   the backend has a conditional create (S3 and R2 `If-None-Match: *`, GCS
+///   preconditions, `IndexedDB` `add`); otherwise best-effort. And
+///   [`MAX_PAYLOADS_PER_HEAD`] may be briefly exceeded by concurrent
+///   writers.
 /// - _One process._ The ordering clauses hold for writes from one process.
 ///   Backends that can be shared across processes document what they
 ///   guarantee there.
@@ -121,6 +128,12 @@ pub trait Storage<Async: FutureForm + ?Sized> {
     /// Key each record by its [`VerifiedMeta::digest`]; never compute your
     /// own. Saving an empty `records` is a no-op: a sedimentree exists once
     /// it has a record.
+    ///
+    /// Every distinct payload for a head is kept, up to
+    /// [`MAX_PAYLOADS_PER_HEAD`]; a payload beyond the cap is dropped and the
+    /// save still succeeds. Record which payload for a head was stored first,
+    /// because loads return that one. Which of several new payloads for one
+    /// head in a single call counts as first is unspecified.
     fn save_records(
         &self,
         sedimentree_id: SedimentreeId,
@@ -138,9 +151,8 @@ pub trait Storage<Async: FutureForm + ?Sized> {
     /// with their blobs: point reads.
     ///
     /// Only the records found are returned; a missing id is not an error.
-    /// Under Byzantine equivocation, at least one record is returned for each
-    /// id found. Records come from trusted storage, so they are not
-    /// re-verified.
+    /// Each head found returns exactly one record: the first one stored.
+    /// Records come from trusted storage, so they are not re-verified.
     fn load_records(
         &self,
         sedimentree_id: SedimentreeId,
@@ -150,9 +162,8 @@ pub trait Storage<Async: FutureForm + ?Sized> {
 
     /// Load every record in a sedimentree, with blobs: a bulk scan.
     ///
-    /// If several payloads share one [`CommitId`] (Byzantine equivocation), a
-    /// backend returns _at least one_ of them; the caller deduplicates.
-    /// Backends without snapshot reads read commits before fragments, so a
+    /// Each head returns exactly one record: the first one stored. Backends
+    /// without snapshot reads read commits before fragments, so a
     /// concurrent "write a fragment, then delete what it covers" is never
     /// seen as neither.
     fn load_all_records(
@@ -169,9 +180,9 @@ pub trait Storage<Async: FutureForm + ?Sized> {
     ///
     /// Hydration rebuilds the in-memory tree from headers alone, so loading
     /// blobs only to discard them is wasted I/O. Must describe the same
-    /// records as [`load_all_records`](Self::load_all_records), including the
-    /// same representatives under equivocation; the conformance suite pins
-    /// this with `assert_headers_match_full_load`.
+    /// records as [`load_all_records`](Self::load_all_records), with the same
+    /// payload for each head; the conformance suite pins this with
+    /// `assert_headers_match_full_load`.
     ///
     /// Optional: delegate to [`load_all_record_headers_via_full`] unless the
     /// backend can read headers without blobs.
@@ -190,6 +201,11 @@ pub trait Storage<Async: FutureForm + ?Sized> {
         sedimentree_id: SedimentreeId,
     ) -> Async::Future<'_, Result<bool, Self::Error>>;
 }
+
+/// How many distinct payloads a backend keeps for one commit or fragment
+/// head: enough for an operator to recover a good one when one is bad,
+/// without letting a peer store unbounded variants.
+pub const MAX_PAYLOADS_PER_HEAD: usize = 4;
 
 /// Commits and fragments loaded together, with their blobs.
 #[derive(Debug, Clone, Default)]

@@ -20,7 +20,7 @@ use sedimentree_core::{
 use sedimentree_fs_storage::{FsStorage, FsStorageError};
 use subduction_core::storage::{
     conformance,
-    traits::{Records, Storage},
+    traits::{MAX_PAYLOADS_PER_HEAD, Records, Storage},
 };
 use subduction_crypto::{signer::memory::MemorySigner, verified_meta::VerifiedMeta};
 
@@ -830,61 +830,110 @@ async fn concurrent_saves_through_cloned_handles_all_land() -> testresult::TestR
     Ok(())
 }
 
-/// Byzantine equivocation: two payloads sharing one `CommitId` (different
-/// blobs ⇒ different content digests ⇒ two `.meta`/`.blob` pairs in one
-/// commit dir). The fs backend collapses the dir to a *single, deterministic*
-/// representative — the lowest content-digest pair, independent of
-/// directory-iteration order — and the metadata-only load resolves to that
-/// *same* representative, so hydration parity holds even under equivocation.
-/// (A transactional backend can instead let both payloads coexist — see
-/// `subduction_redb_storage/tests/roundtrip.rs::equivocating_commits_coexist`.)
+/// Loads return the first payload stored for a head, however many later
+/// payloads arrive and in whatever order, the head keeps at most
+/// `MAX_PAYLOADS_PER_HEAD`, and the choice survives a reopen.
 #[tokio::test]
-async fn equivocating_commits_resolve_to_one_item() -> testresult::TestResult {
+async fn first_payload_wins_conformance() -> testresult::TestResult {
     let dir = tempfile::tempdir()?;
     let storage = FsStorage::new(dir.path().to_path_buf())?;
     let signer = test_signer();
     let id = make_sedimentree_id(0x74);
     let head = CommitId::new([0x77; 32]);
 
-    let blob_a = vec![0xAA; 16];
-    let blob_b = vec![0xBB; 16];
-    for blob in [blob_a.clone(), blob_b.clone()] {
-        let verified = VerifiedMeta::<LooseCommit>::seal::<Sendable, _>(
-            &signer,
-            (id, head, BTreeSet::new()),
-            VerifiedBlobMeta::new(Blob::new(blob)),
-        )
-        .await?;
-        save_commit(&storage, id, verified).await?;
+    let variants = u8::try_from(MAX_PAYLOADS_PER_HEAD + 2)?;
+    let mut commits = Vec::new();
+    let mut fragments = Vec::new();
+    for n in 0..variants {
+        commits.push(seal_commit(&signer, id, head, vec![n; 16]).await);
+        fragments.push(seal_fragment(&signer, id, head, vec![n; 32]).await);
+    }
+    // Store a payload that sorts late first, so "first" can't be "lowest".
+    commits.sort_by_key(|c| std::cmp::Reverse(c.digest()));
+    fragments.sort_by_key(|f| std::cmp::Reverse(f.digest()));
+    let first = commits[0].digest();
+
+    conformance::assert_first_payload_wins::<Sendable, _>(&storage, id, commits, fragments).await;
+
+    for kind in ["commits", "fragments"] {
+        let head_dir = tree_dir(dir.path(), id)
+            .join(kind)
+            .join(hex::encode(head.as_bytes()));
+        assert_eq!(
+            find_meta_files(&head_dir).len(),
+            MAX_PAYLOADS_PER_HEAD,
+            "a head keeps at most MAX_PAYLOADS_PER_HEAD payloads"
+        );
     }
 
-    let loaded = load_commits(&storage, id).await?;
+    drop(storage);
+    let reopened = FsStorage::new(dir.path().to_path_buf())?;
+    let loaded = load_commits(&reopened, id).await?;
     assert_eq!(
-        loaded.len(),
-        1,
-        "the fs backend must resolve an equivocating commit dir to one item"
+        loaded.iter().map(VerifiedMeta::digest).collect::<Vec<_>>(),
+        vec![first],
+        "the first payload must still win after a reopen"
     );
-    let resolved = loaded[0].blob().contents().clone();
+
+    Ok(())
+}
+
+/// A head holding two payloads but no `first` marker (written by a process
+/// that crashed before it marked one) loads its lowest-digest payload. The
+/// next payload to arrive marks that same payload, so loads don't change.
+#[tokio::test]
+async fn a_new_payload_marks_the_payload_loads_already_return() -> testresult::TestResult {
+    let signer = test_signer();
+    let id = make_sedimentree_id(0x75);
+    let head = CommitId::new([0x78; 32]);
+    let mut payloads = vec![
+        seal_commit(&signer, id, head, vec![1; 16]).await,
+        seal_commit(&signer, id, head, vec![2; 16]).await,
+    ];
+    payloads.sort_by_key(VerifiedMeta::digest);
+    let lowest = payloads[0].digest();
+
+    // Two stores with one payload each, merged by hand: no marker.
+    let dir = tempfile::tempdir()?;
+    let other = tempfile::tempdir()?;
+    let [low, high] = <[_; 2]>::try_from(payloads).map_err(|_| "two payloads")?;
+    save_commit(&FsStorage::new(other.path().to_path_buf())?, id, high).await?;
+    save_commit(&FsStorage::new(dir.path().to_path_buf())?, id, low).await?;
+    let head_dir = |root: &std::path::Path| {
+        tree_dir(root, id)
+            .join("commits")
+            .join(hex::encode(head.as_bytes()))
+    };
+    for entry in std::fs::read_dir(head_dir(other.path()))? {
+        let entry = entry?;
+        std::fs::copy(entry.path(), head_dir(dir.path()).join(entry.file_name()))?;
+    }
     assert!(
-        resolved == blob_a || resolved == blob_b,
-        "the resolved item must be one of the stored payloads"
+        !head_dir(dir.path()).join("first").exists(),
+        "precondition: no marker"
     );
 
-    // Deterministic: the representative does not depend on readdir order.
-    let again = load_commits(&storage, id).await?;
-    assert_eq!(
-        again.len(),
-        1,
-        "repeated load must still resolve to one item"
-    );
-    assert_eq!(
-        again[0].blob().contents(),
-        loaded[0].blob().contents(),
-        "the resolved representative must be stable across loads"
-    );
+    let storage = FsStorage::new(dir.path().to_path_buf())?;
+    let digests = |records: Vec<VerifiedMeta<LooseCommit>>| {
+        records.iter().map(VerifiedMeta::digest).collect::<Vec<_>>()
+    };
+    assert_eq!(digests(load_commits(&storage, id).await?), vec![lowest]);
 
-    // Parity: the metadata-only load resolves to the *same* representative as
-    // the full load (compared by payload digest), even under equivocation.
+    save_commit(
+        &storage,
+        id,
+        seal_commit(&signer, id, head, vec![0; 16]).await,
+    )
+    .await?;
+    assert!(
+        head_dir(dir.path()).join("first").exists(),
+        "a third payload writes the marker"
+    );
+    assert_eq!(
+        digests(load_commits(&storage, id).await?),
+        vec![lowest],
+        "the marker must name the payload loads already returned"
+    );
     conformance::assert_headers_match_full_load::<Sendable, _>(&storage, id).await;
 
     Ok(())
@@ -1027,9 +1076,8 @@ async fn empty_blob_roundtrips() -> testresult::TestResult {
 ///     as multisets of (signed_bytes, blob_bytes)
 /// ```
 ///
-/// Heads are deduplicated up front because the fs backend deliberately
-/// resolves equivocating payloads (same head, different content) to a single
-/// representative — see `equivocating_commits_resolve_to_one_item`.
+/// Heads are deduplicated up front because loads return one payload per
+/// head (the first stored) — see `first_payload_wins_conformance`.
 #[test]
 fn prop_batch_save_load_roundtrip() {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1199,8 +1247,8 @@ async fn records_by_id_conformance() -> testresult::TestResult {
     Ok(())
 }
 
-/// Under equivocation, `load_records` returns one record for the id, and it is
-/// the same lowest-content-digest representative `load_all_records` picks.
+/// With several payloads for one head, `load_records` returns one record for
+/// it, the same one `load_all_records` picks.
 #[tokio::test]
 async fn load_records_resolves_equivocation_like_full_load() -> testresult::TestResult {
     let dir = tempfile::tempdir()?;

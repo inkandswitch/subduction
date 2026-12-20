@@ -94,7 +94,7 @@ async fn cached_loading_uses_local_contents_without_peer_markers() {
     ));
 }
 #[tokio::test]
-async fn collecting_fetch_distinguishes_metadata_identities_not_causal_heads_or_blob_bytes() {
+async fn collecting_fetch_serves_each_heads_first_payload_per_kind() {
     let (node, _listener, _manager) = new_test_subduction();
     let id = SedimentreeId::new([22; 32]);
     for bytes in [vec![1], vec![2]] {
@@ -110,7 +110,7 @@ async fn collecting_fetch_distinguishes_metadata_identities_not_causal_heads_or_
             AddOptions::default(),
         )
         .await
-        .expect("equivocating metadata");
+        .expect("a second payload for the head");
     }
     node.add(
         id,
@@ -136,7 +136,9 @@ async fn collecting_fetch_distinguishes_metadata_identities_not_causal_heads_or_
         .map(|blob| blob.as_slice().to_vec())
         .collect();
     contents.sort();
-    assert_eq!(contents, vec![vec![1], vec![1], vec![2]]);
+    // The commit and the fragment share a head and blob bytes, and both are
+    // served. The commit head's second payload is kept but not served.
+    assert_eq!(contents, vec![vec![1], vec![1]]);
 }
 #[tokio::test]
 async fn collecting_unavailable_tree_returns_none() {

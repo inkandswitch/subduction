@@ -18,7 +18,7 @@ use siphasher::sip::SipHasher24;
 use subduction_crypto::{signed::Signed, verified_meta::VerifiedMeta};
 use thiserror::Error;
 
-use super::traits::{RecordHeaders, Records, Storage};
+use super::traits::{MAX_PAYLOADS_PER_HEAD, RecordHeaders, Records, Storage};
 
 /// Number of lock shards for the commit and fragment stores.
 ///
@@ -31,9 +31,10 @@ const STORAGE_SHARDS: usize = 256;
 
 /// A `SedimentreeId`-sharded store: `STORAGE_SHARDS` independent
 /// [`RwLock`]-guarded maps. Each inner map is keyed by `SedimentreeId` (a
-/// single shard can hold several ids that hash to it) and then by the
-/// content-addressed [`Digest`].
-type ShardMap<D, T> = Map<SedimentreeId, Map<D, (CommitId, Signed<T>, Blob)>>;
+/// single shard can hold several ids that hash to it), then by head; each
+/// head keeps its distinct payloads, by content [`Digest`], in the order they
+/// were stored.
+type ShardMap<D, T> = Map<SedimentreeId, Map<CommitId, Vec<(D, Signed<T>, Blob)>>>;
 
 #[derive(Debug)]
 struct Sharded<D, T: Schema + EncodeFields + DecodeFields> {
@@ -282,7 +283,8 @@ impl<Async: FutureForm> Storage<Async> for MemoryStorage {
 }
 
 impl<T: Schema + EncodeFields + DecodeFields + HasBlobMeta + Headed> Sharded<Digest<T>, T> {
-    /// Store each record under its content digest, keeping the first copy.
+    /// Store each new payload after any already stored for its head, up to
+    /// [`MAX_PAYLOADS_PER_HEAD`]; a payload already stored is a no-op.
     async fn insert_all(&self, sedimentree_id: SedimentreeId, records: Vec<VerifiedMeta<T>>) {
         if records.is_empty() {
             return;
@@ -291,10 +293,15 @@ impl<T: Schema + EncodeFields + DecodeFields + HasBlobMeta + Headed> Sharded<Dig
         let mut shard = self.shard(&sedimentree_id).write().await;
         let tree = shard.entry(sedimentree_id).or_default();
         for verified in records {
-            let head = verified.payload().head();
             let digest = verified.digest();
+            let payloads = tree.entry(verified.payload().head()).or_default();
+            if payloads.len() >= MAX_PAYLOADS_PER_HEAD
+                || payloads.iter().any(|(stored, _, _)| *stored == digest)
+            {
+                continue;
+            }
             let (signed, _payload, blob) = verified.into_full_parts();
-            tree.entry(digest).or_insert((head, signed, blob));
+            payloads.push((digest, signed, blob));
         }
     }
 
@@ -313,8 +320,9 @@ impl<T: Schema + EncodeFields + DecodeFields + HasBlobMeta + Headed> Sharded<Dig
         let raw: Vec<(Signed<T>, Blob)> = {
             let shard = self.shard(&sedimentree_id).read().await;
             shard.get(&sedimentree_id).map_or_else(Vec::new, |tree| {
-                tree.values()
-                    .filter(|(head, _, _)| heads.is_none_or(|heads| heads.contains(head)))
+                tree.iter()
+                    .filter(|(head, _)| heads.is_none_or(|heads| heads.contains(head)))
+                    .filter_map(|(_, payloads)| payloads.first())
                     .map(|(_, signed, blob)| (signed.clone(), blob.clone()))
                     .collect()
             })
@@ -334,7 +342,10 @@ impl<T: Schema + EncodeFields + DecodeFields + HasBlobMeta + Headed> Sharded<Dig
         let signed: Vec<Signed<T>> = {
             let shard = self.shard(&sedimentree_id).read().await;
             shard.get(&sedimentree_id).map_or_else(Vec::new, |tree| {
-                tree.values().map(|(_, signed, _)| signed.clone()).collect()
+                tree.values()
+                    .filter_map(|payloads| payloads.first())
+                    .map(|(_, signed, _)| signed.clone())
+                    .collect()
             })
         };
         signed
@@ -575,6 +586,67 @@ mod tests {
         conformance::assert_headers_match_full_load::<Sendable, _>(&store, id).await;
         conformance::assert_records_by_id::<Sendable, _>(&store, id, CommitId::new([0xEE; 32]))
             .await;
+    }
+
+    /// Loads return the first payload stored for a head; later payloads,
+    /// past the cap too, never displace it, and the cap bounds what is kept.
+    #[cfg(feature = "test_utils")]
+    #[tokio::test]
+    async fn first_payload_wins_and_the_cap_holds() {
+        use alloc::{collections::BTreeSet, vec};
+
+        use sedimentree_core::blob::{Blob, verified::VerifiedBlobMeta};
+        use subduction_crypto::signer::memory::MemorySigner;
+
+        use crate::storage::{conformance, traits::MAX_PAYLOADS_PER_HEAD};
+
+        let signer = MemorySigner::from_bytes(&[42u8; 32]);
+        let store = MemoryStorage::new();
+        let id = sid(0x25);
+        let head = CommitId::new([0x11; 32]);
+        let variants = u8::try_from(MAX_PAYLOADS_PER_HEAD + 2).expect("small cap");
+
+        let mut commits = Vec::new();
+        let mut fragments = Vec::new();
+        for n in 0..variants {
+            commits.push(
+                VerifiedMeta::<LooseCommit>::seal::<Sendable, _>(
+                    &signer,
+                    (id, head, BTreeSet::new()),
+                    VerifiedBlobMeta::new(Blob::new(vec![n; 8])),
+                )
+                .await
+                .expect("valid metadata"),
+            );
+            fragments.push(
+                VerifiedMeta::<Fragment>::seal::<Sendable, _>(
+                    &signer,
+                    (
+                        id,
+                        head,
+                        BTreeSet::from([CommitId::new([0x22; 32])]),
+                        Vec::new(),
+                    ),
+                    VerifiedBlobMeta::new(Blob::new(vec![n; 16])),
+                )
+                .await
+                .expect("valid metadata"),
+            );
+        }
+        // Store a payload that sorts late first, so "first" can't be "lowest".
+        commits.sort_by_key(|c| core::cmp::Reverse(c.digest()));
+        fragments.sort_by_key(|f| core::cmp::Reverse(f.digest()));
+
+        conformance::assert_first_payload_wins::<Sendable, _>(&store, id, commits, fragments).await;
+
+        let commits = store.commits.shard(&id).read().await;
+        let fragments = store.fragments.shard(&id).read().await;
+        for kept in [
+            commits.get(&id).and_then(|t| t.get(&head)).map(Vec::len),
+            fragments.get(&id).and_then(|t| t.get(&head)).map(Vec::len),
+        ] {
+            assert_eq!(kept, Some(MAX_PAYLOADS_PER_HEAD));
+        }
     }
 
     /// Property tests for the `SedimentreeId`-sharded commit/fragment stores.

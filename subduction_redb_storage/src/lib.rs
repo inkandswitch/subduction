@@ -41,10 +41,12 @@
 //!
 //! Keys sort lexicographically, so all items of a tree (or of one
 //! commit/fragment identity) are contiguous: bulk loads are a single B+tree
-//! range scan, and the Byzantine-equivocation contract (multiple payloads
-//! per [`CommitId`](sedimentree_core::loose_commit::id::CommitId) coexist)
-//! falls out of the trailing content digest in the key, mirroring the CAS
-//! filenames of the filesystem backend.
+//! range scan, and several payloads per
+//! [`CommitId`](sedimentree_core::loose_commit::id::CommitId) coexist under
+//! the trailing content digest in the key, mirroring the CAS filenames of
+//! the filesystem backend. Loads return each head's first payload stored,
+//! which the `commit_first` and `fragment_first` tables name once a head
+//! has two.
 //!
 //! # Durability & crash consistency
 //!
@@ -122,6 +124,18 @@ pub(crate) const COMMITS: TableDefinition<'_, &[u8; 96], &[u8]> = TableDefinitio
 /// Fragments: `tree_id ++ fragment_head ++ digest` → compound value.
 pub(crate) const FRAGMENTS: TableDefinition<'_, &[u8; 96], &[u8]> =
     TableDefinition::new("fragments");
+
+/// The first payload stored for a commit head with several:
+/// `tree_id ++ commit_id` → content digest. Written when a head's second
+/// payload arrives, naming the payload loads already returned; a head with
+/// one payload has no entry.
+pub(crate) const COMMIT_FIRST: TableDefinition<'_, &[u8; 64], &[u8; 32]> =
+    TableDefinition::new("commit_first");
+
+/// The first payload stored for a fragment head with several, as
+/// [`COMMIT_FIRST`] is for commits.
+pub(crate) const FRAGMENT_FIRST: TableDefinition<'_, &[u8; 64], &[u8; 32]> =
+    TableDefinition::new("fragment_first");
 
 /// File name of the redb database inside the storage root.
 pub const DB_FILE_NAME: &str = "sedimentree.redb";
@@ -236,6 +250,8 @@ impl RedbStorage {
             txn.open_table(TREES)?;
             txn.open_table(COMMITS)?;
             txn.open_table(FRAGMENTS)?;
+            txn.open_table(COMMIT_FIRST)?;
+            txn.open_table(FRAGMENT_FIRST)?;
         }
         txn.commit()?;
 

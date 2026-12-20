@@ -191,11 +191,11 @@ async fn get_blob_finds_the_blob_of_a_commit_a_fragment_covers() -> TestResult {
 }
 
 #[tokio::test]
-async fn get_blob_finds_each_blob_of_an_equivocating_head() -> TestResult {
+async fn get_blob_serves_only_the_first_payload_of_a_head() -> TestResult {
     let storage = ProbeStorage::default();
     let writer = node_for_storage(storage.clone());
     // Two payloads with the same head but different blobs. Storage keeps
-    // both, but the resident tree and a load by head each have only one.
+    // both, but loads return only the first one stored.
     for n in [1, 2] {
         writer
             .add(
@@ -212,10 +212,10 @@ async fn get_blob_finds_each_blob_of_an_equivocating_head() -> TestResult {
     assert!(!trees.is_empty().await, "the tree should be resident");
     let not_resident = node_for_storage(storage);
     for node in [&resident, &not_resident] {
-        for n in [1, 2] {
-            let digest = BlobMeta::new(&blob(n)).digest();
-            assert_eq!(node.get_blob(TEST_TREE, digest).await?, Some(blob(n)));
-        }
+        let first = BlobMeta::new(&blob(1)).digest();
+        let later = BlobMeta::new(&blob(2)).digest();
+        assert_eq!(node.get_blob(TEST_TREE, first).await?, Some(blob(1)));
+        assert_eq!(node.get_blob(TEST_TREE, later).await?, None);
     }
     Ok(())
 }

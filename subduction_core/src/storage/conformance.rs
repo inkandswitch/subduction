@@ -15,7 +15,7 @@
 //! conformance::assert_save_creates_tree(&storage, id, vec![commit], vec![]).await;
 //! ```
 
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{collections::BTreeMap, vec, vec::Vec};
 
 use future_form::FutureForm;
 use sedimentree_core::{
@@ -253,6 +253,148 @@ pub async fn assert_records_by_id<Async, Store>(
     );
 
     assert_deletes(storage, id).await;
+}
+
+/// Assert that loads return the first payload stored for a head, and that
+/// later payloads for that head, however many, never displace it.
+///
+/// `commits` and `fragments` must each share one head and have distinct
+/// digests; `id` must not exist yet. Each record is saved in its own call,
+/// in order (commits before fragments), then all of them again in one call
+/// in reverse order. Every load must then return only `commits[0]` and
+/// `fragments[0]`. Pass more than [`MAX_PAYLOADS_PER_HEAD`] records to check
+/// that payloads beyond the cap are dropped without an error.
+///
+/// [`MAX_PAYLOADS_PER_HEAD`]: super::traits::MAX_PAYLOADS_PER_HEAD
+///
+/// # Panics
+///
+/// Panics when the implementation violates the contract (or errors), or the
+/// preconditions don't hold.
+pub async fn assert_first_payload_wins<Async, Store>(
+    storage: &Store,
+    id: SedimentreeId,
+    commits: Vec<VerifiedMeta<LooseCommit>>,
+    fragments: Vec<VerifiedMeta<Fragment>>,
+) where
+    Async: FutureForm,
+    Store: Storage<Async>,
+{
+    let commit_head = commits.first().map(|c| c.payload().head());
+    let fragment_head = fragments.first().map(|f| f.payload().head());
+    assert!(
+        commits
+            .iter()
+            .all(|c| Some(c.payload().head()) == commit_head)
+            && fragments
+                .iter()
+                .all(|f| Some(f.payload().head()) == fragment_head),
+        "precondition: the commits, and the fragments, must each share one head"
+    );
+    let expected = (
+        commits.first().map(VerifiedMeta::digest),
+        fragments.first().map(VerifiedMeta::digest),
+    );
+
+    #[allow(clippy::expect_used)]
+    {
+        save_one_by_one_then_reversed(storage, id, &commits, &fragments).await;
+
+        let digests = |records: Records| {
+            let (commits, fragments) = records.into_parts();
+            (
+                commits.iter().map(VerifiedMeta::digest).collect::<Vec<_>>(),
+                fragments
+                    .iter()
+                    .map(VerifiedMeta::digest)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let one = (
+            expected.0.into_iter().collect::<Vec<_>>(),
+            expected.1.into_iter().collect::<Vec<_>>(),
+        );
+        let by_head = storage
+            .load_records(
+                id,
+                commit_head.into_iter().collect(),
+                fragment_head.into_iter().collect(),
+            )
+            .await
+            .expect("load_records failed");
+        assert_eq!(
+            digests(by_head),
+            one,
+            "contract violation: load_records must return only the first payload stored per head"
+        );
+        let all = storage
+            .load_all_records(id)
+            .await
+            .expect("load_all_records failed");
+        assert_eq!(
+            digests(all),
+            one,
+            "contract violation: load_all_records must return only the first payload stored per head"
+        );
+        let (commit_headers, fragment_headers) = storage
+            .load_all_record_headers(id)
+            .await
+            .expect("load_all_record_headers failed")
+            .into_parts();
+        assert_eq!(
+            (
+                commit_headers.iter().map(Digest::hash).collect::<Vec<_>>(),
+                fragment_headers
+                    .iter()
+                    .map(Digest::hash)
+                    .collect::<Vec<_>>(),
+            ),
+            one,
+            "contract violation: load_all_record_headers must return only the first payload stored per head"
+        );
+    }
+}
+
+/// The save half of [`assert_first_payload_wins`]: each record in its own
+/// call, commits before fragments, then all of them in one call in reverse.
+async fn save_one_by_one_then_reversed<Async: FutureForm, Store: Storage<Async>>(
+    storage: &Store,
+    id: SedimentreeId,
+    commits: &[VerifiedMeta<LooseCommit>],
+    fragments: &[VerifiedMeta<Fragment>],
+) {
+    #[allow(clippy::expect_used)]
+    {
+        assert!(
+            !storage
+                .contains_sedimentree_id(id)
+                .await
+                .expect("contains_sedimentree_id failed"),
+            "precondition: tree must not exist before the saves"
+        );
+        for commit in commits {
+            storage
+                .save_records(id, Records::new(vec![commit.clone()], Vec::new()))
+                .await
+                .expect("save_records failed");
+        }
+        for fragment in fragments {
+            storage
+                .save_records(id, Records::new(Vec::new(), vec![fragment.clone()]))
+                .await
+                .expect("save_records failed");
+        }
+        storage
+            .save_records(
+                id,
+                Records::new(
+                    commits.iter().rev().cloned().collect(),
+                    fragments.iter().rev().cloned().collect(),
+                ),
+            )
+            .await
+            .expect("save_records failed");
+    }
 }
 
 /// The delete half of [`assert_records_by_id`]: delete the whole tree.

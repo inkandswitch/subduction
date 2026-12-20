@@ -31,7 +31,7 @@ use sedimentree_core::id::SedimentreeId;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    COMMITS, FRAGMENTS, RedbStorageError, TREES,
+    COMMIT_FIRST, COMMITS, FRAGMENT_FIRST, FRAGMENTS, RedbStorageError, TREES,
     insert::{PendingInsert, insert_compound, stage_external_blob_sync},
 };
 
@@ -198,12 +198,24 @@ fn flush_all(
     {
         let mut commits = txn.open_table(COMMITS)?;
         let mut fragments = txn.open_table(FRAGMENTS)?;
+        let mut commit_first = txn.open_table(COMMIT_FIRST)?;
+        let mut fragment_first = txn.open_table(FRAGMENT_FIRST)?;
         for job in jobs {
             match job.kind {
-                WriteKind::Commit => insert_compound(&mut commits, &job.insert, inline_threshold)?,
-                WriteKind::Fragment => {
-                    insert_compound(&mut fragments, &job.insert, inline_threshold)?;
+                WriteKind::Commit => {
+                    insert_compound(
+                        &mut commits,
+                        &mut commit_first,
+                        &job.insert,
+                        inline_threshold,
+                    )?;
                 }
+                WriteKind::Fragment => insert_compound(
+                    &mut fragments,
+                    &mut fragment_first,
+                    &job.insert,
+                    inline_threshold,
+                )?,
             }
         }
     }
@@ -223,18 +235,16 @@ fn flush_one(
     let txn = db.begin_write()?;
     {
         txn.open_table(TREES)?.insert(job.tree.as_bytes(), ())?;
-        match job.kind {
-            WriteKind::Commit => {
-                insert_compound(&mut txn.open_table(COMMITS)?, &job.insert, inline_threshold)?;
-            }
-            WriteKind::Fragment => {
-                insert_compound(
-                    &mut txn.open_table(FRAGMENTS)?,
-                    &job.insert,
-                    inline_threshold,
-                )?;
-            }
-        }
+        let (records, first) = match job.kind {
+            WriteKind::Commit => (COMMITS, COMMIT_FIRST),
+            WriteKind::Fragment => (FRAGMENTS, FRAGMENT_FIRST),
+        };
+        insert_compound(
+            &mut txn.open_table(records)?,
+            &mut txn.open_table(first)?,
+            &job.insert,
+            inline_threshold,
+        )?;
     }
     txn.commit()?;
     Ok(())

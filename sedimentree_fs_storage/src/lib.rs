@@ -7,9 +7,13 @@
 //! digest is used for file naming within identity subdirectories. The
 //! trait surface uses [`CommitId`] for lookup.
 //!
-//! Under Byzantine equivocation (several payloads sharing one [`CommitId`]),
-//! every load path resolves an identity directory to the same single
-//! representative: the complete pair with the lowest content digest.
+//! A head can hold several payloads (different blobs, say, one of them bad),
+//! up to [`MAX_PAYLOADS_PER_HEAD`]. Every load returns the first one stored:
+//! the pair named by the head directory's `first` file, or, while the head
+//! holds only one payload and so needs no marker, that payload. The marker
+//! is written when a second payload arrives, under a per-head lock, so it is
+//! exact within one process; across processes sharing a directory, it is
+//! best-effort.
 //!
 //! # Storage Layout
 //!
@@ -30,7 +34,8 @@
 //!             ├── commits/
 //!             │   └── {commit_id_hex}/
 //!             │       ├── {digest_hex}.meta   ← Signed<LooseCommit> bytes
-//!             │       └── {digest_hex}.blob   ← Blob bytes
+//!             │       ├── {digest_hex}.blob   ← Blob bytes
+//!             │       └── first               ← first payload's digest hex, once there are two
 //!             └── fragments/
 //!                 └── {fragment_head_hex}/
 //!                     ├── {digest_hex}.meta   ← Signed<Fragment> bytes
@@ -61,6 +66,7 @@ use sedimentree_core::{
 };
 use std::{
     collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::{
@@ -68,7 +74,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use subduction_core::storage::traits::{RecordHeaders, Records, Storage};
+use subduction_core::storage::traits::{MAX_PAYLOADS_PER_HEAD, RecordHeaders, Records, Storage};
 use subduction_crypto::{signed::Signed, verified_meta::VerifiedMeta};
 use thiserror::Error;
 
@@ -79,6 +85,34 @@ static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 /// Name of the directory, under the storage root, that deleted directories
 /// are renamed into before they are removed.
 const TRASH_DIR: &str = "trash";
+
+/// Name of the file, in a head directory, that names the head's first
+/// payload by its digest stem. Written only once a second payload arrives.
+const FIRST_MARKER: &str = "first";
+
+/// Number of process-wide [`HEAD_LOCKS`] stripes.
+const HEAD_LOCK_STRIPES: usize = 64;
+
+/// Serializes installing payloads into one head directory, so the cap count
+/// and the `first` marker see every other install in this process. Striped
+/// by head directory path; held only around a few renames (and, rarely, the
+/// marker write), never across a whole save.
+static HEAD_LOCKS: LazyLock<[BlockingMutex<()>; HEAD_LOCK_STRIPES]> =
+    LazyLock::new(|| core::array::from_fn(|_| BlockingMutex::new(())));
+
+fn lock_head(id_dir: &Path) -> MutexGuard<'static, ()> {
+    let mut hasher = DefaultHasher::new();
+    id_dir.hash(&mut hasher);
+    #[allow(clippy::cast_possible_truncation)]
+    let stripe = (hasher.finish() as usize) % HEAD_LOCK_STRIPES;
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "stripe < HEAD_LOCK_STRIPES by construction"
+    )]
+    HEAD_LOCKS[stripe]
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Content paths this process is writing whose directory entries may not be
 /// durable yet: renamed into place, but the directory not yet fsynced.
@@ -173,9 +207,11 @@ fn write_compound_sync(item: &PendingWrite, in_flight: &InFlight) -> Result<(), 
         Staged::Write(mut staged) => {
             fsync_file_sync(&staged.blob_temp)?;
             fsync_file_sync(&staged.meta_temp)?;
-            staged.rename_into_place()?;
-            // `staged`, and with it the in-flight mark, drops after this.
-            fsync_compound_dirs_sync(item)
+            match staged.install()? {
+                // `staged`, and with it the in-flight mark, drops after this.
+                Installed::Renamed => fsync_compound_dirs_sync(item),
+                Installed::OverCap => Ok(()),
+            }
         }
     }
 }
@@ -189,7 +225,8 @@ fn write_compound_sync(item: &PendingWrite, in_flight: &InFlight) -> Result<(), 
 ///   1. stage every item (CAS check + write temps, no fsync)
 ///   2. fsync all temps in parallel: group commit coalesces concurrent fsyncs
 ///      into shared journal transactions
-///   3. rename all temps into place (blob before meta per item)
+///   3. install each item: rename its temps into place (blob before meta),
+///      or drop it if its head is at [`MAX_PAYLOADS_PER_HEAD`]
 ///   4. fsync each touched directory exactly once, in parallel, including
 ///      those of present items another call is still writing
 ///
@@ -225,7 +262,9 @@ fn write_compounds_sync(
     fsync_paths_parallel_sync(&temp_paths)?;
 
     for s in &mut staged {
-        s.rename_into_place()?;
+        if s.install()? == Installed::OverCap {
+            continue;
+        }
         dirs.insert(s.item.id_dir.as_path());
         if let Some(parent) = s.item.id_dir.parent() {
             dirs.insert(parent);
@@ -272,16 +311,78 @@ struct StagedWrite<'a> {
     _writing: InFlightGuard,
 }
 
+/// What [`StagedWrite::install`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Installed {
+    /// The pair is in place; its directories still need an fsync.
+    Renamed,
+
+    /// The head already holds [`MAX_PAYLOADS_PER_HEAD`] other payloads, so
+    /// this one was dropped. Its temps are removed when it drops.
+    OverCap,
+}
+
 impl StagedWrite<'_> {
-    /// Rename both temp files to their final CAS paths: blob before meta,
-    /// since the `.meta`'s existence is the marker that the compound item is
-    /// complete. Call only after both temps are fsynced.
-    fn rename_into_place(&mut self) -> Result<(), FsStorageError> {
+    /// Rename both temp files to their final CAS paths, blob before meta
+    /// (the `.meta`'s existence is the marker that the pair is complete),
+    /// unless the head is full. Call only after both temps are fsynced.
+    ///
+    /// Runs under the head's lock. A head's first payload needs no marker.
+    /// When another payload is already there and no valid marker names it,
+    /// this writes one, durably, before its own `.meta` appears: loads never
+    /// see two payloads for a head without knowing which came first.
+    fn install(&mut self) -> Result<Installed, FsStorageError> {
+        let _head = lock_head(&self.item.id_dir);
+        let own = pair_stem(&self.item.meta_path);
+        let names = list_dir_names_sync(&self.item.id_dir)?.unwrap_or_default();
+        let others: Vec<&str> = complete_pair_stems_sorted(&names)
+            .into_iter()
+            .filter(|stem| Some(*stem) != own)
+            .collect();
+
+        if others.len() >= MAX_PAYLOADS_PER_HEAD {
+            tracing::warn!(
+                dir = %self.item.id_dir.display(),
+                "dropping a payload: its head already holds the most payloads kept"
+            );
+            return Ok(Installed::OverCap);
+        }
+
+        if let Some(lowest) = others.first()
+            && marked_stem(&self.item.id_dir, &names).is_none()
+        {
+            write_first_marker_sync(&self.item.id_dir, lowest)?;
+        }
+
         std::fs::rename(&self.blob_temp, &self.item.blob_path)?;
         std::fs::rename(&self.meta_temp, &self.item.meta_path)?;
         self.renamed = true;
-        Ok(())
+        Ok(Installed::Renamed)
     }
+}
+
+/// The digest stem of a `{digest}.meta` path.
+fn pair_stem(meta_path: &Path) -> Option<&str> {
+    meta_path.file_stem().and_then(|stem| stem.to_str())
+}
+
+/// Durably name `stem` as the first payload of the head in `dir`: write a
+/// temp, fsync it, rename it over any stale marker, then fsync `dir`. The
+/// directory fsync also makes the named pair's own entries durable, since
+/// they live in the same directory. Must be called from a blocking context.
+fn write_first_marker_sync(dir: &Path, stem: &str) -> Result<(), FsStorageError> {
+    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let temp = dir.join(format!("{FIRST_MARKER}.{nonce}.tmp"));
+    std::fs::write(&temp, stem)?;
+    let written = fsync_file_sync(&temp).and_then(|()| {
+        std::fs::rename(&temp, dir.join(FIRST_MARKER))?;
+        Ok(())
+    });
+    if written.is_err() {
+        std::fs::remove_file(&temp).ok();
+    }
+    written?;
+    fsync_dir_sync(dir)
 }
 
 impl Drop for StagedWrite<'_> {
@@ -613,7 +714,7 @@ async fn read_all_compound_parallel(parent: PathBuf) -> Result<Vec<RawCompound>,
     }
 }
 
-/// Read the lowest-content-digest compound item from each of the given
+/// Read the first payload's compound item from each of the given
 /// `(name, <id>/ dir)` entries, fanned across blocking tasks in chunks of
 /// [`READ_CHUNK_SIZE`] (so at most one hop for a small set). Absent
 /// directories, and directories holding no complete pair, are skipped.
@@ -683,13 +784,8 @@ fn list_dir_names_sync(dir: &Path) -> Result<Option<Vec<String>>, FsStorageError
 /// Content-digest stems of every *complete* `.meta` + `.blob` pair in a
 /// directory listing, sorted ascending.
 ///
-/// The CAS filename stem is the blob's content digest, so the sort is a
-/// deterministic order independent of `readdir`. Both the full
-/// ([`read_first_meta_blob_pair_sync`]) and metadata-only
-/// ([`read_first_meta_only_sync`]) readers take the smallest stem, so they
-/// resolve a Byzantine-equivocating identity dir (≥2 complete pairs sharing
-/// one id) to the *same* representative — keeping metadata-only hydration in
-/// lockstep with the full load regardless of directory-iteration order.
+/// The CAS filename stem is the record's digest, so the sort is a
+/// deterministic order independent of `readdir`.
 fn complete_pair_stems_sorted(names: &[String]) -> Vec<&str> {
     let mut stems: Vec<&str> = names
         .iter()
@@ -704,16 +800,41 @@ fn complete_pair_stems_sorted(names: &[String]) -> Vec<&str> {
     stems
 }
 
-/// Synchronously read the lowest-content-digest complete `.meta` + `.blob`
-/// pair from `dir` (see [`complete_pair_stems_sorted`] for why the choice is
-/// deterministic). Returns `None` if the directory is absent or holds no
-/// complete pair. Must be called from a blocking context.
+/// The stem the `first` marker in `dir` names, if it names a complete pair
+/// in `names` (the listing of `dir`). A missing, unreadable or stale marker
+/// gives `None`. Must be called from a blocking context.
+fn marked_stem<'a>(dir: &Path, names: &'a [String]) -> Option<&'a str> {
+    if !names.iter().any(|name| name == FIRST_MARKER) {
+        return None;
+    }
+    let marked = std::fs::read_to_string(dir.join(FIRST_MARKER)).ok()?;
+    complete_pair_stems_sorted(names)
+        .into_iter()
+        .find(|stem| *stem == marked.trim())
+}
+
+/// Complete pair stems in the order loads try them: the marked first
+/// payload, then the rest by digest. A head with one payload has no marker,
+/// and loads never see a second payload without one (see
+/// [`StagedWrite::install`]); the digest order only matters after a crash.
+fn load_order<'a>(dir: &Path, names: &'a [String]) -> Vec<&'a str> {
+    let mut stems = complete_pair_stems_sorted(names);
+    if let Some(marked) = marked_stem(dir, names) {
+        stems.retain(|stem| *stem != marked);
+        stems.insert(0, marked);
+    }
+    stems
+}
+
+/// Synchronously read the first payload's `.meta` + `.blob` pair from `dir`
+/// (see [`load_order`]). Returns `None` if the directory is absent or holds
+/// no complete pair. Must be called from a blocking context.
 fn read_first_meta_blob_pair_sync(dir: &Path) -> Result<Option<MetaBlobPair>, FsStorageError> {
     let Some(names) = list_dir_names_sync(dir)? else {
         return Ok(None);
     };
 
-    for stem in complete_pair_stems_sorted(&names) {
+    for stem in load_order(dir, &names) {
         let meta_path = dir.join(format!("{stem}.meta"));
         let blob_path = dir.join(format!("{stem}.blob"));
 
@@ -735,24 +856,23 @@ fn read_first_meta_blob_pair_sync(dir: &Path) -> Result<Option<MetaBlobPair>, Fs
     Ok(None)
 }
 
-/// Synchronously read the lowest-content-digest `.meta` from `dir` whose
-/// sibling `.blob` exists — **without reading the blob's contents**. Returns
-/// `None` if the directory is absent or holds no complete pair.
+/// Synchronously read the first payload's `.meta` from `dir` whose sibling
+/// `.blob` exists — **without reading the blob's contents**. Returns `None`
+/// if the directory is absent or holds no complete pair.
 ///
 /// Blob existence is checked from the directory listing itself (the `.meta`
 /// and `.blob` live in the same `<id>/` dir we already `read_dir`), so the
 /// parity check costs no extra syscall — no per-item `stat`, no blob-inode
-/// fault on a cold cache. Selection is deterministic and identical to
-/// [`read_first_meta_blob_pair_sync`] (both take the smallest
-/// [`complete_pair_stems_sorted`] stem), so metadata-only hydration sees
-/// exactly the item the full load would, even under Byzantine equivocation.
+/// fault on a cold cache. Selection is identical to
+/// [`read_first_meta_blob_pair_sync`] (both follow [`load_order`]), so
+/// metadata-only hydration sees exactly the item the full load would.
 /// Must be called from a blocking context.
 fn read_first_meta_only_sync(dir: &Path) -> Result<Option<Vec<u8>>, FsStorageError> {
     let Some(names) = list_dir_names_sync(dir)? else {
         return Ok(None);
     };
 
-    for stem in complete_pair_stems_sorted(&names) {
+    for stem in load_order(dir, &names) {
         match std::fs::read(dir.join(format!("{stem}.meta"))) {
             Ok(data) => return Ok(Some(data)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

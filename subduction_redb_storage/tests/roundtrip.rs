@@ -716,52 +716,44 @@ async fn default_threshold_boundary_dispatch() -> testresult::TestResult {
     Ok(())
 }
 
-/// Byzantine equivocation: two payloads sharing one `CommitId` (different
-/// parents/blob ⇒ different content digest) coexist as distinct keys —
-/// the digest suffix in the composite key keeps both. Bulk loads and
-/// by-id loads return both.
-///
-/// Note this deliberately diverges from the filesystem backend, which
-/// returns a single (readdir-order) pair per commit id — see
-/// `sedimentree_fs_storage/tests/roundtrip.rs::equivocating_commits_resolve_to_one_item`.
+/// Loads return the first payload stored for a head, however many later
+/// payloads arrive and in whatever order (through the group-commit writer
+/// one at a time, then in one batch), and a head keeps at most
+/// `MAX_PAYLOADS_PER_HEAD` payloads. Blobs straddle the inline threshold.
 #[tokio::test]
-async fn equivocating_commits_coexist() -> testresult::TestResult {
+async fn first_payload_wins_conformance() -> testresult::TestResult {
+    use subduction_core::storage::{conformance, traits::MAX_PAYLOADS_PER_HEAD};
+
     let dir = tempfile::tempdir()?;
-    let storage = RedbStorage::new(dir.path())?;
+    let storage = RedbStorage::with_inline_threshold(dir.path(), 64)?;
     let signer = test_signer();
     let id = SedimentreeId::new([0x8E; 32]);
     let head = CommitId::new([0x77; 32]);
 
-    let blob_a = vec![0xAA; 16];
-    let blob_b = vec![0xBB; 16];
-    let first = seal_commit(&signer, id, head, blob_a.clone()).await;
-    let second = seal_commit(&signer, id, head, blob_b.clone()).await;
+    let variants = u8::try_from(MAX_PAYLOADS_PER_HEAD + 2)?;
+    let mut commits = Vec::new();
+    let mut fragments = Vec::new();
+    for n in 0..variants {
+        let len = if n % 2 == 0 { 16 } else { 256 };
+        commits.push(seal_commit(&signer, id, head, vec![n; len]).await);
+        fragments.push(seal_fragment(&signer, id, head, vec![n; len]).await);
+    }
+    // Store a payload that sorts late first, so "first" can't be "lowest".
+    commits.sort_by_key(|c| std::cmp::Reverse(c.digest()));
+    fragments.sort_by_key(|f| std::cmp::Reverse(f.digest()));
 
-    save_commit(&storage, id, first).await?;
-    save_commit(&storage, id, second).await?;
+    conformance::assert_first_payload_wins::<Sendable, _>(&storage, id, commits, fragments).await;
 
-    let loaded = load_commits(&storage, id).await?;
+    let kept: Vec<usize> = storage
+        .inspect_find_head(head, false)
+        .await?
+        .iter()
+        .map(|location| location.variants)
+        .collect();
     assert_eq!(
-        loaded.len(),
-        2,
-        "equivocating payloads must coexist under one commit id"
-    );
-    let blobs: BTreeSet<_> = loaded.iter().map(|v| v.blob().contents().clone()).collect();
-    assert_eq!(
-        blobs,
-        BTreeSet::from([blob_a.clone(), blob_b.clone()]),
-        "both equivocating payloads must be retrievable"
-    );
-
-    let (by_id, _) =
-        Storage::<Sendable>::load_records(&storage, id, Set::from_iter([head]), Set::new())
-            .await?
-            .into_parts();
-    let by_id_blobs: BTreeSet<_> = by_id.iter().map(|v| v.blob().contents().clone()).collect();
-    assert_eq!(
-        by_id_blobs,
-        BTreeSet::from([blob_a, blob_b]),
-        "a by-id load must return every equivocating payload stored under the id"
+        kept,
+        vec![MAX_PAYLOADS_PER_HEAD; 2],
+        "a commit head and a fragment head each keep at most MAX_PAYLOADS_PER_HEAD payloads"
     );
 
     Ok(())
@@ -931,18 +923,14 @@ async fn headers_match_full_load() -> testresult::TestResult {
     Ok(())
 }
 
-/// Representative parity for an equivocating id that *straddles* the inline
-/// threshold: two payloads share one `CommitId`, one blob inline and one
-/// external. The full load (`load_all_records`) and the header load
-/// (`load_all_record_headers`) must resolve to the *same* first-wins
-/// representative — both in content-digest (composite-key) order — so a
-/// hydrating caller can't pick different winners from the two paths.
+/// Payload parity for a head whose two payloads *straddle* the inline
+/// threshold, one blob inline and one external: the full load
+/// (`load_all_records`) and the header load (`load_all_record_headers`) must
+/// return the same payload.
 ///
 /// The shared head is chosen so the inline payload has the *higher* content
-/// digest; an inline-before-external ordering in the full load would then
-/// pick the inline payload while the key-ordered header load picks the
-/// external one, diverging. Regression guard for that ordering bug (the full
-/// load now also returns in composite-key order).
+/// digest, so a load that ordered inline payloads before external ones would
+/// pick a different payload than one in key order.
 #[tokio::test]
 async fn equivocating_straddle_resolves_same_representative() -> testresult::TestResult {
     use sedimentree_core::crypto::digest::Digest;
@@ -977,10 +965,9 @@ async fn equivocating_straddle_resolves_same_representative() -> testresult::Tes
     save_commit(&storage, id, large).await?;
 
     let full = load_commits(&storage, id).await?;
-    assert_eq!(full.len(), 2, "equivocating payloads must coexist");
+    assert_eq!(full.len(), 1, "loads return one payload per head");
 
-    // Strengthened conformance compares first-wins representatives, so this
-    // fails if the two load paths disagree on the straddling id.
+    // Fails if the two load paths disagree on the straddling id.
     conformance::assert_headers_match_full_load::<Sendable, _>(&storage, id).await;
 
     Ok(())

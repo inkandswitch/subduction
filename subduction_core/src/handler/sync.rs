@@ -925,9 +925,9 @@ impl<
                 .map_err(IoError::Storage)?
                 .for_cache::<Async, _>(&self.minimized_tree_store, seen);
 
-            // Byzantine duplicates (multiple payloads per id) resolve
-            // first-loaded-wins — the same policy for commits and
-            // fragments, in both the crossover and slow paths.
+            // Storage returns one payload per head; keep the first per head
+            // anyway, so a backend that breaks that can't put two payloads
+            // for one head in a response.
             let (commits, fragments) = records.into_parts();
             let mut commit_by_id: Map<CommitId, VerifiedMeta<LooseCommit>> = Map::new();
             for vm in commits {

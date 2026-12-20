@@ -472,8 +472,8 @@ where
 /// The blob of `record` if the payload stored at its head has a blob with
 /// `digest`.
 ///
-/// Under equivocation, storage can return a different payload with the same
-/// head, so the loaded payload's digest is checked.
+/// Storage returns the first payload stored for a head, which may not be the
+/// one with `digest`, so the loaded payload's digest is checked.
 pub(crate) async fn load_record_blob<Async: FutureForm, Store: Storage<Async>>(
     fetcher: &Fetcher<Async, Store>,
     record: RecordHead,
@@ -612,9 +612,8 @@ impl Count {
 /// Look up a blob from local storage by its digest.
 ///
 /// Loads every stored record with its blob and returns the first blob with
-/// `digest`, checking commits before fragments. Matching is by blob content
-/// digest, so the right blob is found even under equivocation (two payloads
-/// with the same head but different blobs).
+/// `digest`, checking commits before fragments. Only the first payload
+/// stored for each head is served, so a later payload's blob is not found.
 pub(crate) async fn get_blob<Async: FutureForm, Store: Storage<Async>>(
     fetcher: &Fetcher<Async, Store>,
     digest: Digest<Blob>,

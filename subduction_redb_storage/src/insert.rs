@@ -12,13 +12,14 @@ use redb::ReadableTable;
 use sedimentree_core::{
     blob::has_meta::HasBlobMeta, fragment::Fragment, id::SedimentreeId, loose_commit::LooseCommit,
 };
+use subduction_core::storage::traits::MAX_PAYLOADS_PER_HEAD;
 use subduction_crypto::verified_meta::VerifiedMeta;
 
 use crate::{
     blob_store::write_blob_file_sync,
     codec::{encode_external, encode_inline},
     error::RedbStorageError,
-    key::{Key96, key96},
+    key::{Key96, digest_of, head_key_of, head_range_of, key96},
 };
 
 /// Resolved write for one item: key + byte payloads + the blob's own
@@ -101,16 +102,39 @@ pub(crate) fn stage_external_blob_sync(
 
 /// Insert one compound item (CAS: no-op if the key already exists).
 ///
+/// A head keeps at most [`MAX_PAYLOADS_PER_HEAD`] payloads; one beyond that
+/// is dropped. The first payload for a head needs no `first` entry; when a
+/// later one arrives and none exists yet, the head's lowest key, which loads
+/// have been returning, is pinned in `first` in the same transaction.
+///
 /// Pure B+tree work: any external blob file must already have been staged
 /// via [`stage_external_blobs_sync`] before the surrounding transaction
 /// commits.
 pub(crate) fn insert_compound(
     table: &mut redb::Table<'_, &'static [u8; 96], &'static [u8]>,
+    first: &mut redb::Table<'_, &'static [u8; 64], &'static [u8; 32]>,
     item: &PendingInsert,
     inline_threshold: usize,
 ) -> Result<(), RedbStorageError> {
     if table.get(&item.key)?.is_some() {
         return Ok(());
+    }
+
+    let (lo, hi) = head_range_of(&item.key);
+    let existing: Vec<[u8; 32]> = table
+        .range::<&[u8; 96]>(&lo..=&hi)?
+        .take(MAX_PAYLOADS_PER_HEAD)
+        .map(|entry| entry.map(|(key, _)| digest_of(key.value())))
+        .collect::<Result<_, _>>()?;
+    if existing.len() >= MAX_PAYLOADS_PER_HEAD {
+        tracing::warn!("dropping a payload: its head already holds the most payloads kept");
+        return Ok(());
+    }
+    let head = head_key_of(&item.key);
+    if let Some(lowest) = existing.first()
+        && first.get(&head)?.is_none()
+    {
+        first.insert(&head, lowest)?;
     }
 
     if item.blob.len() > inline_threshold {

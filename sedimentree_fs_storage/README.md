@@ -50,7 +50,7 @@ let headers = Storage::<Sendable>::load_all_record_headers(&storage, sedimentree
 - Batched saves: `save_records` fsyncs a batch in parallel, so the journal's group commit amortizes the cost
 - Parallel, chunked reads for large trees
 - Header-only loads (`load_all_record_headers`) that never read blob files
-- Deterministic resolution of Byzantine equivocation: when several payloads share one id, every load picks the one with the lowest content digest
+- Several payloads per head (up to `MAX_PAYLOADS_PER_HEAD`), with every load returning the first one stored: a `first` file in the head's directory names it once a second payload arrives
 - In-memory cache of `SedimentreeId`s, rebuilt from the directory layout on open
 - Implements both `Storage<Sendable>` and `Storage<Local>`
 
