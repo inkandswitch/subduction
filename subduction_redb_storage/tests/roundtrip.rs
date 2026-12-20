@@ -718,11 +718,11 @@ async fn default_threshold_boundary_dispatch() -> testresult::TestResult {
 
 /// Loads return the first payload stored for a head, however many later
 /// payloads arrive and in whatever order (through the group-commit writer
-/// one at a time, then in one batch), and a head keeps at most
-/// `MAX_PAYLOADS_PER_HEAD` payloads. Blobs straddle the inline threshold.
+/// one at a time, then in one batch), and a head keeps every distinct
+/// payload. Blobs straddle the inline threshold.
 #[tokio::test]
 async fn first_payload_wins_conformance() -> testresult::TestResult {
-    use subduction_core::storage::{conformance, traits::MAX_PAYLOADS_PER_HEAD};
+    use subduction_core::storage::conformance;
 
     let dir = tempfile::tempdir()?;
     let storage = RedbStorage::with_inline_threshold(dir.path(), 64)?;
@@ -730,7 +730,7 @@ async fn first_payload_wins_conformance() -> testresult::TestResult {
     let id = SedimentreeId::new([0x8E; 32]);
     let head = CommitId::new([0x77; 32]);
 
-    let variants = u8::try_from(MAX_PAYLOADS_PER_HEAD + 2)?;
+    let variants = 6u8;
     let mut commits = Vec::new();
     let mut fragments = Vec::new();
     for n in 0..variants {
@@ -752,8 +752,8 @@ async fn first_payload_wins_conformance() -> testresult::TestResult {
         .collect();
     assert_eq!(
         kept,
-        vec![MAX_PAYLOADS_PER_HEAD; 2],
-        "a commit head and a fragment head each keep at most MAX_PAYLOADS_PER_HEAD payloads"
+        vec![usize::from(variants); 2],
+        "a commit head and a fragment head each keep every distinct payload"
     );
 
     Ok(())

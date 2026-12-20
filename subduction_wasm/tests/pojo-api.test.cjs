@@ -892,7 +892,7 @@ test('built-in storages hold a tree exactly while it has records', async t => {
     }
 });
 
-test('built-in storages serve the first payload stored per head and keep at most four', async t => {
+test('built-in storages serve the first payload stored per head', async t => {
     const db = await createIndexedDbStorage(indexedDB, `first-${Date.now()}`);
     t.after(() => db.close());
     // Several payloads for head 3: digests 0x10.. and signed bytes n.
@@ -902,7 +902,7 @@ test('built-in storages serve the first payload stored per head and keep at most
         // A payload that sorts last is stored first, so "first" can't be "lowest".
         await storage.saveRecords(id(2), { commits: [rec(5)], fragments: [rec(5)] });
         for (const n of [1, 2, 3]) await storage.saveRecords(id(2), { commits: [rec(n)], fragments: [] });
-        // The head is now full: a fifth payload is dropped without an error.
+        // More payloads, and a repeat, in one call.
         await storage.saveRecords(id(2), { commits: [rec(4), rec(1)], fragments: [rec(4), rec(1)] });
         const one = { commits: [out(5)], fragments: [out(5)] };
         assert.deepEqual(await storage.loadRecords(id(2), { commits: [id(3)], fragments: [id(3)] }), one);

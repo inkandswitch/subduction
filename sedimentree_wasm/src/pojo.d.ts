@@ -61,8 +61,8 @@ export interface RecordMetas { commits: Uint8Array[]; fragments: Uint8Array[] }
  * A record is a commit or fragment with its blob. Each record and its blob
  * are stored together or not at all, and saving a record already stored is a
  * no-op. A head can have several records (different blobs, say, one of them
- * bad): keep every distinct one, by digest, up to 4 per head, drop any
- * beyond that, and remember which was stored first. Every load returns
+ * bad): keep every distinct one, by digest, and remember which was stored
+ * first. Every load returns
  * exactly one record per head: the first one stored. */
 export interface SedimentreeStorage {
     /** Save records. A sedimentree exists exactly when it has a record;

@@ -18,7 +18,7 @@ use siphasher::sip::SipHasher24;
 use subduction_crypto::{signed::Signed, verified_meta::VerifiedMeta};
 use thiserror::Error;
 
-use super::traits::{MAX_PAYLOADS_PER_HEAD, RecordHeaders, Records, Storage};
+use super::traits::{RecordHeaders, Records, Storage};
 
 /// Number of lock shards for the commit and fragment stores.
 ///
@@ -283,8 +283,8 @@ impl<Async: FutureForm> Storage<Async> for MemoryStorage {
 }
 
 impl<T: Schema + EncodeFields + DecodeFields + HasBlobMeta + Headed> Sharded<Digest<T>, T> {
-    /// Store each new payload after any already stored for its head, up to
-    /// [`MAX_PAYLOADS_PER_HEAD`]; a payload already stored is a no-op.
+    /// Store each new payload after any already stored for its head; a
+    /// payload already stored is a no-op.
     async fn insert_all(&self, sedimentree_id: SedimentreeId, records: Vec<VerifiedMeta<T>>) {
         if records.is_empty() {
             return;
@@ -295,9 +295,7 @@ impl<T: Schema + EncodeFields + DecodeFields + HasBlobMeta + Headed> Sharded<Dig
         for verified in records {
             let digest = verified.digest();
             let payloads = tree.entry(verified.payload().head()).or_default();
-            if payloads.len() >= MAX_PAYLOADS_PER_HEAD
-                || payloads.iter().any(|(stored, _, _)| *stored == digest)
-            {
+            if payloads.iter().any(|(stored, _, _)| *stored == digest) {
                 continue;
             }
             let (signed, _payload, blob) = verified.into_full_parts();
@@ -588,23 +586,23 @@ mod tests {
             .await;
     }
 
-    /// Loads return the first payload stored for a head; later payloads,
-    /// past the cap too, never displace it, and the cap bounds what is kept.
+    /// Loads return the first payload stored for a head, later payloads never
+    /// displace it, and every distinct payload is kept.
     #[cfg(feature = "test_utils")]
     #[tokio::test]
-    async fn first_payload_wins_and_the_cap_holds() {
+    async fn first_payload_wins_and_every_payload_is_kept() {
         use alloc::{collections::BTreeSet, vec};
 
         use sedimentree_core::blob::{Blob, verified::VerifiedBlobMeta};
         use subduction_crypto::signer::memory::MemorySigner;
 
-        use crate::storage::{conformance, traits::MAX_PAYLOADS_PER_HEAD};
+        use crate::storage::conformance;
 
         let signer = MemorySigner::from_bytes(&[42u8; 32]);
         let store = MemoryStorage::new();
         let id = sid(0x25);
         let head = CommitId::new([0x11; 32]);
-        let variants = u8::try_from(MAX_PAYLOADS_PER_HEAD + 2).expect("small cap");
+        let variants = 6u8;
 
         let mut commits = Vec::new();
         let mut fragments = Vec::new();
@@ -645,7 +643,7 @@ mod tests {
             commits.get(&id).and_then(|t| t.get(&head)).map(Vec::len),
             fragments.get(&id).and_then(|t| t.get(&head)).map(Vec::len),
         ] {
-            assert_eq!(kept, Some(MAX_PAYLOADS_PER_HEAD));
+            assert_eq!(kept, Some(usize::from(variants)));
         }
     }
 

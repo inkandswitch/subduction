@@ -62,9 +62,6 @@ function lookup(tree, ids) {
     return [id(tree), heads(commits, 'commits'), heads(fragments, 'fragments')];
 }
 
-// Mirrors `MAX_PAYLOADS_PER_HEAD` in `subduction_core::storage::traits`.
-const MAX_PAYLOADS_PER_HEAD = 4;
-
 // Rows grouped by head, each group in input order.
 function byHead(rows) {
     const groups = new Map();
@@ -82,13 +79,12 @@ function firsts(rows) {
     return [...byHead(rows).values()].map(first);
 }
 // The rows to add to one head that already stores `stored`: new digests, in
-// input order, up to the cap, numbered after the stored rows.
+// input order, numbered after the stored rows.
 function additions(stored, incoming) {
     const kept = new Set(stored.map(r => r.digest));
     let order = stored.reduce((next, r) => Math.max(next, r.order + 1), 0);
     const out = [];
     for (const r of incoming) {
-        if (kept.size >= MAX_PAYLOADS_PER_HEAD) break;
         if (kept.has(r.digest)) continue;
         kept.add(r.digest);
         out.push({ ...r, order: order++ });
@@ -251,7 +247,7 @@ export async function indexedDbStorage(factory, name, digests) {
     }
     // Add each head's new rows after reading what it stores, in the same
     // transaction: readwrite transactions on the same stores never overlap,
-    // across tabs too, so "first stored" and the cap are exact.
+    // across tabs too, so "first stored" is exact.
     async function addAll(store, tree, rows) {
         await Promise.all([...byHead(rows)].map(async ([head, incoming]) => {
             const stored = await request(store.index(HEAD_INDEX).getAll([tree, head]));

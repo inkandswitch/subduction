@@ -262,10 +262,7 @@ pub async fn assert_records_by_id<Async, Store>(
 /// digests; `id` must not exist yet. Each record is saved in its own call,
 /// in order (commits before fragments), then all of them again in one call
 /// in reverse order. Every load must then return only `commits[0]` and
-/// `fragments[0]`. Pass more than [`MAX_PAYLOADS_PER_HEAD`] records to check
-/// that payloads beyond the cap are dropped without an error.
-///
-/// [`MAX_PAYLOADS_PER_HEAD`]: super::traits::MAX_PAYLOADS_PER_HEAD
+/// `fragments[0]`.
 ///
 /// # Panics
 ///

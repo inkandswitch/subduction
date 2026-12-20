@@ -20,7 +20,7 @@ use sedimentree_core::{
 use sedimentree_fs_storage::{FsStorage, FsStorageError};
 use subduction_core::storage::{
     conformance,
-    traits::{MAX_PAYLOADS_PER_HEAD, Records, Storage},
+    traits::{Records, Storage},
 };
 use subduction_crypto::{signer::memory::MemorySigner, verified_meta::VerifiedMeta};
 
@@ -831,8 +831,8 @@ async fn concurrent_saves_through_cloned_handles_all_land() -> testresult::TestR
 }
 
 /// Loads return the first payload stored for a head, however many later
-/// payloads arrive and in whatever order, the head keeps at most
-/// `MAX_PAYLOADS_PER_HEAD`, and the choice survives a reopen.
+/// payloads arrive and in whatever order, the head keeps every distinct
+/// payload, and the choice survives a reopen.
 #[tokio::test]
 async fn first_payload_wins_conformance() -> testresult::TestResult {
     let dir = tempfile::tempdir()?;
@@ -841,7 +841,7 @@ async fn first_payload_wins_conformance() -> testresult::TestResult {
     let id = make_sedimentree_id(0x74);
     let head = CommitId::new([0x77; 32]);
 
-    let variants = u8::try_from(MAX_PAYLOADS_PER_HEAD + 2)?;
+    let variants = 6u8;
     let mut commits = Vec::new();
     let mut fragments = Vec::new();
     for n in 0..variants {
@@ -861,8 +861,8 @@ async fn first_payload_wins_conformance() -> testresult::TestResult {
             .join(hex::encode(head.as_bytes()));
         assert_eq!(
             find_meta_files(&head_dir).len(),
-            MAX_PAYLOADS_PER_HEAD,
-            "a head keeps at most MAX_PAYLOADS_PER_HEAD payloads"
+            usize::from(variants),
+            "a head keeps every distinct payload"
         );
     }
 

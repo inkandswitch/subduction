@@ -7,8 +7,8 @@
 //! digest is used for file naming within identity subdirectories. The
 //! trait surface uses [`CommitId`] for lookup.
 //!
-//! A head can hold several payloads (different blobs, say, one of them bad),
-//! up to [`MAX_PAYLOADS_PER_HEAD`]. Every load returns the first one stored:
+//! A head can hold several payloads (different blobs, say, one of them bad).
+//! Every load returns the first one stored:
 //! the pair named by the head directory's `first` file, or, while the head
 //! holds only one payload and so needs no marker, that payload. The marker
 //! is written when a second payload arrives, under a per-head lock, so it is
@@ -74,7 +74,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use subduction_core::storage::traits::{MAX_PAYLOADS_PER_HEAD, RecordHeaders, Records, Storage};
+use subduction_core::storage::traits::{RecordHeaders, Records, Storage};
 use subduction_crypto::{signed::Signed, verified_meta::VerifiedMeta};
 use thiserror::Error;
 
@@ -93,8 +93,8 @@ const FIRST_MARKER: &str = "first";
 /// Number of process-wide [`HEAD_LOCKS`] stripes.
 const HEAD_LOCK_STRIPES: usize = 64;
 
-/// Serializes installing payloads into one head directory, so the cap count
-/// and the `first` marker see every other install in this process. Striped
+/// Serializes installing payloads into one head directory, so the `first`
+/// marker sees every other install in this process. Striped
 /// by head directory path; held only around a few renames (and, rarely, the
 /// marker write), never across a whole save.
 static HEAD_LOCKS: LazyLock<[BlockingMutex<()>; HEAD_LOCK_STRIPES]> =
@@ -207,11 +207,9 @@ fn write_compound_sync(item: &PendingWrite, in_flight: &InFlight) -> Result<(), 
         Staged::Write(mut staged) => {
             fsync_file_sync(&staged.blob_temp)?;
             fsync_file_sync(&staged.meta_temp)?;
-            match staged.install()? {
-                // `staged`, and with it the in-flight mark, drops after this.
-                Installed::Renamed => fsync_compound_dirs_sync(item),
-                Installed::OverCap => Ok(()),
-            }
+            staged.install()?;
+            // `staged`, and with it the in-flight mark, drops after this.
+            fsync_compound_dirs_sync(item)
         }
     }
 }
@@ -225,8 +223,7 @@ fn write_compound_sync(item: &PendingWrite, in_flight: &InFlight) -> Result<(), 
 ///   1. stage every item (CAS check + write temps, no fsync)
 ///   2. fsync all temps in parallel: group commit coalesces concurrent fsyncs
 ///      into shared journal transactions
-///   3. install each item: rename its temps into place (blob before meta),
-///      or drop it if its head is at [`MAX_PAYLOADS_PER_HEAD`]
+///   3. install each item: rename its temps into place (blob before meta)
 ///   4. fsync each touched directory exactly once, in parallel, including
 ///      those of present items another call is still writing
 ///
@@ -262,9 +259,7 @@ fn write_compounds_sync(
     fsync_paths_parallel_sync(&temp_paths)?;
 
     for s in &mut staged {
-        if s.install()? == Installed::OverCap {
-            continue;
-        }
+        s.install()?;
         dirs.insert(s.item.id_dir.as_path());
         if let Some(parent) = s.item.id_dir.parent() {
             dirs.insert(parent);
@@ -311,44 +306,25 @@ struct StagedWrite<'a> {
     _writing: InFlightGuard,
 }
 
-/// What [`StagedWrite::install`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Installed {
-    /// The pair is in place; its directories still need an fsync.
-    Renamed,
-
-    /// The head already holds [`MAX_PAYLOADS_PER_HEAD`] other payloads, so
-    /// this one was dropped. Its temps are removed when it drops.
-    OverCap,
-}
-
 impl StagedWrite<'_> {
     /// Rename both temp files to their final CAS paths, blob before meta
-    /// (the `.meta`'s existence is the marker that the pair is complete),
-    /// unless the head is full. Call only after both temps are fsynced.
+    /// (the `.meta`'s existence is the marker that the pair is complete).
+    /// Call only after both temps are fsynced. Its directories still need an
+    /// fsync afterwards.
     ///
     /// Runs under the head's lock. A head's first payload needs no marker.
     /// When another payload is already there and no valid marker names it,
     /// this writes one, durably, before its own `.meta` appears: loads never
     /// see two payloads for a head without knowing which came first.
-    fn install(&mut self) -> Result<Installed, FsStorageError> {
+    fn install(&mut self) -> Result<(), FsStorageError> {
         let _head = lock_head(&self.item.id_dir);
         let own = pair_stem(&self.item.meta_path);
         let names = list_dir_names_sync(&self.item.id_dir)?.unwrap_or_default();
-        let others: Vec<&str> = complete_pair_stems_sorted(&names)
+        let lowest_other = complete_pair_stems_sorted(&names)
             .into_iter()
-            .filter(|stem| Some(*stem) != own)
-            .collect();
+            .find(|stem| Some(*stem) != own);
 
-        if others.len() >= MAX_PAYLOADS_PER_HEAD {
-            tracing::warn!(
-                dir = %self.item.id_dir.display(),
-                "dropping a payload: its head already holds the most payloads kept"
-            );
-            return Ok(Installed::OverCap);
-        }
-
-        if let Some(lowest) = others.first()
+        if let Some(lowest) = lowest_other
             && marked_stem(&self.item.id_dir, &names).is_none()
         {
             write_first_marker_sync(&self.item.id_dir, lowest)?;
@@ -357,7 +333,7 @@ impl StagedWrite<'_> {
         std::fs::rename(&self.blob_temp, &self.item.blob_path)?;
         std::fs::rename(&self.meta_temp, &self.item.meta_path)?;
         self.renamed = true;
-        Ok(Installed::Renamed)
+        Ok(())
     }
 }
 

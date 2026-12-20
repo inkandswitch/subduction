@@ -37,7 +37,7 @@ root/
 Three tables (`trees`, `commits`, `fragments`) key items by
 `tree_id ++ item_id ++ content_digest`. Keys sort lexicographically, so
 all items of a tree are contiguous — a bulk load is one range scan — and
-several payloads for one head (up to `MAX_PAYLOADS_PER_HEAD`) coexist via
+several payloads for one head coexist via
 the trailing digest, mirroring the filesystem backend's content-addressed
 filenames. Loads return the first payload stored for each head: two small
 tables (`commit_first`, `fragment_first`) name it once a head has a second

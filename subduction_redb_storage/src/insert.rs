@@ -12,7 +12,6 @@ use redb::ReadableTable;
 use sedimentree_core::{
     blob::has_meta::HasBlobMeta, fragment::Fragment, id::SedimentreeId, loose_commit::LooseCommit,
 };
-use subduction_core::storage::traits::MAX_PAYLOADS_PER_HEAD;
 use subduction_crypto::verified_meta::VerifiedMeta;
 
 use crate::{
@@ -102,10 +101,9 @@ pub(crate) fn stage_external_blob_sync(
 
 /// Insert one compound item (CAS: no-op if the key already exists).
 ///
-/// A head keeps at most [`MAX_PAYLOADS_PER_HEAD`] payloads; one beyond that
-/// is dropped. The first payload for a head needs no `first` entry; when a
-/// later one arrives and none exists yet, the head's lowest key, which loads
-/// have been returning, is pinned in `first` in the same transaction.
+/// The first payload for a head needs no `first` entry; when a later one
+/// arrives and none exists yet, the head's lowest key, which loads have been
+/// returning, is pinned in `first` in the same transaction.
 ///
 /// Pure B+tree work: any external blob file must already have been staged
 /// via [`stage_external_blobs_sync`] before the surrounding transaction
@@ -121,20 +119,16 @@ pub(crate) fn insert_compound(
     }
 
     let (lo, hi) = head_range_of(&item.key);
-    let existing: Vec<[u8; 32]> = table
+    let lowest = table
         .range::<&[u8; 96]>(&lo..=&hi)?
-        .take(MAX_PAYLOADS_PER_HEAD)
-        .map(|entry| entry.map(|(key, _)| digest_of(key.value())))
-        .collect::<Result<_, _>>()?;
-    if existing.len() >= MAX_PAYLOADS_PER_HEAD {
-        tracing::warn!("dropping a payload: its head already holds the most payloads kept");
-        return Ok(());
-    }
+        .next()
+        .transpose()?
+        .map(|(key, _)| digest_of(key.value()));
     let head = head_key_of(&item.key);
-    if let Some(lowest) = existing.first()
+    if let Some(lowest) = lowest
         && first.get(&head)?.is_none()
     {
-        first.insert(&head, lowest)?;
+        first.insert(&head, &lowest)?;
     }
 
     if item.blob.len() > inline_threshold {

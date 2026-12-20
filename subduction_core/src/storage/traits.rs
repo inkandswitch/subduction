@@ -31,9 +31,9 @@
 //! The trait surface addresses records by causal identity: a commit's
 //! [`CommitId`], or a fragment's head. A head names the content, not its
 //! exact bytes: several payloads for one head (a different blob, say, one of
-//! them bad) are all kept, up to [`MAX_PAYLOADS_PER_HEAD`], so an operator
-//! can recover a good one. Loads return one payload per head: the first one
-//! stored, which a later arrival can't displace.
+//! them bad) are all kept, so an operator can recover a good one. Loads
+//! return one payload per head: the first one stored, which a later arrival
+//! can't displace.
 //!
 //! # Required and optional methods
 //!
@@ -101,12 +101,10 @@ use subduction_crypto::verified_meta::VerifiedMeta;
 ///   once that record is durable.
 /// - _Concurrent calls are allowed_, with no order between them.
 /// - _No compare-and-swap needed._ Everything above works with blind writes
-///   and reads. Two rules need more, and degrade without it: "first payload
+///   and reads. One rule needs more, and degrades without it: "first payload
 ///   stored" is exact within one process, and across processes only where
 ///   the backend has a conditional create (S3 and R2 `If-None-Match: *`, GCS
-///   preconditions, `IndexedDB` `add`); otherwise best-effort. And
-///   [`MAX_PAYLOADS_PER_HEAD`] may be briefly exceeded by concurrent
-///   writers.
+///   preconditions, `IndexedDB` `add`); otherwise best-effort.
 /// - _One process._ The ordering clauses hold for writes from one process.
 ///   Backends that can be shared across processes document what they
 ///   guarantee there.
@@ -129,10 +127,8 @@ pub trait Storage<Async: FutureForm + ?Sized> {
     /// own. Saving an empty `records` is a no-op: a sedimentree exists once
     /// it has a record.
     ///
-    /// Every distinct payload for a head is kept, up to
-    /// [`MAX_PAYLOADS_PER_HEAD`]; a payload beyond the cap is dropped and the
-    /// save still succeeds. Record which payload for a head was stored first,
-    /// because loads return that one. Which of several new payloads for one
+    /// Every distinct payload for a head is kept. Record which payload for a
+    /// head was stored first, because loads return that one. Which of several new payloads for one
     /// head in a single call counts as first is unspecified.
     fn save_records(
         &self,
@@ -201,11 +197,6 @@ pub trait Storage<Async: FutureForm + ?Sized> {
         sedimentree_id: SedimentreeId,
     ) -> Async::Future<'_, Result<bool, Self::Error>>;
 }
-
-/// How many distinct payloads a backend keeps for one commit or fragment
-/// head: enough for an operator to recover a good one when one is bad,
-/// without letting a peer store unbounded variants.
-pub const MAX_PAYLOADS_PER_HEAD: usize = 4;
 
 /// Commits and fragments loaded together, with their blobs.
 #[derive(Debug, Clone, Default)]
