@@ -56,9 +56,11 @@ use sedimentree_core::{
     loose_commit::{LooseCommit, id::CommitId},
 };
 use std::{
+    collections::HashMap,
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, LazyLock, Mutex as BlockingMutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -69,6 +71,65 @@ use thiserror::Error;
 /// Process-wide counter for distinguishing concurrent writers that target
 /// the same content-addressed path.
 static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// Name of the directory, under the storage root, that deleted directories
+/// are renamed into before they are removed.
+const TRASH_DIR: &str = "trash";
+
+/// Content paths this process is writing whose directory entries may not be
+/// durable yet: renamed into place, but the directory not yet fsynced.
+///
+/// A save that finds a record already present checks this set. If another
+/// call is still mid-write, a crash could lose the record, so the save
+/// fsyncs the directory itself before reporting success. Otherwise the
+/// record is already durable and the save returns at once, which keeps the
+/// common case (a record that was written long ago) free of extra fsyncs.
+///
+/// One set per process, keyed by full path, so that several [`FsStorage`]
+/// instances on the same directory see each other's writes.
+#[derive(Debug, Clone, Default)]
+struct InFlight(Arc<BlockingMutex<HashMap<PathBuf, usize>>>);
+
+/// The process-wide [`InFlight`] set every [`FsStorage`] writes through.
+static IN_FLIGHT: LazyLock<InFlight> = LazyLock::new(InFlight::default);
+
+impl InFlight {
+    /// Mark `path` as being written until the returned guard drops. Call it
+    /// before the rename that makes `path` visible.
+    fn mark(&self, path: &Path) -> InFlightGuard {
+        *self.writers().entry(path.to_path_buf()).or_default() += 1;
+        InFlightGuard {
+            in_flight: self.clone(),
+            path: path.to_path_buf(),
+        }
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.writers().contains_key(path)
+    }
+
+    fn writers(&self) -> MutexGuard<'_, HashMap<PathBuf, usize>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Unmarks a path in [`InFlight`] when dropped.
+struct InFlightGuard {
+    in_flight: InFlight,
+    path: PathBuf,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut writers = self.in_flight.writers();
+        if let Some(count) = writers.get_mut(&self.path) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                writers.remove(&self.path);
+            }
+        }
+    }
+}
 
 /// One compound item (meta + blob) to persist, with its target paths already
 /// resolved. Carried into a blocking closure so the whole write sequence runs
@@ -81,43 +142,48 @@ struct PendingWrite {
     blob_data: Vec<u8>,
 }
 
-/// Synchronously persist one compound item with full crash durability:
-/// file contents are fsynced *before* the renames make them visible, and the
-/// containing directories are fsynced *after* so the renames (and the
-/// `id_dir` creation) survive a crash. Must be called from a blocking
-/// context (e.g. inside `spawn_blocking`).
-fn write_compound_sync(item: &PendingWrite) -> Result<(), FsStorageError> {
-    if write_compound_files_sync(item)? {
-        fsync_compound_dirs_sync(item)?;
-    }
-    Ok(())
-}
-
-/// Write the temp files (fsynced) and rename them into place, *without* the
-/// trailing directory fsyncs. Returns `true` if the item was written, `false`
-/// if the CAS check found an intact existing `.meta` and skipped the write.
+/// Synchronously persist one compound item with full crash durability.
+/// Must be called from a blocking context (e.g. inside `spawn_blocking`).
 ///
 /// # Crash consistency
 ///
 /// The ordering is load-bearing:
 ///
-/// 1. fsync both temp files — contents are durable *before* any name points
+/// 1. fsync both temp files: contents are durable *before* any name points
 ///    at them. `rename` is atomic in the namespace but says nothing about
 ///    data blocks; renaming first risks a visible-but-empty `.meta` after a
 ///    crash (and ext4's `auto_da_alloc` rescue only applies when replacing
 ///    an *existing* file, which a fresh CAS target never is).
-/// 2. rename blob before meta — the `.meta`'s existence is the CAS marker,
+/// 2. rename blob before meta: the `.meta`'s existence is the CAS marker,
 ///    so it must imply the blob is already in place.
-fn write_compound_files_sync(item: &PendingWrite) -> Result<bool, FsStorageError> {
-    let Some(mut staged) = stage_compound_write_sync(item)? else {
-        return Ok(false);
-    };
+/// 3. fsync the containing directories, so the renames (and the `id_dir`
+///    creation) survive a crash. The item stays marked in [`InFlight`] until
+///    this returns.
+///
+/// If the item is already present but another call in this process may not
+/// have finished step 3, this call does step 3 itself.
+fn write_compound_sync(item: &PendingWrite, in_flight: &InFlight) -> Result<(), FsStorageError> {
+    match stage_compound_write_sync(item, in_flight)? {
+        Staged::Present { durable: true } => Ok(()),
+        Staged::Present { durable: false } => fsync_compound_dirs_sync(item),
+        Staged::Write(mut staged) => {
+            fsync_file_sync(&staged.blob_temp)?;
+            fsync_file_sync(&staged.meta_temp)?;
+            staged.rename_into_place()?;
+            // `staged`, and with it the in-flight mark, drops after this.
+            fsync_compound_dirs_sync(item)
+        }
+    }
+}
 
-    fsync_file_sync(&staged.blob_temp)?;
-    fsync_file_sync(&staged.meta_temp)?;
-    staged.rename_into_place()?;
+/// What staging found for one compound item.
+enum Staged<'a> {
+    /// The pair is already on disk. `durable` is false while another call in
+    /// this process may still be fsyncing its directory.
+    Present { durable: bool },
 
-    Ok(true)
+    /// Temp files written for an item that needs writing.
+    Write(StagedWrite<'a>),
 }
 
 /// Temp files written (but not yet fsynced or renamed) for one compound item.
@@ -132,6 +198,8 @@ struct StagedWrite<'a> {
     blob_temp: PathBuf,
     meta_temp: PathBuf,
     renamed: bool,
+    /// Held until the item's directories are fsynced.
+    _writing: InFlightGuard,
 }
 
 impl StagedWrite<'_> {
@@ -159,10 +227,11 @@ impl Drop for StagedWrite<'_> {
     }
 }
 
-/// Run the CAS check and, if the item needs writing, create its directory
-/// and write (but do not fsync or rename) both temp files.
+/// Run the CAS check and, if the item needs writing, mark it in flight,
+/// create its directory and write (but do not fsync or rename) both temp
+/// files.
 ///
-/// Returns `None` if an intact `.meta` already exists. Batch callers stage
+/// Returns [`Staged::Present`] if an intact pair already exists. Batch callers stage
 /// every item first, then fsync all temps in one pass — on journaling
 /// filesystems the first fsync commits the shared journal transaction, making
 /// the remaining fsyncs nearly free — then rename, then fsync directories.
@@ -176,9 +245,10 @@ impl Drop for StagedWrite<'_> {
 /// rewritten instead of being preserved forever — a meta-intact /
 /// blob-missing pair would otherwise be unhealable (loads skip the
 /// incomplete pair, and a bare-meta CAS check would skip every re-save).
-fn stage_compound_write_sync(
-    item: &PendingWrite,
-) -> Result<Option<StagedWrite<'_>>, FsStorageError> {
+fn stage_compound_write_sync<'a>(
+    item: &'a PendingWrite,
+    in_flight: &InFlight,
+) -> Result<Staged<'a>, FsStorageError> {
     // CAS: skip only if the existing meta+blob pair is intact.
     if let Ok(existing_meta) = std::fs::metadata(&item.meta_path) {
         let meta_intact = existing_meta.len() == item.signed_data.len() as u64;
@@ -186,7 +256,9 @@ fn stage_compound_write_sync(
             .is_ok_and(|m| m.len() == item.blob_data.len() as u64);
 
         if meta_intact && blob_intact {
-            return Ok(None);
+            return Ok(Staged::Present {
+                durable: !in_flight.contains(&item.meta_path),
+            });
         }
 
         tracing::warn!(
@@ -197,6 +269,7 @@ fn stage_compound_write_sync(
         );
     }
 
+    let writing = in_flight.mark(&item.meta_path);
     create_dir_all_durable(&item.id_dir)?;
 
     let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
@@ -206,11 +279,12 @@ fn stage_compound_write_sync(
     std::fs::write(&blob_temp, &item.blob_data)?;
     std::fs::write(&meta_temp, &item.signed_data)?;
 
-    Ok(Some(StagedWrite {
+    Ok(Staged::Write(StagedWrite {
         item,
         blob_temp,
         meta_temp,
         renamed: false,
+        _writing: writing,
     }))
 }
 
@@ -322,6 +396,48 @@ fn create_dir_all_durable(dir: &Path) -> Result<(), FsStorageError> {
     }
 
     Ok(())
+}
+
+/// Delete `dir` so the deletion survives a crash and is never left half done.
+///
+/// `remove_dir_all` alone is neither: it removes entries one by one, so a
+/// crash can leave part of a tree behind for a reopened store to rediscover,
+/// and it fsyncs nothing, so on filesystems such as btrfs the deletion can be
+/// lost while later writes survive. Instead, rename `dir` into `trash`
+/// (atomic), fsync both parents so the rename is durable, then remove it. A
+/// crash after the rename leaves the directory in `trash`, which
+/// [`FsStorage::new`] clears. Must be called from a blocking context.
+fn remove_dir_durable(dir: &Path, trash: &Path) -> Result<(), FsStorageError> {
+    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let target = trash.join(format!("{}-{nonce}", std::process::id()));
+    match std::fs::rename(dir, &target) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+
+    if let Some(parent) = dir.parent() {
+        fsync_dir_sync(parent)?;
+    }
+    fsync_dir_sync(trash)?;
+
+    if let Err(error) = std::fs::remove_dir_all(&target) {
+        tracing::warn!(path = %target.display(), %error, "deleted, but could not clear it from trash");
+    }
+    Ok(())
+}
+
+/// Remove whatever an interrupted [`remove_dir_durable`] left in `trash`.
+/// Best effort: anything left is retried on the next open.
+fn clear_trash_sync(trash: &Path) {
+    let Ok(entries) = std::fs::read_dir(trash) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Err(error) = std::fs::remove_dir_all(entry.path()) {
+            tracing::warn!(path = %entry.path().display(), %error, "could not clear trash");
+        }
+    }
 }
 
 /// The undecoded `.meta` + `.blob` byte pair read from one identity directory.
@@ -666,6 +782,18 @@ pub enum FsStorageError {
 ///                     ├── {digest_hex}.meta   ← Signed<Fragment>
 ///                     └── {digest_hex}.blob   ← Blob
 /// ```
+///
+/// Deleted directories pass through `root/trash/` on their way out, so a
+/// deletion is atomic and survives a crash; opening the storage clears
+/// anything left there.
+///
+/// # Sharing a directory
+///
+/// Several `FsStorage` instances in one process may share a root. Sharing one
+/// across _processes_ works for reads and writes, but gives no crash-ordering
+/// guarantee: a save that finds a record already present can't tell whether
+/// another process has made it durable yet, and each process's id cache
+/// misses trees the others create until it reopens.
 #[derive(Debug, Clone)]
 pub struct FsStorage {
     root: PathBuf,
@@ -681,6 +809,9 @@ impl FsStorage {
     pub fn new(root: PathBuf) -> Result<Self, FsStorageError> {
         create_dir_all_durable(&root)?;
         create_dir_all_durable(&root.join("trees"))?;
+        let trash = root.join(TRASH_DIR);
+        create_dir_all_durable(&trash)?;
+        clear_trash_sync(&trash);
 
         let ids_cache = Arc::new(Mutex::new(Self::load_tree_ids(&root)));
 
@@ -744,6 +875,10 @@ impl FsStorage {
         let bytes = hex::decode(&full_hex).ok()?;
         let arr: [u8; 32] = bytes.try_into().ok()?;
         Some(SedimentreeId::new(arr))
+    }
+
+    fn trash_dir(&self) -> PathBuf {
+        self.root.join(TRASH_DIR)
     }
 
     fn tree_path(&self, id: SedimentreeId) -> PathBuf {
@@ -969,14 +1104,13 @@ impl Storage<Sendable> for FsStorage {
         Sendable::from_future(async move {
             tracing::trace!(?sedimentree_id, "FsStorage::delete_sedimentree_id");
 
-            self.ids_cache.lock().await.remove(&sedimentree_id);
-
             let tree_dir = self.tree_path(sedimentree_id);
-            if let Err(e) = tokio::fs::remove_dir_all(&tree_dir).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
-            }
+            let trash = self.trash_dir();
+            tokio::task::spawn_blocking(move || remove_dir_durable(&tree_dir, &trash)).await??;
+
+            // Only once the deletion is durable: a failed delete must not hide
+            // a tree that is still on disk.
+            self.ids_cache.lock().await.remove(&sedimentree_id);
 
             Ok(())
         })
@@ -1019,7 +1153,7 @@ impl Storage<Sendable> for FsStorage {
             // `tokio::fs` call chain would), tightening the latency tail under
             // concurrent load.
             let item = self.build_commit_write(sedimentree_id, &verified)?;
-            tokio::task::spawn_blocking(move || write_compound_sync(&item)).await??;
+            tokio::task::spawn_blocking(move || write_compound_sync(&item, &IN_FLIGHT)).await??;
 
             // Contract: persisting an item registers its sedimentree id
             // (cache-gated no-op after the first save for this tree).
@@ -1094,11 +1228,8 @@ impl Storage<Sendable> for FsStorage {
             );
 
             let id_dir = self.commit_id_dir(sedimentree_id, commit_id);
-            if let Err(e) = tokio::fs::remove_dir_all(&id_dir).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
-            }
+            let trash = self.trash_dir();
+            tokio::task::spawn_blocking(move || remove_dir_durable(&id_dir, &trash)).await??;
 
             Ok(())
         })
@@ -1168,14 +1299,12 @@ impl Storage<Sendable> for FsStorage {
             tracing::trace!(?sedimentree_id, "FsStorage::delete_loose_commits");
 
             let commits_dir = self.commits_dir(sedimentree_id);
-            if let Err(e) = tokio::fs::remove_dir_all(&commits_dir).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
-            }
-
-            // Recreate the empty directory
-            tokio::fs::create_dir_all(&commits_dir).await?;
+            let trash = self.trash_dir();
+            tokio::task::spawn_blocking(move || {
+                remove_dir_durable(&commits_dir, &trash)?;
+                create_dir_all_durable(&commits_dir)
+            })
+            .await??;
 
             Ok(())
         })
@@ -1194,7 +1323,7 @@ impl Storage<Sendable> for FsStorage {
             // Single blocking-pool hop for the whole CAS + write + rename
             // sequence; see `save_loose_commit` for the rationale.
             let item = self.build_fragment_write(sedimentree_id, &verified)?;
-            tokio::task::spawn_blocking(move || write_compound_sync(&item)).await??;
+            tokio::task::spawn_blocking(move || write_compound_sync(&item, &IN_FLIGHT)).await??;
 
             // Contract: persisting an item registers its sedimentree id —
             // after the durable write, so a failed write doesn't leave a
@@ -1332,11 +1461,8 @@ impl Storage<Sendable> for FsStorage {
             );
 
             let id_dir = self.fragment_id_dir(sedimentree_id, fragment_head);
-            if let Err(e) = tokio::fs::remove_dir_all(&id_dir).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
-            }
+            let trash = self.trash_dir();
+            tokio::task::spawn_blocking(move || remove_dir_durable(&id_dir, &trash)).await??;
 
             Ok(())
         })
@@ -1350,14 +1476,12 @@ impl Storage<Sendable> for FsStorage {
             tracing::trace!(?sedimentree_id, "FsStorage::delete_fragments");
 
             let fragments_dir = self.fragments_dir(sedimentree_id);
-            if let Err(e) = tokio::fs::remove_dir_all(&fragments_dir).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
-            }
-
-            // Recreate the empty directory
-            tokio::fs::create_dir_all(&fragments_dir).await?;
+            let trash = self.trash_dir();
+            tokio::task::spawn_blocking(move || {
+                remove_dir_durable(&fragments_dir, &trash)?;
+                create_dir_all_durable(&fragments_dir)
+            })
+            .await??;
 
             Ok(())
         })
@@ -1400,14 +1524,25 @@ impl Storage<Sendable> for FsStorage {
                 //   2. fsync all temps in parallel — group commit coalesces
                 //      concurrent fsyncs into shared journal transactions
                 //   3. rename all temps into place (blob before meta per item)
-                //   4. fsync each touched directory exactly once, in parallel
+                //   4. fsync each touched directory exactly once, in parallel,
+                //      including those of present items another call is
+                //      still writing
                 // An early error return drops the staged writes, whose
                 // `Drop` impl removes the not-yet-renamed temp files.
-                let mut staged: Vec<_> = items
-                    .iter()
-                    .map(stage_compound_write_sync)
-                    .filter_map(Result::transpose)
-                    .collect::<Result<_, _>>()?;
+                let mut staged = Vec::new();
+                let mut dirs = std::collections::BTreeSet::new();
+                for item in &items {
+                    match stage_compound_write_sync(item, &IN_FLIGHT)? {
+                        Staged::Present { durable: true } => {}
+                        Staged::Present { durable: false } => {
+                            dirs.insert(item.id_dir.as_path());
+                            if let Some(parent) = item.id_dir.parent() {
+                                dirs.insert(parent);
+                            }
+                        }
+                        Staged::Write(write) => staged.push(write),
+                    }
+                }
 
                 let temp_paths: Vec<&Path> = staged
                     .iter()
@@ -1415,7 +1550,6 @@ impl Storage<Sendable> for FsStorage {
                     .collect();
                 fsync_paths_parallel_sync(&temp_paths)?;
 
-                let mut dirs = std::collections::BTreeSet::new();
                 for s in &mut staged {
                     s.rename_into_place()?;
                     dirs.insert(s.item.id_dir.as_path());
@@ -1655,5 +1789,69 @@ impl Storage<Local> for FsStorage {
             commits,
             fragments,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use testresult::TestResult;
+
+    fn pending_write(root: &Path) -> PendingWrite {
+        let id_dir = root.join("commits").join("aa");
+        PendingWrite {
+            meta_path: id_dir.join("digest.meta"),
+            blob_path: id_dir.join("digest.blob"),
+            id_dir,
+            signed_data: vec![1, 2, 3],
+            blob_data: vec![4, 5],
+        }
+    }
+
+    fn is_present(staged: &Staged<'_>, expected: bool) -> bool {
+        matches!(staged, Staged::Present { durable } if *durable == expected)
+    }
+
+    #[test]
+    fn a_present_record_is_durable_only_once_no_writer_is_in_flight() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let item = pending_write(dir.path());
+        let in_flight = InFlight::default();
+        write_compound_sync(&item, &in_flight)?;
+
+        assert!(is_present(
+            &stage_compound_write_sync(&item, &in_flight)?,
+            true
+        ));
+
+        let first = in_flight.mark(&item.meta_path);
+        let second = in_flight.mark(&item.meta_path);
+        assert!(is_present(
+            &stage_compound_write_sync(&item, &in_flight)?,
+            false
+        ));
+
+        drop(first);
+        assert!(
+            is_present(&stage_compound_write_sync(&item, &in_flight)?, false),
+            "still in flight while another writer holds it"
+        );
+
+        drop(second);
+        assert!(is_present(
+            &stage_compound_write_sync(&item, &in_flight)?,
+            true
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_finished_write_leaves_nothing_in_flight() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let item = pending_write(dir.path());
+        let in_flight = InFlight::default();
+        write_compound_sync(&item, &in_flight)?;
+        assert!(!in_flight.contains(&item.meta_path));
+        Ok(())
     }
 }

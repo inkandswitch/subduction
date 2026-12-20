@@ -1075,3 +1075,79 @@ async fn metas_match_full_load() -> testresult::TestResult {
 
     Ok(())
 }
+
+/// Path of `id`'s tree directory under the sharded layout: `trees/{bucket}/{leaf}`.
+fn tree_dir(root: &std::path::Path, id: SedimentreeId) -> std::path::PathBuf {
+    let hex = hex::encode(id.as_bytes());
+    let (bucket, leaf) = hex.split_at(4);
+    root.join("trees").join(bucket).join(leaf)
+}
+
+async fn commit(id: SedimentreeId, seed: u8) -> testresult::TestResult<VerifiedMeta<LooseCommit>> {
+    let blob = VerifiedBlobMeta::new(Blob::new(vec![seed; 4]));
+    Ok(VerifiedMeta::seal::<Sendable, _>(
+        &test_signer(),
+        (id, CommitId::new([seed; 32]), BTreeSet::new()),
+        blob,
+    )
+    .await?)
+}
+
+fn trash_is_empty(root: &std::path::Path) -> testresult::TestResult<bool> {
+    Ok(std::fs::read_dir(root.join("trash"))?.next().is_none())
+}
+
+#[tokio::test]
+async fn a_deleted_tree_stays_deleted_after_reopen() -> testresult::TestResult {
+    let dir = tempfile::tempdir()?;
+    let id = make_sedimentree_id(0x7A);
+    {
+        let storage = FsStorage::new(dir.path().to_path_buf())?;
+        Storage::<Sendable>::save_loose_commit(&storage, id, commit(id, 1).await?).await?;
+        Storage::<Sendable>::delete_sedimentree_id(&storage, id).await?;
+        assert!(!Storage::<Sendable>::contains_sedimentree_id(&storage, id).await?);
+        // Deleting what's already gone is a no-op.
+        Storage::<Sendable>::delete_sedimentree_id(&storage, id).await?;
+    }
+
+    let reopened = FsStorage::new(dir.path().to_path_buf())?;
+    assert!(
+        !Storage::<Sendable>::load_all_sedimentree_ids(&reopened)
+            .await?
+            .contains(&id)
+    );
+    assert!(
+        Storage::<Sendable>::load_loose_commits(&reopened, id)
+            .await?
+            .is_empty()
+    );
+    assert!(
+        trash_is_empty(dir.path())?,
+        "a finished delete leaves nothing in trash"
+    );
+    Ok(())
+}
+
+/// A crash after the rename into `trash/` but before removal must not bring
+/// the tree back: reopening clears the leftover instead of rediscovering it.
+#[tokio::test]
+async fn an_interrupted_delete_is_finished_on_open() -> testresult::TestResult {
+    let dir = tempfile::tempdir()?;
+    let id = make_sedimentree_id(0x7B);
+    {
+        let storage = FsStorage::new(dir.path().to_path_buf())?;
+        Storage::<Sendable>::save_loose_commit(&storage, id, commit(id, 2).await?).await?;
+    }
+    std::fs::rename(
+        tree_dir(dir.path(), id),
+        dir.path().join("trash").join("leftover"),
+    )?;
+
+    let reopened = FsStorage::new(dir.path().to_path_buf())?;
+    assert!(!Storage::<Sendable>::contains_sedimentree_id(&reopened, id).await?);
+    assert!(
+        trash_is_empty(dir.path())?,
+        "opening clears what an interrupted delete left"
+    );
+    Ok(())
+}
