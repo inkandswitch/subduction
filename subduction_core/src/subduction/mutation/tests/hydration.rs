@@ -38,7 +38,7 @@ async fn cold_tree() -> (StoragePowerbox<MemoryStorage, OpenPolicy>, Cache) {
     .expect("fragment blob");
     storage
         .local_putter(ID)
-        .save_batch(vec![commit], vec![fragment])
+        .save_records(vec![commit], vec![fragment])
         .await
         .expect("seed cold storage");
     assert!(cache.get_cloned(ID).await.is_none());

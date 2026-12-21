@@ -14,7 +14,7 @@ use sedimentree_core::{
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
 };
-use subduction_core::storage::traits::Storage;
+use subduction_core::storage::traits::{Records, Storage};
 use subduction_crypto::{signer::memory::MemorySigner, verified_meta::VerifiedMeta};
 use subduction_redb_storage::{HeadKind, RedbStorage};
 
@@ -73,13 +73,16 @@ async fn populate(storage: &RedbStorage) -> testresult::TestResult<(SedimentreeI
         commit(&s, tree_a, 0x02, vec![0xCC; EXTERNAL_BLOB_LEN]).await,
     ];
     let a_fragments = vec![fragment(&s, tree_a, 0x03, vec![0xDD; 32]).await];
-    Storage::<Sendable>::save_batch(storage, tree_a, a_commits, a_fragments).await?;
+    Storage::<Sendable>::save_records(storage, tree_a, Records::new(a_commits, a_fragments))
+        .await?;
 
-    Storage::<Sendable>::save_batch(
+    Storage::<Sendable>::save_records(
         storage,
         tree_b,
-        vec![commit(&s, tree_b, 0x10, vec![0xEE; 64]).await],
-        Vec::new(),
+        Records::new(
+            vec![commit(&s, tree_b, 0x10, vec![0xEE; 64]).await],
+            Vec::new(),
+        ),
     )
     .await?;
 
@@ -284,7 +287,12 @@ async fn per_tree_bytes_counts_inline_and_external_exactly() -> testresult::Test
     let inline_meta = c_inline.signed().as_bytes().len();
     let external_meta = c_external.signed().as_bytes().len();
 
-    Storage::<Sendable>::save_batch(&storage, id, vec![c_inline, c_external], Vec::new()).await?;
+    Storage::<Sendable>::save_records(
+        &storage,
+        id,
+        Records::new(vec![c_inline, c_external], Vec::new()),
+    )
+    .await?;
 
     // inline record  = tag(1) + meta_len(4) + meta + blob          (all in the db)
     // external record = tag(1) + meta                              (db)
@@ -370,7 +378,7 @@ fn prop_overview_counts_match_corpus() {
                     for j in 0..n_f {
                         frags.push(fragment(&s, id, 0xF0 + j, vec![j; 8]).await);
                     }
-                    Storage::<Sendable>::save_batch(&storage, id, commits, frags)
+                    Storage::<Sendable>::save_records(&storage, id, Records::new(commits, frags))
                         .await
                         .expect("save");
                 }

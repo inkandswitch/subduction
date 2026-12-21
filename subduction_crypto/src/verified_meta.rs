@@ -4,6 +4,7 @@ use future_form::FutureForm;
 use sedimentree_core::{
     blob::{Blob, BlobMeta, has_meta::HasBlobMeta, verified::VerifiedBlobMeta},
     codec::{decode::DecodeFields, encode::EncodeFields, schema::Schema},
+    crypto::digest::Digest,
 };
 use thiserror::Error;
 
@@ -88,6 +89,17 @@ impl<T: HasBlobMeta + Schema + EncodeFields + DecodeFields> VerifiedMeta<T> {
     #[must_use]
     pub const fn blob(&self) -> &Blob {
         &self.blob
+    }
+
+    /// The record's canonical digest: the hash of its payload, not of the
+    /// signed envelope.
+    ///
+    /// Storage keys records by it. The payload holds the head, parents and
+    /// blob metadata, so the same content signed by two keys is one record,
+    /// while a different blob under the same head is a different one.
+    #[must_use]
+    pub fn digest(&self) -> Digest<T> {
+        Digest::hash(self.payload())
     }
 
     /// Returns a reference to the verified payload.

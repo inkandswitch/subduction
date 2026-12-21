@@ -29,7 +29,7 @@ impl<Store> LocalStorageAccess<Store> {
         &self.storage
     }
 
-    /// Load all registered sedimentree IDs.
+    /// Load the IDs of every sedimentree with at least one record.
     #[must_use]
     pub fn load_all_sedimentree_ids<Async: FutureForm>(
         &self,
@@ -40,7 +40,7 @@ impl<Store> LocalStorageAccess<Store> {
         self.storage.load_all_sedimentree_ids()
     }
 
-    /// Whether an ID is registered, including registered-but-empty trees.
+    /// Whether a sedimentree has at least one record.
     #[must_use]
     pub fn contains_sedimentree_id<Async: FutureForm>(
         &self,

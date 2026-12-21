@@ -1,37 +1,50 @@
 //! Storage trait definition.
 //!
-//! The storage trait uses [`VerifiedMeta`] types to ensure that only verified data
-//! can be stored. This provides cryptographic proof of authorship and blob integrity
-//! for all commits and fragments.
+//! The unit of storage is a _record_: one signed loose commit or fragment,
+//! stored together with its blob as a [`VerifiedMeta`]. A _record header_ is
+//! the same commit or fragment without its blob or signature, which is all
+//! hydration needs to rebuild a tree.
 //!
 //! # Compound Storage
 //!
-//! Commits and fragments are stored _together with their blobs_ as a single
-//! atomic unit via [`VerifiedMeta<T>`]. This ensures:
+//! A record and its blob are stored as one unit. This ensures:
 //!
-//! - Blob is always available when loading a commit/fragment
-//! - No orphaned blobs or commits/fragments without blobs
-//! - Signature and blob integrity verified before storage
+//! - The blob is always available when loading a commit or fragment
+//! - No orphaned blobs, and no commits or fragments without blobs
+//! - Signature and blob integrity are verified before storage
 //!
 //! ```text
 //! Save: VerifiedMeta<LooseCommit> → storage (signed bytes + blob)
-//! Load: sedimentree_id → Vec<VerifiedMeta<LooseCommit>>
+//! Load: sedimentree_id → Records { commits, fragments }
 //! ```
 //!
 //! # Content-Addressed Storage
 //!
-//! Both commits and fragments are stored using content-addressed keys
-//! (`Digest<T>`) derived from their payload. This provides:
+//! Records are stored under content-addressed keys: each record's
+//! [`VerifiedMeta::digest`], the hash of its payload. This provides:
 //!
 //! - Idempotent writes (same content → same key → no-op)
 //! - No interleaving or TOCTOU concerns
-//! - Byzantine-safe: conflicting payloads for the same [`CommitId`] produce
+//! - Byzantine safety: conflicting payloads for the same [`CommitId`] produce
 //!   different digests and coexist on disk
 //!
-//! The user-supplied [`CommitId`] is the _in-memory_ identity for DAG
-//! traversal and sync. The content hash is purely a storage concern.
-//! On hydration, all commits are bulk-loaded, decoded, and re-keyed by
-//! [`CommitId`] (first-loaded-wins on duplicate identities).
+//! The trait surface addresses records by causal identity: a commit's
+//! [`CommitId`], or a fragment's head. A head names the content, not its
+//! exact bytes: several payloads for one head (a different blob, say, one of
+//! them bad) are all kept, so an operator can recover a good one. Loads
+//! return one payload per head: the first one stored, which a later arrival
+//! can't displace.
+//!
+//! # Required and optional methods
+//!
+//! Five methods are required. [`load_all_record_headers`] and
+//! [`contains_sedimentree_id`] have a correct fallback that a backend can
+//! delegate to in one line ([`load_all_record_headers_via_full`] and
+//! [`contains_via_headers`]); backends with a cheaper path implement them
+//! directly.
+//!
+//! [`load_all_record_headers`]: Storage::load_all_record_headers
+//! [`contains_sedimentree_id`]: Storage::contains_sedimentree_id
 
 use alloc::vec::Vec;
 
@@ -44,30 +57,62 @@ use sedimentree_core::{
 };
 use subduction_crypto::verified_meta::VerifiedMeta;
 
-/// Abstraction over storage for `Sedimentree` data.
+/// Abstraction over durable storage for sedimentree records.
 ///
-/// All commits and fragments are stored as [`VerifiedMeta`] values, which bundle:
+/// Every record is a [`VerifiedMeta`], which bundles:
 /// - The signed payload (cryptographic proof of authorship)
 /// - The blob content (verified to match claimed metadata)
 ///
 /// This provides:
-/// - **Provenance**: Every stored commit/fragment has a verified author
-/// - **Integrity**: Signatures and blob hashes prevent tampering
-/// - **Atomicity**: Commit/fragment and blob are always stored together
-/// - **Trust on load**: Data loaded from storage is trusted (was verified before store)
+/// - **Provenance**: every stored commit or fragment has a verified author
+/// - **Integrity**: signatures and blob hashes prevent tampering
+/// - **Atomicity**: a record and its blob are always stored together
+/// - **Trust on load**: loaded records are trusted (they were verified before
+///   they were stored)
 ///
-/// # Commit & Fragment Storage
+/// Storage is the source of truth. Minimized trees are derived from it and
+/// cached separately (see [`MinimizedTreeStore`]). A sedimentree exists in
+/// storage exactly when it has at least one record: there is no separate
+/// registration.
 ///
-/// Both commits and fragments are content-addressed by their respective
-/// [`Digest`] internally (CAS), but the trait surface uses causal identity
-/// keys: [`CommitId`] for commits and [`CommitId`] (fragment head) for fragments.
+/// # Contract for writes
 ///
-/// Bulk operations ([`load_loose_commits`](Storage::load_loose_commits),
-/// [`load_fragments`](Storage::load_fragments)) are the primary hydration
-/// path. Single-item operations ([`load_loose_commit`](Storage::load_loose_commit),
-/// [`load_fragment`](Storage::load_fragment)) are available for targeted
-/// lookups (e.g., fetching a specific blob).
-#[allow(clippy::type_complexity)]
+/// These apply to [`save_records`](Self::save_records) and
+/// [`delete_sedimentree`](Self::delete_sedimentree):
+///
+/// - _Durable on return_, where the platform allows. Browsers do not promise
+///   durability, so there the remaining clauses are best-effort.
+/// - _Ordered across awaited calls._ Once a write returns, no later write, to
+///   any sedimentree, is persisted without it: a crash may lose a suffix of
+///   recent writes, never an earlier write while keeping a later one.
+///   Callers order writes across sedimentrees on this (for example,
+///   dependencies before the document that pins them).
+/// - _Failed and dropped calls are unordered._ A call that errored or whose
+///   future was dropped may still land, partly or fully, after any later
+///   call. Callers must not rely on it having had no effect.
+/// - _Unordered within a call._ The records of one call may be persisted in
+///   any order, in parallel.
+/// - _Per-record atomic._ A record and its blob are stored together or not at
+///   all. Nothing is promised across records: callers that need
+///   all-or-nothing semantics treat an error as a signal to discard
+///   in-memory state and rehydrate from storage.
+/// - _Idempotent._ Saving a stored record, or deleting a missing sedimentree,
+///   is a no-op. A save that finds a record already present returns only
+///   once that record is durable.
+/// - _Concurrent calls are allowed_, with no order between them.
+/// - _No compare-and-swap needed._ Everything above works with blind writes
+///   and reads. One rule needs more, and degrades without it: "first payload
+///   stored" is exact within one process, and across processes only where
+///   the backend has a conditional create (S3 and R2 `If-None-Match: *`, GCS
+///   preconditions, `IndexedDB` `add`); otherwise best-effort.
+/// - _One process._ The ordering clauses hold for writes from one process.
+///   Backends that can be shared across processes document what they
+///   guarantee there.
+///
+/// Backends can verify the observable contract with the conformance helpers
+/// in `storage::conformance` (behind the `test_utils` feature).
+///
+/// [`MinimizedTreeStore`]: crate::minimized_tree_store::MinimizedTreeStore
 pub trait Storage<Async: FutureForm + ?Sized> {
     /// The error type for storage operations.
     ///
@@ -76,305 +121,227 @@ pub trait Storage<Async: FutureForm + ?Sized> {
     /// [`HasStorage::StorageError`]: crate::effects::storage::HasStorage::StorageError
     type Error: core::error::Error;
 
-    // ==================== Sedimentree IDs ====================
+    /// Save commits and fragments, each with its blob.
+    ///
+    /// Key each record by its [`VerifiedMeta::digest`]; never compute your
+    /// own. Saving an empty `records` is a no-op: a sedimentree exists once
+    /// it has a record.
+    ///
+    /// Every distinct payload for a head is kept. Record which payload for a
+    /// head was stored first, because loads return that one. Which of several new payloads for one
+    /// head in a single call counts as first is unspecified.
+    fn save_records(
+        &self,
+        sedimentree_id: SedimentreeId,
+        records: Records,
+    ) -> Async::Future<'_, Result<(), Self::Error>>;
 
-    /// Register a sedimentree ID to track which sedimentrees have data stored.
-    fn save_sedimentree_id(
+    /// Delete every record in a sedimentree, with its blobs. Afterwards the
+    /// sedimentree no longer exists.
+    fn delete_sedimentree(
         &self,
         sedimentree_id: SedimentreeId,
     ) -> Async::Future<'_, Result<(), Self::Error>>;
 
-    /// Delete a sedimentree ID.
-    fn delete_sedimentree_id(
+    /// Load the requested commits (by [`CommitId`]) and fragments (by head),
+    /// with their blobs: point reads.
+    ///
+    /// Only the records found are returned; a missing id is not an error.
+    /// Each head found returns exactly one record: the first one stored.
+    /// Records come from trusted storage, so they are not re-verified.
+    fn load_records(
         &self,
         sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<(), Self::Error>>;
+        commits: Set<CommitId>,
+        fragments: Set<CommitId>,
+    ) -> Async::Future<'_, Result<Records, Self::Error>>;
 
-    /// Get all sedimentree IDs that have data stored.
+    /// Load every record in a sedimentree, with blobs: a bulk scan.
+    ///
+    /// Each head returns exactly one record: the first one stored. Backends
+    /// without snapshot reads read commits before fragments, so a
+    /// concurrent "write a fragment, then delete what it covers" is never
+    /// seen as neither.
+    fn load_all_records(
+        &self,
+        sedimentree_id: SedimentreeId,
+    ) -> Async::Future<'_, Result<Records, Self::Error>>;
+
+    /// Every sedimentree with at least one record.
     fn load_all_sedimentree_ids(
         &self,
     ) -> Async::Future<'_, Result<Set<SedimentreeId>, Self::Error>>;
 
-    /// Whether a sedimentree ID is registered (a single-key existence check).
+    /// Load every record header in a sedimentree: no blobs, no signatures.
     ///
-    /// Existence is tracked by the id index independently of whether the tree
-    /// has any commits/fragments, so a registered-but-empty tree returns
-    /// `true`. Backends must implement this as a single-key lookup, *not* by
-    /// enumerating [`load_all_sedimentree_ids`](Self::load_all_sedimentree_ids):
-    /// it is on the hydration hot path (cache-miss existence checks), where an
-    /// `O(total trees)` scan would be a latency and `DoS` hazard.
+    /// Hydration rebuilds the in-memory tree from headers alone, so loading
+    /// blobs only to discard them is wasted I/O. Must describe the same
+    /// records as [`load_all_records`](Self::load_all_records), with the same
+    /// payload for each head; the conformance suite pins this with
+    /// `assert_headers_match_full_load`.
+    ///
+    /// Optional: delegate to [`load_all_record_headers_via_full`] unless the
+    /// backend can read headers without blobs.
+    fn load_all_record_headers(
+        &self,
+        sedimentree_id: SedimentreeId,
+    ) -> Async::Future<'_, Result<RecordHeaders, Self::Error>>;
+
+    /// Whether a sedimentree has at least one record.
+    ///
+    /// On the hydration hot path. Optional: delegate to
+    /// [`contains_via_headers`], which is correct but costs a full header
+    /// load; production backends implement it as a single lookup.
     fn contains_sedimentree_id(
         &self,
         sedimentree_id: SedimentreeId,
     ) -> Async::Future<'_, Result<bool, Self::Error>>;
+}
 
-    // ==================== Loose Commits (compound with blob) ====================
+/// Commits and fragments loaded together, with their blobs.
+#[derive(Debug, Clone, Default)]
+pub struct Records {
+    commits: Vec<VerifiedMeta<LooseCommit>>,
+    fragments: Vec<VerifiedMeta<Fragment>>,
+}
 
-    /// Save a verified loose commit with its blob.
-    ///
-    /// The commit and blob are stored atomically. The content hash
-    /// (`Digest<LooseCommit>`) is computed internally and used as the
-    /// storage key (CAS). Saving the same content twice is a no-op.
-    ///
-    /// # Contract
-    ///
-    /// Implementations **must** register `sedimentree_id` (the moral
-    /// equivalent of [`save_sedimentree_id`](Self::save_sedimentree_id)) on
-    /// a successful save: afterwards,
-    /// [`contains_sedimentree_id`](Self::contains_sedimentree_id) and
-    /// [`load_all_sedimentree_ids`](Self::load_all_sedimentree_ids) must
-    /// reflect the tree, including after a reopen. Conversely, a **failed**
-    /// save must **not** register the id in the backend's *observable* view
-    /// (the in-memory / same-transaction state queried immediately
-    /// afterwards) — no registered-but-empty trees.
-    ///
-    /// One caveat for backends that derive registration from durable layout
-    /// rather than an explicit record (e.g. `FsStorage` rediscovers tree
-    /// ids by scanning directories on reopen): a save that fails *after*
-    /// creating the tree's directory but *before* writing any item can
-    /// leave an empty tree directory that reopen rediscovers. This is
-    /// benign — the sync handler never caches empty trees, so the effect is
-    /// limited to id enumeration — but it means the "failed save does not
-    /// register" guarantee is exact only for the observable view, not
-    /// necessarily across an interrupted-first-write then restart.
-    /// Transactional backends (e.g. `RedbStorage` registers in the same
-    /// write transaction as the item) have no such window.
-    ///
-    /// Backends can verify the observable contract with the conformance
-    /// helpers in `storage::conformance` (behind the `test_utils` feature).
-    fn save_loose_commit(
-        &self,
-        sedimentree_id: SedimentreeId,
-        verified: VerifiedMeta<LooseCommit>,
-    ) -> Async::Future<'_, Result<(), Self::Error>>;
-
-    /// List all [`CommitId`] values for a sedimentree.
-    ///
-    /// This is derived from the stored payloads — each commit is decoded
-    /// and its `head()` extracted. Duplicate [`CommitId`] values (from
-    /// Byzantine equivocation) are deduplicated.
-    fn list_commit_ids(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Set<CommitId>, Self::Error>>;
-
-    /// Load all loose commits with their blobs for a sedimentree.
-    ///
-    /// Used for hydration at startup and sync. All returned [`VerifiedMeta`]
-    /// values are reconstructed from trusted storage without re-verification.
-    ///
-    /// If multiple payloads share the same [`CommitId`] (Byzantine
-    /// equivocation), a backend returns *at least one* of them. It may return
-    /// all (e.g. `MemoryStorage`) or collapse to a single deterministic
-    /// representative (e.g. `FsStorage` keeps the lowest content-digest pair).
-    /// Either way the caller deduplicates (typically first-loaded-wins via
-    /// `entry().or_insert()`).
-    fn load_loose_commits(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Vec<VerifiedMeta<LooseCommit>>, Self::Error>>;
-
-    /// Load all loose-commit *payloads* for a sedimentree, **without** their
-    /// blobs.
-    ///
-    /// Hydration rebuilds the in-memory tree from [`LooseCommit`] metadata
-    /// alone — the resident `MinimizedSedimentree` holds no blob bytes — so
-    /// loading the blobs only to discard them is wasted I/O (on backends
-    /// that store large blobs externally, an entire file read per item).
-    ///
-    /// Backends with a cheaper metadata-only read path implement it directly;
-    /// those without can delegate to
-    /// [`load_loose_commit_metas_via_full`] (load full, drop blobs). This must
-    /// return the *same payload set* as
-    /// [`load_loose_commits`](Self::load_loose_commits) — including the same
-    /// representative(s) under Byzantine equivocation, so a backend that
-    /// collapses equivocating payloads collapses both loads identically. The
-    /// conformance suite pins this with `assert_metas_match_full_load`.
-    fn load_loose_commit_metas(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Vec<LooseCommit>, Self::Error>>;
-
-    /// Load a single loose commit by [`CommitId`].
-    ///
-    /// Returns `None` if no commit exists with the given identity.
-    /// The returned `VerifiedMeta` is reconstructed from trusted storage
-    /// without re-verifying the signature or blob.
-    fn load_loose_commit(
-        &self,
-        sedimentree_id: SedimentreeId,
-        commit_id: CommitId,
-    ) -> Async::Future<'_, Result<Option<VerifiedMeta<LooseCommit>>, Self::Error>>;
-
-    /// Delete a single loose commit and its blob by [`CommitId`].
-    fn delete_loose_commit(
-        &self,
-        sedimentree_id: SedimentreeId,
-        commit_id: CommitId,
-    ) -> Async::Future<'_, Result<(), Self::Error>>;
-
-    /// Delete all loose commits and their blobs for a sedimentree.
-    fn delete_loose_commits(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<(), Self::Error>>;
-
-    // ==================== Fragments (compound with blob) ====================
-
-    /// Save a verified fragment with its blob.
-    ///
-    /// The fragment and blob are stored atomically. The digest is computed from
-    /// the fragment payload and used as the key.
-    ///
-    /// # Contract
-    ///
-    /// Implementations **must** register `sedimentree_id` as part of the
-    /// save — see [`save_loose_commit`](Self::save_loose_commit).
-    fn save_fragment(
-        &self,
-        sedimentree_id: SedimentreeId,
-        verified: VerifiedMeta<Fragment>,
-    ) -> Async::Future<'_, Result<(), Self::Error>>;
-
-    /// Load a fragment with its blob by fragment head [`CommitId`].
-    ///
-    /// Returns `None` if no fragment exists with the given identity.
-    /// The returned `VerifiedMeta` is reconstructed from trusted storage
-    /// without re-verifying the signature or blob.
-    fn load_fragment(
-        &self,
-        sedimentree_id: SedimentreeId,
-        fragment_head: CommitId,
-    ) -> Async::Future<'_, Result<Option<VerifiedMeta<Fragment>>, Self::Error>>;
-
-    /// List all fragment head [`CommitId`] values for a sedimentree.
-    ///
-    /// This is derived from the stored payloads — each fragment is decoded
-    /// and its `head()` extracted. Duplicate values are deduplicated.
-    fn list_fragment_ids(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Set<CommitId>, Self::Error>>;
-
-    /// Load all fragments with their blobs for a sedimentree.
-    ///
-    /// Used for hydration at startup. All returned `VerifiedMeta` values are
-    /// reconstructed from trusted storage without re-verification. Byzantine
-    /// equivocation is handled as for
-    /// [`load_loose_commits`](Self::load_loose_commits).
-    fn load_fragments(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Vec<VerifiedMeta<Fragment>>, Self::Error>>;
-
-    /// Load all fragment *payloads* for a sedimentree, **without** their
-    /// blobs — the fragment-side twin of
-    /// [`load_loose_commit_metas`](Self::load_loose_commit_metas), with the
-    /// same full-load parity contract (the same representatives under
-    /// equivocation).
-    ///
-    /// Backends without a cheaper metadata-only read path can delegate to
-    /// [`load_fragment_metas_via_full`].
-    fn load_fragment_metas(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<Vec<Fragment>, Self::Error>>;
-
-    /// Delete a fragment and its blob by fragment head [`CommitId`].
-    fn delete_fragment(
-        &self,
-        sedimentree_id: SedimentreeId,
-        fragment_head: CommitId,
-    ) -> Async::Future<'_, Result<(), Self::Error>>;
-
-    /// Delete all fragments and their blobs for a sedimentree.
-    fn delete_fragments(
-        &self,
-        sedimentree_id: SedimentreeId,
-    ) -> Async::Future<'_, Result<(), Self::Error>>;
-
-    // ==================== Batch Operations ====================
-
-    /// Save a batch of commits and fragments with their blobs.
-    ///
-    /// Returns the total count of items saved (commits + fragments).
-    ///
-    /// # Contract
-    ///
-    /// Implementations **must** register `sedimentree_id` for the writes
-    /// (the moral equivalent of [`save_sedimentree_id`](Self::save_sedimentree_id))
-    /// before, as part of, or immediately after a successful persist of the
-    /// commits or fragments — but **never on a failed write** (a failed
-    /// batch must not leave a registered-but-empty tree behind). Callers
-    /// rely on this so that
-    /// [`load_all_sedimentree_ids`](Self::load_all_sedimentree_ids) sees
-    /// sedimentrees created exclusively via batch insert. Both an empty
-    /// `commits` and empty `fragments` is a degenerate input but the ID
-    /// registration is still expected to happen.
-    ///
-    /// # Atomicity
-    ///
-    /// Atomicity across the commit and fragment writes is **not** guaranteed
-    /// by this trait. Backends with native transactional support (e.g.
-    /// `IndexedDB`) commit all-or-nothing; backends without it (e.g. plain
-    /// filesystem) may persist some items before erroring. Callers that
-    /// require all-or-nothing semantics across the batch must layer their
-    /// own reconciliation on top — for example by treating any error as a
-    /// signal to discard in-memory state and rehydrate from storage, which
-    /// recovers the partial state without divergence.
-    fn save_batch(
-        &self,
-        sedimentree_id: SedimentreeId,
+impl Records {
+    /// Bundle loaded commits and fragments.
+    #[must_use]
+    pub const fn new(
         commits: Vec<VerifiedMeta<LooseCommit>>,
         fragments: Vec<VerifiedMeta<Fragment>>,
-    ) -> Async::Future<'_, Result<usize, Self::Error>>;
+    ) -> Self {
+        Self { commits, fragments }
+    }
+
+    /// The loaded commits.
+    #[must_use]
+    pub fn commits(&self) -> &[VerifiedMeta<LooseCommit>] {
+        &self.commits
+    }
+
+    /// The loaded fragments.
+    #[must_use]
+    pub fn fragments(&self) -> &[VerifiedMeta<Fragment>] {
+        &self.fragments
+    }
+
+    /// The number of records (commits + fragments).
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.commits.len().saturating_add(self.fragments.len())
+    }
+
+    /// Whether nothing was loaded.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.commits.is_empty() && self.fragments.is_empty()
+    }
+
+    /// Split into commits and fragments.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<VerifiedMeta<LooseCommit>>, Vec<VerifiedMeta<Fragment>>) {
+        (self.commits, self.fragments)
+    }
 }
 
-/// Fallback for [`Storage::load_loose_commit_metas`]: load the full commits
-/// and drop their blobs.
+/// Commit and fragment headers loaded together: no blobs, no signatures.
+#[derive(Debug, Clone, Default)]
+pub struct RecordHeaders {
+    commits: Vec<LooseCommit>,
+    fragments: Vec<Fragment>,
+}
+
+impl RecordHeaders {
+    /// Bundle loaded commit and fragment headers.
+    #[must_use]
+    pub const fn new(commits: Vec<LooseCommit>, fragments: Vec<Fragment>) -> Self {
+        Self { commits, fragments }
+    }
+
+    /// The commit headers.
+    #[must_use]
+    pub fn commits(&self) -> &[LooseCommit] {
+        &self.commits
+    }
+
+    /// The fragment headers.
+    #[must_use]
+    pub fn fragments(&self) -> &[Fragment] {
+        &self.fragments
+    }
+
+    /// The number of headers (commits + fragments).
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.commits.len().saturating_add(self.fragments.len())
+    }
+
+    /// Whether nothing was loaded.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.commits.is_empty() && self.fragments.is_empty()
+    }
+
+    /// Split into commit and fragment headers.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<LooseCommit>, Vec<Fragment>) {
+        (self.commits, self.fragments)
+    }
+}
+
+impl From<Records> for RecordHeaders {
+    fn from(records: Records) -> Self {
+        Self {
+            commits: records
+                .commits
+                .into_iter()
+                .map(|vm| vm.into_full_parts().1)
+                .collect(),
+            fragments: records
+                .fragments
+                .into_iter()
+                .map(|vm| vm.into_full_parts().1)
+                .collect(),
+        }
+    }
+}
+
+/// Fallback for [`Storage::load_all_record_headers`]: load every record, then
+/// drop the blobs and signatures.
 ///
-/// Backends without a cheaper metadata-only read path (e.g., delegating
-/// wrappers) implement the trait method as a one-line call to this. There is
-/// no I/O win — the blobs are still read — but it keeps the fallback in one
-/// place and matches the optimized backends' set semantics.
+/// Backends without a cheaper header-only read path (e.g. `JsStorage`, or
+/// delegating wrappers) implement the trait method as a one-line call to
+/// this. There is no I/O win, but it keeps the fallback in one place and
+/// matches the optimized backends' set semantics.
 ///
 /// # Errors
 ///
 /// Propagates the backend's load error.
-pub async fn load_loose_commit_metas_via_full<Async, S>(
+pub async fn load_all_record_headers_via_full<Async: FutureForm, S: Storage<Async>>(
     storage: &S,
     sedimentree_id: SedimentreeId,
-) -> Result<Vec<LooseCommit>, S::Error>
-where
-    Async: FutureForm,
-    S: Storage<Async>,
-{
-    Ok(storage
-        .load_loose_commits(sedimentree_id)
-        .await?
-        .into_iter()
-        .map(|vm| vm.into_full_parts().1)
-        .collect())
+) -> Result<RecordHeaders, S::Error> {
+    Ok(storage.load_all_records(sedimentree_id).await?.into())
 }
 
-/// Fallback for [`Storage::load_fragment_metas`] — the fragment-side twin of
-/// [`load_loose_commit_metas_via_full`].
+/// Fallback for [`Storage::contains_sedimentree_id`]: load every record
+/// header and check for any.
+///
+/// Correct for every backend, but it costs a full header load. Backends
+/// that can answer with one lookup (an index, a prefix listing) implement
+/// the trait method directly.
 ///
 /// # Errors
 ///
 /// Propagates the backend's load error.
-pub async fn load_fragment_metas_via_full<Async, S>(
+pub async fn contains_via_headers<Async: FutureForm, S: Storage<Async>>(
     storage: &S,
     sedimentree_id: SedimentreeId,
-) -> Result<Vec<Fragment>, S::Error>
-where
-    Async: FutureForm,
-    S: Storage<Async>,
-{
-    Ok(storage
-        .load_fragments(sedimentree_id)
+) -> Result<bool, S::Error> {
+    Ok(!storage
+        .load_all_record_headers(sedimentree_id)
         .await?
-        .into_iter()
-        .map(|vm| vm.into_full_parts().1)
-        .collect())
+        .is_empty())
 }

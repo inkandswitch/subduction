@@ -20,7 +20,8 @@ use async_lock::Mutex;
 use core::fmt::Debug;
 use future_form::{FutureForm, Local, Sendable, future_form};
 use sedimentree_core::{
-    blob::Blob,
+    blob::{Blob, has_meta::HasBlobMeta},
+    codec::{decode::DecodeFields, encode::EncodeFields, schema::Schema},
     collections::{Map, Set},
     crypto::{digest::Digest, fingerprint::Fingerprint},
     depth::DepthMetric,
@@ -50,7 +51,12 @@ use crate::{
     policy::storage::StoragePolicy,
     spawn::Spawn,
     storage::{
-        mutation::MutationError, powerbox::StoragePowerbox, putter::Putter, state::cache::Resident,
+        fetcher::Fetcher,
+        mutation::MutationError,
+        powerbox::StoragePowerbox,
+        putter::Putter,
+        state::cache::Resident,
+        traits::{Records, Storage},
     },
     subduction::{
         error::{IoError, ListenError},
@@ -885,7 +891,7 @@ impl<
 
         // Fast path: diff against the resident minimized tree (recording an
         // LRU touch), then fetch only the items the peer is actually missing
-        // as targeted point reads. For a cache-resident tree this avoids a
+        // (see `serve`). For a cache-resident tree this usually avoids a
         // full commit+fragment storage scan. The cached tree holds payload
         // metadata only, so the wire data (signed bytes + blobs) still comes
         // from storage — but only for the (typically small) local-only set.
@@ -897,7 +903,7 @@ impl<
         // Every attempt looks the tree up first, so a tree another reader
         // populated while this one was scanning storage is used, not rescanned.
         let mut counted_miss = false;
-        let source = loop {
+        let (diff, scanned) = loop {
             let seen = match fetcher
                 .coordination()
                 .lookup(&self.minimized_tree_store)
@@ -908,7 +914,9 @@ impl<
                         ResponderDiff::new(tree.minimized(&self.depth_metric), their_fingerprints);
                     // Release the store entry before any storage await.
                     drop(tree);
-                    break Source::Resident(diff);
+                    #[cfg(feature = "metrics")]
+                    crate::metrics::sedimentree_cache_hit();
+                    break (diff, None);
                 }
                 Resident::Miss(seen) => seen,
             };
@@ -924,51 +932,23 @@ impl<
                 .await
                 .map_err(IoError::Storage)?
                 .for_cache::<Async, _>(&self.minimized_tree_store, seen);
+            let records = ByHead::from(records);
 
-            // Byzantine duplicates (multiple payloads per id) resolve
-            // first-loaded-wins — the same policy for commits and
-            // fragments, in both the crossover and slow paths.
-            let mut commit_by_id: Map<CommitId, VerifiedMeta<LooseCommit>> = Map::new();
-            for vm in records.commits {
-                commit_by_id.entry(vm.payload().head()).or_insert(vm);
-            }
-            let mut fragment_by_id: Map<CommitId, VerifiedMeta<Fragment>> = Map::new();
-            for vm in records.fragments {
-                fragment_by_id.entry(vm.payload().head()).or_insert(vm);
-            }
-
-            // Build the resident tree from the data we just loaded
-            // (reusing the fetcher reads above — no second storage
-            // round-trip).
-            let loose_commits: Vec<_> = commit_by_id
-                .values()
-                .map(|vm| vm.payload().clone())
-                .collect();
-            let fragments: Vec<_> = fragment_by_id
-                .values()
-                .map(|vm| vm.payload().clone())
-                .collect();
-
-            // Only populate the store when there is actual stored
-            // data.
+            // Only populate the store when there is actual stored data.
             //
-            // Caching an empty tree for a never-stored id would make a
-            // later `get_or_hydrate(id)` return `Some(empty)` instead of
-            // `None`, corrupting the exists-vs-nonexistent contract
-            // eviction relies on — and would let any authorized peer
-            // pollute the cache by requesting arbitrary ids
-            // (`get_fetcher` gates on policy, not existence). When there
-            // is no data we diff against an ephemeral empty tree and
-            // cache nothing; the response correctly advertises no local
-            // items.
+            // Caching an empty tree for a never-stored id would make a later
+            // `get_or_hydrate(id)` return `Some(empty)` instead of `None`,
+            // corrupting the exists-vs-nonexistent contract eviction relies on
+            // — and would let any authorized peer pollute the cache by
+            // requesting arbitrary ids (`get_fetcher` gates on policy, not
+            // existence). When there is no data we diff against an ephemeral
+            // empty tree and cache nothing; the response correctly advertises
+            // no local items.
             //
             // The built tree is already minimal, so it is wrapped clean.
-            let loaded = if loose_commits.is_empty() && fragments.is_empty() {
-                None
-            } else {
-                let built = Sedimentree::new(fragments, loose_commits).minimize(&self.depth_metric);
-                Some(MinimizedSedimentree::already_minimal(built))
-            };
+            let loaded = (!records.is_empty()).then(|| {
+                MinimizedSedimentree::already_minimal(records.tree().minimize(&self.depth_metric))
+            });
             let Some(adopted) = read
                 .populate(loaded, &mut |tree: &mut MinimizedSedimentree| tree.clone())
                 .await
@@ -987,146 +967,12 @@ impl<
                 sedimentree.minimized(&self.depth_metric),
                 their_fingerprints,
             );
-
-            let commits = diff
-                .local_commit_ids
-                .iter()
-                .filter_map(|commit_id| commit_by_id.get(commit_id))
-                .map(|vm| (vm.signed().clone(), vm.blob().clone()))
-                .collect();
-            let fragments = diff
-                .local_fragment_ids
-                .iter()
-                .filter_map(|fragment_id| fragment_by_id.get(fragment_id))
-                .map(|vm| (vm.signed().clone(), vm.blob().clone()))
-                .collect();
-
-            break Source::Scanned(diff, commits, fragments);
+            break (diff, Some(records));
         };
 
-        let (diff, their_missing_commits, their_missing_fragments) = match source {
-            Source::Scanned(diff, commits, fragments) => (diff, commits, fragments),
-            Source::Resident(diff) => {
-                #[cfg(feature = "metrics")]
-                crate::metrics::sedimentree_cache_hit();
-
-                let missing = diff.local_commit_ids.len() + diff.local_fragment_ids.len();
-                let crossover =
-                    (diff.total_items / SCAN_FRACTION_DENOMINATOR).max(SCAN_CROSSOVER_FLOOR);
-                if missing > crossover {
-                    // Cold-clone-sized diff (e.g. a fresh peer with an empty
-                    // fingerprint summary): one bulk scan beats N point-read
-                    // round-trips. The cache stays authoritative for the diff
-                    // itself; the scan only supplies the wire payloads.
-                    let wanted_commits: Set<CommitId> =
-                        diff.local_commit_ids.iter().copied().collect();
-                    let wanted_fragments: Set<CommitId> =
-                        diff.local_fragment_ids.iter().copied().collect();
-
-                    // Each table is scanned only when the diff actually wants
-                    // something from it — a commit-only tree shouldn't pay a
-                    // fragments scan (a directory walk on the fs backend).
-                    let mut commit_by_id: Map<CommitId, VerifiedMeta<LooseCommit>> = Map::new();
-                    if !wanted_commits.is_empty() {
-                        for vm in fetcher
-                            .load_loose_commits()
-                            .await
-                            .map_err(IoError::Storage)?
-                        {
-                            let head = vm.payload().head();
-                            if wanted_commits.contains(&head) {
-                                commit_by_id.entry(head).or_insert(vm);
-                            }
-                        }
-                    }
-
-                    let mut fragment_by_id: Map<CommitId, VerifiedMeta<Fragment>> = Map::new();
-                    if !wanted_fragments.is_empty() {
-                        for vm in fetcher.load_fragments().await.map_err(IoError::Storage)? {
-                            let head = vm.payload().head();
-                            if wanted_fragments.contains(&head) {
-                                fragment_by_id.entry(head).or_insert(vm);
-                            }
-                        }
-                    }
-
-                    let commits = commit_by_id
-                        .into_values()
-                        .map(|vm| {
-                            let (signed, _, blob) = vm.into_full_parts();
-                            (signed, blob)
-                        })
-                        .collect();
-                    let fragments = fragment_by_id
-                        .into_values()
-                        .map(|vm| {
-                            let (signed, _, blob) = vm.into_full_parts();
-                            (signed, blob)
-                        })
-                        .collect();
-
-                    (diff, commits, fragments)
-                } else {
-                    // Incremental sync: targeted point reads, run concurrently
-                    // in bounded chunks so a single request can't monopolize
-                    // the blocking pool.
-                    let mut commits = Vec::with_capacity(diff.local_commit_ids.len());
-                    for chunk in diff.local_commit_ids.chunks(POINT_READ_CHUNK) {
-                        let results = futures::future::join_all(
-                            chunk
-                                .iter()
-                                .map(|commit_id| fetcher.load_loose_commit(*commit_id)),
-                        )
-                        .await;
-
-                        for (commit_id, result) in chunk.iter().zip(results) {
-                            if let Some(verified) = result.map_err(IoError::Storage)? {
-                                let (signed, _, blob) = verified.into_full_parts();
-                                commits.push((signed, blob));
-                            } else {
-                                // Cache-ahead-of-storage window: the resident
-                                // tree claims an item storage no longer holds
-                                // (e.g. a racing delete). The item is silently
-                                // omitted — the next sync round self-corrects —
-                                // but the condition should be observable.
-                                tracing::debug!(
-                                    tree = ?id,
-                                    ?commit_id,
-                                    "cached commit missing from storage; omitting from sync response"
-                                );
-                            }
-                        }
-                    }
-
-                    let mut fragments = Vec::with_capacity(diff.local_fragment_ids.len());
-                    for chunk in diff.local_fragment_ids.chunks(POINT_READ_CHUNK) {
-                        let results = futures::future::join_all(
-                            chunk
-                                .iter()
-                                .map(|fragment_id| fetcher.load_fragment(*fragment_id)),
-                        )
-                        .await;
-
-                        for (fragment_id, result) in chunk.iter().zip(results) {
-                            if let Some(verified) = result.map_err(IoError::Storage)? {
-                                let (signed, _, blob) = verified.into_full_parts();
-                                fragments.push((signed, blob));
-                            } else {
-                                // Same cache-ahead-of-storage window as the
-                                // commit loop above.
-                                tracing::debug!(
-                                    tree = ?id,
-                                    ?fragment_id,
-                                    "cached fragment missing from storage; omitting from sync response"
-                                );
-                            }
-                        }
-                    }
-
-                    (diff, commits, fragments)
-                }
-            }
-        };
+        let (their_missing_commits, their_missing_fragments) = serve(&fetcher, id, &diff, scanned)
+            .await
+            .map_err(IoError::Storage)?;
 
         let ResponderDiff {
             heads,
@@ -1332,16 +1178,129 @@ const SCAN_FRACTION_DENOMINATOR: usize = 4;
 /// keeps micro-diffs on the zero-scan path).
 const SCAN_CROSSOVER_FLOOR: usize = 32;
 
-/// Where a batch sync response's diff came from: the resident tree, whose
-/// payloads still need reading from storage, or a full storage scan that
-/// already holds them.
-enum Source {
-    Resident(ResponderDiff),
-    Scanned(
-        ResponderDiff,
+/// The wire payloads for the records `diff` chose to send.
+///
+/// The diff is this responder's one serving checkpoint: the heads it
+/// advertises, the fingerprints it echoes back and the records it sends all
+/// come from one view of the tree. Every way of fetching payloads — the
+/// records a cold scan already holds, one bulk scan for a large diff, or
+/// chunked point reads for a small one — serves exactly the diff's ids, and
+/// omits any that storage no longer holds.
+async fn serve<Async: FutureForm, Store: Storage<Async>>(
+    fetcher: &Fetcher<Async, Store>,
+    tree: SedimentreeId,
+    diff: &ResponderDiff,
+    scanned: Option<ByHead>,
+) -> Result<
+    (
         Vec<(Signed<LooseCommit>, Blob)>,
         Vec<(Signed<Fragment>, Blob)>,
     ),
+    Store::Error,
+> {
+    let mut records = match scanned {
+        Some(records) => records,
+        // A cold-clone-sized diff (a fresh peer with an empty fingerprint
+        // summary, say): one bulk scan beats many point reads.
+        None if diff.wants_bulk_scan() => fetcher.read_records_immediately().await?.into(),
+        // Targeted reads of just the diff, in bounded chunks so a single
+        // request can't monopolize the blocking pool.
+        None => {
+            let mut records = ByHead::default();
+            for chunk in diff.local_commit_ids.chunks(POINT_READ_CHUNK) {
+                let wanted = chunk.iter().copied().collect();
+                records.extend(fetcher.load_records(wanted, Set::new()).await?);
+            }
+            for chunk in diff.local_fragment_ids.chunks(POINT_READ_CHUNK) {
+                let wanted = chunk.iter().copied().collect();
+                records.extend(fetcher.load_records(Set::new(), wanted).await?);
+            }
+            records
+        }
+    };
+    Ok((
+        take_payloads(&mut records.commits, &diff.local_commit_ids, tree, "commit"),
+        take_payloads(
+            &mut records.fragments,
+            &diff.local_fragment_ids,
+            tree,
+            "fragment",
+        ),
+    ))
+}
+
+/// The wire payload of each of `ids`, in order, taken out of `found`.
+fn take_payloads<T: HasBlobMeta + Schema + EncodeFields + DecodeFields>(
+    found: &mut Map<CommitId, VerifiedMeta<T>>,
+    ids: &[CommitId],
+    tree: SedimentreeId,
+    kind: &str,
+) -> Vec<(Signed<T>, Blob)> {
+    ids.iter()
+        .filter_map(|head| {
+            let Some(verified) = found.remove(head) else {
+                // The view holds a record storage no longer does (a racing
+                // delete, say). Omit it: the next sync round self-corrects.
+                tracing::debug!(
+                    ?tree,
+                    ?head,
+                    kind,
+                    "record missing from storage; omitting from sync response"
+                );
+                return None;
+            };
+            let (signed, _, blob) = verified.into_full_parts();
+            Some((signed, blob))
+        })
+        .collect()
+}
+
+/// Loaded records keyed by head, keeping the first per head. Storage returns
+/// one payload per head; this keeps a backend that breaks that from putting
+/// two payloads for one head in a tree or a response.
+#[derive(Default)]
+struct ByHead {
+    commits: Map<CommitId, VerifiedMeta<LooseCommit>>,
+    fragments: Map<CommitId, VerifiedMeta<Fragment>>,
+}
+
+impl ByHead {
+    fn extend(&mut self, records: Records) {
+        let (commits, fragments) = records.into_parts();
+        for verified in commits {
+            self.commits
+                .entry(verified.payload().head())
+                .or_insert(verified);
+        }
+        for verified in fragments {
+            self.fragments
+                .entry(verified.payload().head())
+                .or_insert(verified);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.commits.is_empty() && self.fragments.is_empty()
+    }
+
+    /// The tree these records describe (not yet minimized).
+    fn tree(&self) -> Sedimentree {
+        Sedimentree::new(
+            self.fragments
+                .values()
+                .map(|v| v.payload().clone())
+                .collect(),
+            self.commits.values().map(|v| v.payload().clone()).collect(),
+        )
+    }
+}
+
+impl From<Records> for ByHead {
+    fn from(records: Records) -> Self {
+        let mut by_head = Self::default();
+        by_head.extend(records);
+        by_head
+    }
 }
 
 /// The responder-side wire diff, copied out to owned values.
@@ -1375,6 +1334,13 @@ struct ResponderDiff {
 }
 
 impl ResponderDiff {
+    /// Whether one bulk scan should supply this diff's payloads rather than
+    /// point reads: when the peer is missing more than a fraction of the tree.
+    fn wants_bulk_scan(&self) -> bool {
+        let missing = self.local_commit_ids.len() + self.local_fragment_ids.len();
+        missing > (self.total_items / SCAN_FRACTION_DENOMINATOR).max(SCAN_CROSSOVER_FLOOR)
+    }
+
     /// Diff `minimal` against the requestor's fingerprint summary.
     ///
     /// `minimal` must already be in minimal form (the wire diff and

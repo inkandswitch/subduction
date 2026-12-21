@@ -41,16 +41,23 @@
 //!
 //! Keys sort lexicographically, so all items of a tree (or of one
 //! commit/fragment identity) are contiguous: bulk loads are a single B+tree
-//! range scan, and the Byzantine-equivocation contract (multiple payloads
-//! per [`CommitId`](sedimentree_core::loose_commit::id::CommitId) coexist)
-//! falls out of the trailing content digest in the key, mirroring the CAS
-//! filenames of the filesystem backend.
+//! range scan, and several payloads per
+//! [`CommitId`](sedimentree_core::loose_commit::id::CommitId) coexist under
+//! the trailing content digest in the key, mirroring the CAS filenames of
+//! the filesystem backend. Loads return each head's first payload stored,
+//! which the `commit_first` and `fragment_first` tables name once a head
+//! has two.
 //!
 //! # Durability & crash consistency
 //!
-//! redb's default durability fsyncs on every transaction commit, so each
-//! `save_*` call is durable when it returns and `save_batch` amortizes one
-//! fsync across the whole batch. External blob files are written durably
+//! redb's default durability ([`redb::Durability::Immediate`]) fsyncs on
+//! every transaction commit, so each `save_records` call is durable when it
+//! returns. Every save rides the group-commit writer, which coalesces
+//! concurrent saves of any size into one fsync'd transaction, retrying each
+//! call alone if that transaction fails. The tree id index is written in the
+//! same transaction as the records, so a failed save never makes the tree
+//! appear, and a save's transaction commits before the call returns, so later
+//! saves can never persist without it. External blob files are written durably
 //! (temp file fsynced before rename, bucket directory fsynced after)
 //! **before** the referencing database transaction commits: a record in the
 //! database always points at a complete blob file. A crash in between leaves
@@ -100,8 +107,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::{
     blob_store::fsync_dir_sync,
     error::FileContext,
-    insert::PendingInsert,
-    writer::{WriteJob, WriteKind},
+    insert::{PendingInsert, stage_external_blobs_sync},
+    writer::WriteJob,
 };
 
 pub use error::{FileError, FileOp, RedbStorageError};
@@ -116,6 +123,18 @@ pub(crate) const COMMITS: TableDefinition<'_, &[u8; 96], &[u8]> = TableDefinitio
 /// Fragments: `tree_id ++ fragment_head ++ digest` → compound value.
 pub(crate) const FRAGMENTS: TableDefinition<'_, &[u8; 96], &[u8]> =
     TableDefinition::new("fragments");
+
+/// The first payload stored for a commit head with several:
+/// `tree_id ++ commit_id` → content digest. Written when a head's second
+/// payload arrives, naming the payload loads already returned; a head with
+/// one payload has no entry.
+pub(crate) const COMMIT_FIRST: TableDefinition<'_, &[u8; 64], &[u8; 32]> =
+    TableDefinition::new("commit_first");
+
+/// The first payload stored for a fragment head with several, as
+/// [`COMMIT_FIRST`] is for commits.
+pub(crate) const FRAGMENT_FIRST: TableDefinition<'_, &[u8; 64], &[u8; 32]> =
+    TableDefinition::new("fragment_first");
 
 /// File name of the redb database inside the storage root.
 pub const DB_FILE_NAME: &str = "sedimentree.redb";
@@ -230,6 +249,8 @@ impl RedbStorage {
             txn.open_table(TREES)?;
             txn.open_table(COMMITS)?;
             txn.open_table(FRAGMENTS)?;
+            txn.open_table(COMMIT_FIRST)?;
+            txn.open_table(FRAGMENT_FIRST)?;
         }
         txn.commit()?;
 
@@ -279,28 +300,38 @@ impl RedbStorage {
     /// every write runs inside one. `OnceLock` makes the first writer win and
     /// the rest share its sender.
     fn writer(&self) -> &mpsc::Sender<WriteJob> {
-        self.writer.get_or_init(|| {
-            writer::spawn(&self.db, Arc::clone(&self.blobs_dir), self.inline_threshold)
-        })
+        self.writer
+            .get_or_init(|| writer::spawn(&self.db, self.inline_threshold))
     }
 
-    /// Enqueue one verified write and await its durability.
-    ///
-    /// The writer coalesces this with any concurrent writes into a single
-    /// fsync'd transaction (registering the tree id atomically) and signals back
-    /// only after `commit()` returns — so durability-on-return is preserved.
+    /// Save one call's records through the group-commit writer: stage any
+    /// external blob files durably first (on the blocking pool), then queue
+    /// the inserts and wait for the transaction holding them to commit.
     pub(crate) async fn enqueue_write(
         &self,
         tree: SedimentreeId,
-        insert: PendingInsert,
-        kind: WriteKind,
+        commits: Vec<PendingInsert>,
+        fragments: Vec<PendingInsert>,
     ) -> Result<(), RedbStorageError> {
+        let threshold = self.inline_threshold;
+        let external = |items: &[PendingInsert]| items.iter().any(|i| i.is_external(threshold));
+        let (commits, fragments) = if external(&commits) || external(&fragments) {
+            self.with_db(move |_db, blobs_dir| {
+                stage_external_blobs_sync(&commits, blobs_dir, threshold)?;
+                stage_external_blobs_sync(&fragments, blobs_dir, threshold)?;
+                Ok((commits, fragments))
+            })
+            .await?
+        } else {
+            (commits, fragments)
+        };
+
         let (responder, rx) = oneshot::channel();
         self.writer()
             .send(WriteJob {
                 tree,
-                insert,
-                kind,
+                commits,
+                fragments,
                 responder,
             })
             .await

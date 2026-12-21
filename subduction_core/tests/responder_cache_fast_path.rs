@@ -7,8 +7,8 @@
 //! commit and fragment from storage. (The cache holds payload metadata
 //! only, so the response's signed bytes + blobs still come from storage.)
 //!
-//! This test counts bulk loads (`load_loose_commits` / `load_fragments`) vs
-//! point reads (`load_loose_commit` / `load_fragment`) on the responder's
+//! This test counts bulk loads (`load_all_records`) vs
+//! targeted reads (`load_records`) on the responder's
 //! storage and asserts a sync request for a cache-resident tree performs
 //! zero bulk loads.
 
@@ -30,7 +30,6 @@ use sedimentree_core::{
     blob::Blob,
     collections::Set,
     depth::CountLeadingZeroBytes,
-    fragment::Fragment,
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
 };
@@ -41,7 +40,10 @@ use subduction_core::{
     handler::sync::SyncHandler,
     peer::id::PeerId,
     policy::open::OpenPolicy,
-    storage::{memory::MemoryStorage, traits::Storage},
+    storage::{
+        memory::MemoryStorage,
+        traits::{RecordHeaders, Records, Storage},
+    },
     subduction::{Subduction, batch::AddOptions, builder::SubductionBuilder},
     test_utils::commit_record,
     timeout::call::CallTimeout,
@@ -54,12 +56,15 @@ extern crate alloc;
 
 type Conn = MessageTransport<ChannelTransport>;
 
-/// Wraps `MemoryStorage`, counting bulk scans vs targeted point reads.
+/// Wraps `MemoryStorage`, counting bulk scans vs targeted point reads, and
+/// able to hide a commit from every load, as if something deleted it behind
+/// the node's back.
 #[derive(Debug, Clone)]
 struct CallCountingStorage {
     inner: MemoryStorage,
     bulk_loads: Arc<AtomicUsize>,
     point_reads: Arc<AtomicUsize>,
+    hidden: Arc<std::sync::Mutex<Set<CommitId>>>,
 }
 
 impl CallCountingStorage {
@@ -68,15 +73,38 @@ impl CallCountingStorage {
             inner: MemoryStorage::new(),
             bulk_loads: Arc::new(AtomicUsize::new(0)),
             point_reads: Arc::new(AtomicUsize::new(0)),
+            hidden: Arc::default(),
         }
     }
 
-    /// Total `load_loose_commits` + `load_fragments` calls.
+    /// Hide commit `head` from every load from now on.
+    fn hide(&self, head: CommitId) {
+        self.hidden
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(head);
+    }
+
+    fn without_hidden(&self, records: Records) -> Records {
+        let hidden = self
+            .hidden
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let (commits, fragments) = records.into_parts();
+        let commits = commits
+            .into_iter()
+            .filter(|c| !hidden.contains(&c.payload().head()))
+            .collect();
+        Records::new(commits, fragments)
+    }
+
+    /// Total `load_all_records` calls.
     fn bulk_loads(&self) -> usize {
         self.bulk_loads.load(Ordering::SeqCst)
     }
 
-    /// Total `load_loose_commit` + `load_fragment` calls.
+    /// Total `load_records` calls.
     fn point_reads(&self) -> usize {
         self.point_reads.load(Ordering::SeqCst)
     }
@@ -85,12 +113,45 @@ impl CallCountingStorage {
 impl Storage<Sendable> for CallCountingStorage {
     type Error = <MemoryStorage as Storage<Sendable>>::Error;
 
-    fn save_sedimentree_id(&self, id: SedimentreeId) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::save_sedimentree_id(&self.inner, id)
+    fn save_records(
+        &self,
+        id: SedimentreeId,
+        records: Records,
+    ) -> BoxFuture<'_, Result<(), Self::Error>> {
+        Storage::<Sendable>::save_records(&self.inner, id, records)
     }
 
-    fn delete_sedimentree_id(&self, id: SedimentreeId) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::delete_sedimentree_id(&self.inner, id)
+    fn load_records(
+        &self,
+        id: SedimentreeId,
+        commits: Set<CommitId>,
+        fragments: Set<CommitId>,
+    ) -> BoxFuture<'_, Result<Records, Self::Error>> {
+        self.point_reads.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let records =
+                Storage::<Sendable>::load_records(&self.inner, id, commits, fragments).await?;
+            Ok(self.without_hidden(records))
+        })
+    }
+
+    fn load_all_records(&self, id: SedimentreeId) -> BoxFuture<'_, Result<Records, Self::Error>> {
+        self.bulk_loads.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let records = Storage::<Sendable>::load_all_records(&self.inner, id).await?;
+            Ok(self.without_hidden(records))
+        })
+    }
+
+    fn load_all_record_headers(
+        &self,
+        id: SedimentreeId,
+    ) -> BoxFuture<'_, Result<RecordHeaders, Self::Error>> {
+        Storage::<Sendable>::load_all_record_headers(&self.inner, id)
+    }
+
+    fn delete_sedimentree(&self, id: SedimentreeId) -> BoxFuture<'_, Result<(), Self::Error>> {
+        Storage::<Sendable>::delete_sedimentree(&self.inner, id)
     }
 
     fn load_all_sedimentree_ids(&self) -> BoxFuture<'_, Result<Set<SedimentreeId>, Self::Error>> {
@@ -102,118 +163,6 @@ impl Storage<Sendable> for CallCountingStorage {
         id: SedimentreeId,
     ) -> BoxFuture<'_, Result<bool, Self::Error>> {
         Storage::<Sendable>::contains_sedimentree_id(&self.inner, id)
-    }
-
-    fn save_loose_commit(
-        &self,
-        id: SedimentreeId,
-        verified: VerifiedMeta<LooseCommit>,
-    ) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::save_loose_commit(&self.inner, id, verified)
-    }
-
-    fn list_commit_ids(
-        &self,
-        id: SedimentreeId,
-    ) -> BoxFuture<'_, Result<Set<CommitId>, Self::Error>> {
-        Storage::<Sendable>::list_commit_ids(&self.inner, id)
-    }
-
-    fn load_loose_commits(
-        &self,
-        id: SedimentreeId,
-    ) -> BoxFuture<'_, Result<Vec<VerifiedMeta<LooseCommit>>, Self::Error>> {
-        self.bulk_loads.fetch_add(1, Ordering::SeqCst);
-        Storage::<Sendable>::load_loose_commits(&self.inner, id)
-    }
-
-    fn load_loose_commit_metas(
-        &self,
-        id: SedimentreeId,
-    ) -> BoxFuture<'_, Result<Vec<LooseCommit>, Self::Error>> {
-        // Hydration path — not the bulk-scan the responder tests probe.
-        Storage::<Sendable>::load_loose_commit_metas(&self.inner, id)
-    }
-
-    fn load_loose_commit(
-        &self,
-        id: SedimentreeId,
-        commit_id: CommitId,
-    ) -> BoxFuture<'_, Result<Option<VerifiedMeta<LooseCommit>>, Self::Error>> {
-        self.point_reads.fetch_add(1, Ordering::SeqCst);
-        Storage::<Sendable>::load_loose_commit(&self.inner, id, commit_id)
-    }
-
-    fn delete_loose_commit(
-        &self,
-        id: SedimentreeId,
-        commit_id: CommitId,
-    ) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::delete_loose_commit(&self.inner, id, commit_id)
-    }
-
-    fn delete_loose_commits(&self, id: SedimentreeId) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::delete_loose_commits(&self.inner, id)
-    }
-
-    fn save_fragment(
-        &self,
-        id: SedimentreeId,
-        verified: VerifiedMeta<Fragment>,
-    ) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::save_fragment(&self.inner, id, verified)
-    }
-
-    fn load_fragment(
-        &self,
-        id: SedimentreeId,
-        fragment_head: CommitId,
-    ) -> BoxFuture<'_, Result<Option<VerifiedMeta<Fragment>>, Self::Error>> {
-        self.point_reads.fetch_add(1, Ordering::SeqCst);
-        Storage::<Sendable>::load_fragment(&self.inner, id, fragment_head)
-    }
-
-    fn list_fragment_ids(
-        &self,
-        id: SedimentreeId,
-    ) -> BoxFuture<'_, Result<Set<CommitId>, Self::Error>> {
-        Storage::<Sendable>::list_fragment_ids(&self.inner, id)
-    }
-
-    fn load_fragments(
-        &self,
-        id: SedimentreeId,
-    ) -> BoxFuture<'_, Result<Vec<VerifiedMeta<Fragment>>, Self::Error>> {
-        self.bulk_loads.fetch_add(1, Ordering::SeqCst);
-        Storage::<Sendable>::load_fragments(&self.inner, id)
-    }
-
-    fn load_fragment_metas(
-        &self,
-        id: SedimentreeId,
-    ) -> BoxFuture<'_, Result<Vec<Fragment>, Self::Error>> {
-        Storage::<Sendable>::load_fragment_metas(&self.inner, id)
-    }
-
-    fn delete_fragment(
-        &self,
-        id: SedimentreeId,
-        fragment_head: CommitId,
-    ) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::delete_fragment(&self.inner, id, fragment_head)
-    }
-
-    fn delete_fragments(&self, id: SedimentreeId) -> BoxFuture<'_, Result<(), Self::Error>> {
-        Storage::<Sendable>::delete_fragments(&self.inner, id)
-    }
-
-    fn save_batch(
-        &self,
-        id: SedimentreeId,
-        commits: Vec<VerifiedMeta<LooseCommit>>,
-        fragments: Vec<VerifiedMeta<Fragment>>,
-    ) -> BoxFuture<'_, Result<usize, Self::Error>> {
-        Storage::<Sendable>::save_batch(&self.inner, id, commits, fragments)
     }
 }
 
@@ -487,7 +436,12 @@ async fn slow_path_warms_cache_for_subsequent_requests() -> TestResult {
         )
         .await
         .expect("valid metadata");
-        Storage::<Sendable>::save_loose_commit(&bob_storage, sed_id, verified).await?;
+        Storage::<Sendable>::save_records(
+            &bob_storage,
+            sed_id,
+            Records::new(vec![verified], Vec::new()),
+        )
+        .await?;
     }
 
     connect_pair(&alice, &alice_signer, &bob, &bob_signer).await?;
@@ -586,9 +540,9 @@ async fn cache_ahead_of_storage_omits_phantom_items() -> TestResult {
     // Writes merge only into a resident tree; read once to make it resident.
     bob.get_heads(sed_id).await?;
 
-    // Delete the phantom from *storage only* (the Storage trait bypasses
-    // the node entirely), leaving the resident tree claiming it.
-    Storage::<Sendable>::delete_loose_commit(&bob_storage, sed_id, phantom_head).await?;
+    // Make the phantom vanish from *storage only*, behind the node's back,
+    // leaving the resident tree claiming it.
+    bob_storage.hide(phantom_head);
 
     connect_pair(&alice, &alice_signer, &bob, &bob_signer).await?;
     tokio::time::sleep(Duration::from_millis(10)).await;

@@ -37,18 +37,30 @@ root/
 Three tables (`trees`, `commits`, `fragments`) key items by
 `tree_id ++ item_id ++ content_digest`. Keys sort lexicographically, so
 all items of a tree are contiguous — a bulk load is one range scan — and
-Byzantine-equivocating payloads (multiple blobs under one `CommitId`)
-coexist via the trailing digest, mirroring the filesystem backend's
-content-addressed filenames.
+several payloads for one head coexist via
+the trailing digest, mirroring the filesystem backend's content-addressed
+filenames. Loads return the first payload stored for each head: two small
+tables (`commit_first`, `fragment_first`) name it once a head has a second
+payload, in the same transaction.
 
 ## Durability
 
-redb fsyncs on every transaction commit, so each `save_*` is durable on
-return; `save_batch` amortizes one fsync across the batch. External blob
-files are fully written and fsynced _before_ the referencing database
-transaction commits, so a stored record always points at a complete
-blob. A crash in between leaves at most a harmless orphan blob file
-(content-addressed, so a later save adopts it).
+redb fsyncs on every transaction commit, so each `save_records` call is durable on return. Every save goes through a group-commit writer that coalesces concurrent saves, of any size and for any trees, into one fsync'd transaction; an empty save is a no-op. Each call stays all-or-nothing: if a shared transaction fails, every call in it is retried alone. External blob files are written by the saving call before it is queued, so a large batch's file I/O never holds up other calls. The tree id index is updated in the same transaction as the records.
+
+External blob files are fully written and fsynced _before_ the referencing database transaction commits, so a stored record always points at a complete blob. A crash in between leaves at most a harmless orphan blob file (content-addressed, so a later save adopts it).
+
+## On btrfs
+
+btrfs copies file data on write and updates its own metadata on every fsync, which roughly doubles what reaches the disk on top of redb's own copy-on-write pages. In a benchmark of 50,000 small commits across 10,000 trees, disabling btrfs copy-on-write halved the bytes written per commit (from about 20 KB to 10 KB) and raised throughput two to seven times.
+
+To disable it, mark the data directory before the database is created; files created inside it inherit the flag:
+
+```sh
+mkdir -p ./data
+chattr +C ./data
+```
+
+The flag has no effect on files that already have data, so for an existing store, mark a new directory and migrate or copy into it. With copy-on-write off, btrfs no longer checksums or compresses those files. redb checksums its own pages; external blob files (those over the inline threshold) lose btrfs's checksums with nothing in their place. Other filesystems need nothing.
 
 ## Migrating from the filesystem backend
 
@@ -81,13 +93,7 @@ no incremental backup; snapshot the whole root.
 
 ## Known limitations
 
-- **No blob GC.** `delete_*` removes the redb record but not the external
-  blob file (large blobs are content-addressed and may be shared across
-  trees, so they cannot be unlinked on a single tree's removal). The only
-  caller that deletes is whole-document removal (`Subduction::remove_sedimentree`);
-  normal sync is append-only, so this leaks only in proportion to document
-  removals. Revisit with reference-counting or a mark-and-sweep pass if
-  whole-document removal becomes routine.
+- **No blob GC.** `delete_sedimentree` removes the redb records but not the external blob files (large blobs are content-addressed and may be shared across trees, so they cannot be unlinked on a single tree's removal). The only caller that deletes is whole-document removal (`Subduction::remove_sedimentree`); normal sync is append-only, so this leaks only in proportion to document removals. Revisit with reference-counting or a mark-and-sweep pass if whole-document removal becomes routine.
 
 ## Example
 

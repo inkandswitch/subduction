@@ -119,6 +119,8 @@ use spin::Mutex;
 pub(crate) const MAX_PENDING_ITEMS: usize = 256;
 pub(crate) const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 /// Idle trees are weakly registered; readers, mutations and watches retain them.
+/// A tree's entry is removed when its last holder drops it, so the map holds
+/// only live trees.
 #[derive(Debug, Default)]
 pub(crate) struct StorageState {
     trees: Mutex<Map<SedimentreeId, Weak<TreeState>>>,
@@ -148,7 +150,6 @@ impl StorageState {
         if let Some(state) = trees.get(&id).and_then(Weak::upgrade) {
             return TreeCoordination { state };
         }
-        trees.retain(|_, tree| tree.strong_count() != 0);
         let state = Arc::new(TreeState {
             id,
             owner: self.clone(),
@@ -206,6 +207,22 @@ struct TreeState {
     /// populating, and writes with settlement. Store hits do not take it.
     store: AsyncMutex<()>,
     changed: event_listener::Event,
+}
+
+impl Drop for TreeState {
+    /// Remove this tree's entry. The entry may already name a newer state for
+    /// the same id, registered after this one's last holder let go; only a
+    /// dead entry is removed. `StorageState::tree` never drops a `TreeState`
+    /// while it holds the map's lock, so this can't deadlock.
+    fn drop(&mut self) {
+        let mut trees = self.owner.trees.lock();
+        if trees
+            .get(&self.id)
+            .is_some_and(|tree| tree.strong_count() == 0)
+        {
+            trees.remove(&self.id);
+        }
+    }
 }
 
 /// Track writes, deletes, and storage reads for one tree.

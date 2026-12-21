@@ -9,12 +9,11 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use redb::ReadableTable;
+use redb::{AccessGuard, ReadableTable};
 use sedimentree_core::{
     blob::{Blob, has_meta::HasBlobMeta},
     codec::{decode::DecodeFields, encode::EncodeFields, schema::Schema},
-    collections::Set,
-    loose_commit::id::CommitId,
+    id::SedimentreeId,
 };
 use subduction_crypto::{signed::Signed, verified_meta::VerifiedMeta};
 
@@ -22,7 +21,7 @@ use crate::{
     blob_store::{blob_file_path, hex_encode, read_blob_file_sync},
     codec::{DecodedCompound, decode_compound, split_meta},
     error::{FileError, FileOp, RedbStorageError},
-    key::{Key96, item_id_of},
+    key::{Key64, Key96, digest_of, head_key_of, tree_head_range},
 };
 
 /// Undecoded `meta` + `blob` byte pair from one stored compound value
@@ -57,18 +56,67 @@ where
     }
 }
 
-/// Scan the compound values in `range` from `table`, decoding each one
-/// straight off the borrowed page (a single copy of the meta/blob bytes —
-/// no intermediate whole-value `Vec`). Malformed values are skipped with a
-/// warning. No file I/O.
+/// The value of each head's first payload in `lo..=hi`, in key order.
+///
+/// A head with one payload yields it. A head with several yields the one
+/// its `first` entry names (see [`insert_compound`]), or its lowest key if
+/// it has none. The choice is made from keys alone, before anything is
+/// decoded, so the full and header loads always pick the same payload; a
+/// chosen payload that turns out unreadable is skipped by both.
+///
+/// [`insert_compound`]: crate::insert::insert_compound
+pub(crate) fn first_per_head<'t>(
+    table: &'t impl ReadableTable<&'static [u8; 96], &'static [u8]>,
+    first: &impl ReadableTable<&'static [u8; 64], &'static [u8; 32]>,
+    lo: &Key96,
+    hi: &Key96,
+) -> Result<Vec<AccessGuard<'t, &'static [u8]>>, RedbStorageError> {
+    let mut out = Vec::new();
+    let mut head: Vec<(Key96, AccessGuard<'t, &'static [u8]>)> = Vec::new();
+    for entry in table.range::<&[u8; 96]>(lo..=hi)? {
+        let (key, value) = entry?;
+        let key = *key.value();
+        if head
+            .first()
+            .is_some_and(|(k, _)| head_key_of(k) != head_key_of(&key))
+        {
+            out.extend(pick_first(&mut head, first)?);
+        }
+        head.push((key, value));
+    }
+    out.extend(pick_first(&mut head, first)?);
+    Ok(out)
+}
+
+/// Take the first payload out of one head's entries (in key order), leaving
+/// `entries` empty.
+fn pick_first<'t>(
+    entries: &mut Vec<(Key96, AccessGuard<'t, &'static [u8]>)>,
+    first: &impl ReadableTable<&'static [u8; 64], &'static [u8; 32]>,
+) -> Result<Option<AccessGuard<'t, &'static [u8]>>, RedbStorageError> {
+    let marked = match entries.as_slice() {
+        [(key, _), _, ..] => first.get(&head_key_of(key))?.map(|d| *d.value()),
+        _ => None,
+    };
+    let position = marked
+        .and_then(|digest| entries.iter().position(|(k, _)| digest_of(k) == digest))
+        .unwrap_or(0);
+    let mut drained = entries.drain(..);
+    Ok(drained.nth(position).map(|(_, value)| value))
+}
+
+/// Scan each head's first payload in `range` from `table` (see
+/// [`first_per_head`]), decoding each one straight off the borrowed page (a
+/// single copy of the meta/blob bytes — no intermediate whole-value `Vec`).
+/// Malformed values are skipped with a warning. No file I/O.
 pub(crate) fn scan_decoded(
     table: &impl ReadableTable<&'static [u8; 96], &'static [u8]>,
+    first: &impl ReadableTable<&'static [u8; 64], &'static [u8; 32]>,
     lo: &Key96,
     hi: &Key96,
 ) -> Result<Vec<DecodedCompound>, RedbStorageError> {
     let mut out = Vec::new();
-    for entry in table.range::<&[u8; 96]>(lo..=hi)? {
-        let (_, value) = entry?;
+    for value in first_per_head(table, first, lo, hi)? {
         if let Some(decoded) = decode_compound(value.value()) {
             out.push(decoded);
         } else {
@@ -78,8 +126,8 @@ pub(crate) fn scan_decoded(
     Ok(out)
 }
 
-/// Scan the compound values in `range` and decode each one to its payload
-/// `T`, **without reading blob bytes**: inline blob bytes are not copied off
+/// Scan each head's first payload in `range` (see [`first_per_head`]) and
+/// decode it to its payload `T`, **without reading blob bytes**: inline blob bytes are not copied off
 /// the page, and external blob files are only `stat`-ed (existence + size),
 /// never read. This is the metadata-only hydration read — `O(items)` small
 /// meta copies + decodes, plus one cheap `stat` per *external* item.
@@ -92,6 +140,7 @@ pub(crate) fn scan_decoded(
 /// warning. Runs entirely in the blocking closure.
 pub(crate) fn scan_payloads<T>(
     table: &impl ReadableTable<&'static [u8; 96], &'static [u8]>,
+    first: &impl ReadableTable<&'static [u8; 64], &'static [u8; 32]>,
     lo: &Key96,
     hi: &Key96,
     blobs_dir: &std::path::Path,
@@ -101,8 +150,7 @@ where
     T: HasBlobMeta + Schema + EncodeFields + DecodeFields,
 {
     let mut out = Vec::new();
-    for entry in table.range::<&[u8; 96]>(lo..=hi)? {
-        let (_, value) = entry?;
+    for value in first_per_head(table, first, lo, hi)? {
         let Some((is_external, meta)) = split_meta(value.value()) else {
             tracing::warn!("skipping malformed compound value");
             continue;
@@ -172,15 +220,10 @@ pub(crate) async fn resolve_items<T>(
 where
     T: HasBlobMeta + Schema + EncodeFields + DecodeFields,
 {
-    // Resolve into positional slots so the output preserves the scan's
-    // composite-key (tree ++ id ++ content_digest) order — the *same* order
-    // the metadata-only path (`scan_payloads`) returns. Callers deduplicate
-    // equivocating payloads first-wins, so both load paths must agree on
-    // which payload of an equivocating `CommitId` comes first; pushing all
-    // inline items ahead of all external ones would diverge from
-    // `scan_payloads` whenever two payloads sharing a `CommitId` straddle the
-    // inline threshold. External blobs are still read out of order in
-    // parallel, then dropped back into their reserved slots.
+    // Resolve into positional slots so the output keeps the scan's key
+    // order, the same order the metadata-only path (`scan_payloads`)
+    // returns. External blobs are read out of order in parallel, then
+    // dropped back into their reserved slots.
     let mut slots: Vec<Option<VerifiedMeta<T>>> = Vec::with_capacity(items.len());
 
     // (reserved slot index, signed, blob digest, signed blob size) for each
@@ -288,18 +331,21 @@ where
     Ok(slots.into_iter().flatten().collect())
 }
 
-/// Collect the item ids present in `range` (deduplicated).
-pub(crate) fn scan_ids(
-    table: &impl ReadableTable<&'static [u8; 96], &'static [u8]>,
-    lo: &Key96,
-    hi: &Key96,
-) -> Result<Set<CommitId>, RedbStorageError> {
-    let mut out = Set::new();
-    for entry in table.range::<&[u8; 96]>(lo..=hi)? {
-        let (key, _) = entry?;
-        out.insert(item_id_of(key.value()));
+/// Delete every head key of `tree` from a `first` table within an open write
+/// transaction.
+pub(crate) fn delete_first_entries(
+    first: &mut redb::Table<'_, &'static [u8; 64], &'static [u8; 32]>,
+    tree: SedimentreeId,
+) -> Result<(), RedbStorageError> {
+    let (lo, hi) = tree_head_range(tree);
+    let keys: Vec<Key64> = first
+        .range::<&[u8; 64]>(&lo..=&hi)?
+        .map(|entry| entry.map(|(k, _)| *k.value()))
+        .collect::<Result<_, _>>()?;
+    for key in &keys {
+        first.remove(key)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Delete every key in `range` from `table` within an open write transaction.

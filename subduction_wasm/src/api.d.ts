@@ -52,7 +52,9 @@ export interface SubductionOptions {
 }
 export interface SyncOptions { subscribe?: boolean; timeoutMilliseconds?: number }
 export interface TimeoutOptions { timeoutMilliseconds?: number }
-/** `forward` schedules background publication after a successful local write. */
+/** Network work after a successful local write. `localOnly` (the default)
+ * persists only; `forward` also schedules background publication to existing
+ * subscribers. */
 export type WriteSync = "localOnly" | "forward";
 export interface AddOptions { sync?: WriteSync }
 export interface AddBatch {

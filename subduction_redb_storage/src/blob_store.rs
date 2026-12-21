@@ -8,8 +8,12 @@
 //! between leaves at most a harmless content-addressed orphan.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, LazyLock, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use crate::error::{FileContext, FileError, FileOp, RedbStorageError};
@@ -17,6 +21,59 @@ use crate::error::{FileContext, FileError, FileOp, RedbStorageError};
 /// Process-wide counter distinguishing concurrent writers that target the
 /// same content-addressed blob path.
 static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// Blob files this process is writing whose directory entry may not be
+/// durable yet: renamed into place, but the bucket directory not yet fsynced.
+///
+/// A write that finds the blob file already present checks this set. If
+/// another call is still mid-write, a crash could lose the file, so the
+/// write fsyncs the bucket itself before reporting success. Otherwise the
+/// file is already durable and the write returns at once, which keeps the
+/// common case (a blob written long ago) free of extra fsyncs. One set per
+/// process, keyed by full path.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InFlight(Arc<Mutex<HashMap<PathBuf, usize>>>);
+
+impl InFlight {
+    /// Mark `path` as being written until the returned guard drops. Call it
+    /// before the rename that makes `path` visible.
+    fn mark(&self, path: &Path) -> InFlightGuard {
+        *self.writers().entry(path.to_path_buf()).or_default() += 1;
+        InFlightGuard {
+            in_flight: self.clone(),
+            path: path.to_path_buf(),
+        }
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.writers().contains_key(path)
+    }
+
+    fn writers(&self) -> MutexGuard<'_, HashMap<PathBuf, usize>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Unmarks a path in [`InFlight`] when dropped.
+struct InFlightGuard {
+    in_flight: InFlight,
+    path: PathBuf,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut writers = self.in_flight.writers();
+        if let Some(count) = writers.get_mut(&self.path) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                writers.remove(&self.path);
+            }
+        }
+    }
+}
+
+/// The process-wide [`InFlight`] set every blob write goes through.
+static IN_FLIGHT: LazyLock<InFlight> = LazyLock::new(InFlight::default);
 
 /// Lowercase hex of a 32-byte digest.
 pub(crate) fn hex_encode(digest: &[u8; 32]) -> String {
@@ -49,6 +106,28 @@ pub(crate) fn write_blob_file_sync(
     digest: &[u8; 32],
     data: &[u8],
 ) -> Result<(), RedbStorageError> {
+    write_blob_file_with(blobs_dir, digest, data, &IN_FLIGHT).map(|_| ())
+}
+
+/// What [`write_blob_file_with`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlobWrite {
+    /// Wrote the file.
+    Written,
+    /// The file was already present and durable.
+    Present,
+    /// The file was present while another call was still writing it, so this
+    /// call fsynced the bucket itself.
+    PresentFsynced,
+}
+
+/// [`write_blob_file_sync`] against an explicit [`InFlight`] set.
+pub(crate) fn write_blob_file_with(
+    blobs_dir: &Path,
+    digest: &[u8; 32],
+    data: &[u8],
+    in_flight: &InFlight,
+) -> Result<BlobWrite, RedbStorageError> {
     use std::io::Write;
 
     let hex = hex_encode(digest);
@@ -60,7 +139,11 @@ pub(crate) fn write_blob_file_sync(
     // is rewritten — same lesson as the filesystem backend).
     if let Ok(existing) = std::fs::metadata(&path) {
         if existing.len() == data.len() as u64 {
-            return Ok(());
+            if in_flight.contains(&path) {
+                fsync_dir_sync(&bucket_dir)?;
+                return Ok(BlobWrite::PresentFsynced);
+            }
+            return Ok(BlobWrite::Present);
         }
 
         tracing::warn!(
@@ -70,6 +153,10 @@ pub(crate) fn write_blob_file_sync(
             "rewriting corrupt external blob file (size mismatch)"
         );
     }
+
+    // Held until the bucket fsync below, so a concurrent hit on this path
+    // knows the rename may not be durable yet.
+    let _writing = in_flight.mark(&path);
 
     // Bucket dirs are one level below `blobs/`; if this one is new, fsync
     // `blobs/` so the bucket's link survives a crash (the constructor made
@@ -100,7 +187,7 @@ pub(crate) fn write_blob_file_sync(
     temp.renamed = true;
     fsync_dir_sync(&bucket_dir)?;
 
-    Ok(())
+    Ok(BlobWrite::Written)
 }
 
 /// Fsync a directory so its entries survive a crash.
@@ -144,5 +231,41 @@ pub(crate) fn read_blob_file_sync(
         Ok(data) => Ok(Some(data)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(FileError::new(FileOp::Read, &path, e).into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use testresult::TestResult;
+
+    #[test]
+    fn a_present_blob_is_fsynced_again_only_while_another_write_is_in_flight() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let in_flight = InFlight::default();
+        let digest = [7; 32];
+        let data = [1, 2, 3];
+
+        assert_eq!(
+            write_blob_file_with(dir.path(), &digest, &data, &in_flight)?,
+            BlobWrite::Written
+        );
+        assert_eq!(
+            write_blob_file_with(dir.path(), &digest, &data, &in_flight)?,
+            BlobWrite::Present
+        );
+
+        let writing = in_flight.mark(&blob_file_path(dir.path(), &digest));
+        assert_eq!(
+            write_blob_file_with(dir.path(), &digest, &data, &in_flight)?,
+            BlobWrite::PresentFsynced
+        );
+        drop(writing);
+        assert_eq!(
+            write_blob_file_with(dir.path(), &digest, &data, &in_flight)?,
+            BlobWrite::Present
+        );
+        assert!(!in_flight.contains(&blob_file_path(dir.path(), &digest)));
+        Ok(())
     }
 }

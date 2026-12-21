@@ -128,7 +128,7 @@ async fn byte_budget_and_oversized_batches_invalidate_without_notification_clone
     let StoredItem::Commit(verified) = huge else {
         panic!("commit")
     };
-    let operation = Operation::Commit((*verified).clone());
+    let operation = Operation::Save(alloc::vec![(*verified).clone()], Vec::new());
     assert!(operation.items().is_none());
     publish(&tree, operation.items().as_deref());
     assert!(matches!(watch.take(), Some(WatchEvent::RescanRequired)));
@@ -136,7 +136,7 @@ async fn byte_budget_and_oversized_batches_invalidate_without_notification_clone
         panic!("commit")
     };
     assert!(
-        Operation::Batch(
+        Operation::Save(
             alloc::vec![(*small).clone(); MAX_PENDING_ITEMS + 1],
             Vec::new()
         )
@@ -521,4 +521,26 @@ async fn peer_snapshots_share_revision_barriers_and_survive_recovery_in_order() 
     assert!(matches!(watch.take(), Some(WatchEvent::PeerStates { peers }) if peers == synced));
     assert!(matches!(watch.take(), Some(WatchEvent::PeerStates { peers }) if peers.is_empty()));
     assert!(watch.take().is_none());
+}
+
+#[test]
+fn dropped_trees_leave_the_map_and_live_ones_stay() {
+    let state = Arc::new(StorageState::default());
+    let held: Vec<_> = (0..4u8)
+        .map(|n| state.tree(SedimentreeId::new([n; 32])))
+        .collect();
+    for n in 0..200u8 {
+        drop(state.tree(SedimentreeId::new([n; 32])));
+    }
+    assert_eq!(
+        state.trees.lock().len(),
+        held.len(),
+        "only held trees remain"
+    );
+
+    // A tree dropped and looked up again gets a fresh, registered state.
+    let again = state.tree(SedimentreeId::new([9; 32]));
+    assert_eq!(state.trees.lock().len(), held.len() + 1);
+    drop((held, again));
+    assert!(state.trees.lock().is_empty());
 }

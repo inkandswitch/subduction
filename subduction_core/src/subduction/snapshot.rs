@@ -8,7 +8,7 @@ use crate::{
 use alloc::{string::ToString, sync::Arc, vec::Vec};
 use future_form::FutureForm;
 use nonempty::NonEmpty;
-use sedimentree_core::{blob::Blob, collections::Map, crypto::digest::Digest};
+use sedimentree_core::{blob::Blob, collections::Map};
 
 pub(super) async fn items<Async: FutureForm, Store: Storage<Async>>(
     fetcher: &Fetcher<Async, Store>,
@@ -23,12 +23,9 @@ pub(super) async fn items<Async: FutureForm, Store: Storage<Async>>(
         let Some(records) = scan.accept(watch) else {
             continue;
         };
-        let commits = records
-            .commits
-            .into_iter()
-            .map(|v| StoredItem::Commit(Arc::new(v)));
-        let fragments = records
-            .fragments
+        let (commits, fragments) = records.into_parts();
+        let commits = commits.into_iter().map(|v| StoredItem::Commit(Arc::new(v)));
+        let fragments = fragments
             .into_iter()
             .map(|v| StoredItem::Fragment(Arc::new(v)));
         return Ok(commits.chain(fragments).collect());
@@ -44,14 +41,8 @@ pub(super) async fn blobs<Async: FutureForm, Store: Storage<Async>>(
         yield_once().await;
         // Distinct metadata may have the same head or even identical blob bytes.
         let (key, blob) = match item {
-            StoredItem::Commit(v) => (
-                (0_u8, Digest::hash(v.payload()).into_bytes()),
-                v.blob().clone(),
-            ),
-            StoredItem::Fragment(v) => (
-                (1_u8, Digest::hash(v.payload()).into_bytes()),
-                v.blob().clone(),
-            ),
+            StoredItem::Commit(v) => ((0_u8, v.digest().into_bytes()), v.blob().clone()),
+            StoredItem::Fragment(v) => ((1_u8, v.digest().into_bytes()), v.blob().clone()),
         };
         blobs.insert(key, blob);
     }

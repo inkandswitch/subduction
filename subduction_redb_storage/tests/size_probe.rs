@@ -39,7 +39,7 @@ use sedimentree_core::{
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
 };
-use subduction_core::storage::traits::Storage;
+use subduction_core::storage::traits::{Records, Storage};
 use subduction_crypto::{signer::memory::MemorySigner, verified_meta::VerifiedMeta};
 use subduction_redb_storage::RedbStorage;
 
@@ -67,7 +67,7 @@ async fn inline_db_size(records: u32, blob_size: usize) -> testresult::TestResul
             .expect("valid metadata"),
         );
     }
-    Storage::<Sendable>::save_batch(&storage, id, commits, Vec::new()).await?;
+    Storage::<Sendable>::save_records(&storage, id, Records::new(commits, Vec::new())).await?;
     drop(storage);
 
     Ok(std::fs::metadata(dir.path().join(subduction_redb_storage::DB_FILE_NAME))?.len())
@@ -145,7 +145,7 @@ async fn inline_size_amplification_probe() -> testresult::TestResult {
                 .expect("valid metadata"),
             );
         }
-        Storage::<Sendable>::save_batch(&storage, id, commits, Vec::new()).await?;
+        Storage::<Sendable>::save_records(&storage, id, Records::new(commits, Vec::new())).await?;
         drop(storage);
 
         let db = dir.path().join(subduction_redb_storage::DB_FILE_NAME);

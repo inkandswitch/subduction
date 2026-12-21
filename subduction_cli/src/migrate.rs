@@ -22,6 +22,8 @@ use std::{
 
 use eyre::{Context, Result, ensure};
 use future_form::Sendable;
+use futures::{StreamExt, TryStreamExt, stream};
+use sedimentree_core::id::SedimentreeId;
 use sedimentree_fs_storage::FsStorage;
 use subduction_core::storage::traits::Storage;
 use subduction_redb_storage::RedbStorage;
@@ -135,11 +137,20 @@ pub(crate) async fn run(args: MigrateArgs) -> Result<()> {
     Ok(())
 }
 
-/// Copy every tree from `source` into `dest`, one durable batch per tree.
+/// How many trees `migrate_all` copies at once. Concurrent saves share
+/// redb's group-commit transactions, so this turns one fsync per tree into
+/// one per drain, while bounding how many trees (with their blobs) are in
+/// memory at a time.
+const MIGRATE_CONCURRENCY: usize = 16;
+
+/// Copy every tree from `source` into `dest`, one durable batch per tree,
+/// [`MIGRATE_CONCURRENCY`] trees at a time.
 ///
-/// Skips trees already registered in `dest` (a re-run after interruption
+/// Skips trees already present in `dest` (a re-run after interruption
 /// resumes where it left off), since `RedbStorage` commits a tree's id and
-/// items atomically.
+/// items atomically. Trees finish in any order, so an interrupted run may
+/// have copied a later tree but not an earlier one; the re-run copies
+/// whichever are missing.
 ///
 /// When `dest` is `None` (a dry run) nothing is written: every source tree is
 /// loaded and tallied but the destination is neither inspected nor modified,
@@ -160,48 +171,28 @@ async fn migrate_all(
         ..MigrationStats::default()
     };
 
-    for (processed, id) in ids.into_iter().enumerate() {
-        let already_present = match dest {
-            Some(dest) => Storage::<Sendable>::contains_sedimentree_id(dest, id)
-                .await
-                .wrap_err("check destination for existing tree")?,
-            None => false,
-        };
-
-        if already_present {
-            stats.skipped += 1;
-        } else if let Some(dest) = dest {
-            // Real run: full load (with blobs) so the destination can store them.
-            let commits = Storage::<Sendable>::load_loose_commits(source, id)
-                .await
-                .wrap_err_with(|| format!("load commits for {id:?}"))?;
-            let fragments = Storage::<Sendable>::load_fragments(source, id)
-                .await
-                .wrap_err_with(|| format!("load fragments for {id:?}"))?;
-
-            stats.commits += commits.len();
-            stats.fragments += fragments.len();
-
-            // One durable redb transaction per tree (atomic id + items).
-            Storage::<Sendable>::save_batch(dest, id, commits, fragments)
-                .await
-                .wrap_err_with(|| format!("write tree {id:?} into redb"))?;
-            stats.migrated += 1;
-        } else {
-            // Dry run: metadata-only counts, so a preview never reads blob bytes.
-            stats.commits += Storage::<Sendable>::load_loose_commit_metas(source, id)
-                .await
-                .wrap_err_with(|| format!("load commit metas for {id:?}"))?
-                .len();
-            stats.fragments += Storage::<Sendable>::load_fragment_metas(source, id)
-                .await
-                .wrap_err_with(|| format!("load fragment metas for {id:?}"))?
-                .len();
+    let mut outcomes = stream::iter(ids)
+        .map(|id| migrate_one(source, dest, id))
+        .buffer_unordered(MIGRATE_CONCURRENCY);
+    let mut processed = 0;
+    while let Some(outcome) = outcomes.try_next().await? {
+        match outcome {
+            TreeOutcome::Skipped => stats.skipped += 1,
+            TreeOutcome::Migrated { commits, fragments } => {
+                stats.migrated += 1;
+                stats.commits += commits;
+                stats.fragments += fragments;
+            }
+            TreeOutcome::Counted { commits, fragments } => {
+                stats.commits += commits;
+                stats.fragments += fragments;
+            }
         }
 
-        if (processed + 1) % progress_every == 0 {
+        processed += 1;
+        if processed % progress_every == 0 {
             tracing::info!(
-                processed = processed + 1,
+                processed,
                 total = stats.total,
                 migrated = stats.migrated,
                 skipped = stats.skipped,
@@ -211,6 +202,55 @@ async fn migrate_all(
     }
 
     Ok(stats)
+}
+
+/// What `migrate_one` did with one tree.
+enum TreeOutcome {
+    /// Already in the destination.
+    Skipped,
+
+    /// Copied into the destination.
+    Migrated { commits: usize, fragments: usize },
+
+    /// Dry run: counted from the source's headers.
+    Counted { commits: usize, fragments: usize },
+}
+
+/// Copy one tree from `source` into `dest`, or count it on a dry run.
+async fn migrate_one(
+    source: &FsStorage,
+    dest: Option<&RedbStorage>,
+    id: SedimentreeId,
+) -> Result<TreeOutcome> {
+    let Some(dest) = dest else {
+        // Dry run: metadata-only counts, so a preview never reads blob bytes.
+        let headers = Storage::<Sendable>::load_all_record_headers(source, id)
+            .await
+            .wrap_err_with(|| format!("load record headers for {id:?}"))?;
+        return Ok(TreeOutcome::Counted {
+            commits: headers.commits().len(),
+            fragments: headers.fragments().len(),
+        });
+    };
+
+    if Storage::<Sendable>::contains_sedimentree_id(dest, id)
+        .await
+        .wrap_err("check destination for existing tree")?
+    {
+        return Ok(TreeOutcome::Skipped);
+    }
+
+    // Full load (with blobs) so the destination can store them.
+    let records = Storage::<Sendable>::load_all_records(source, id)
+        .await
+        .wrap_err_with(|| format!("load records for {id:?}"))?;
+    let (commits, fragments) = (records.commits().len(), records.fragments().len());
+
+    // One durable save per tree (atomic id + items).
+    Storage::<Sendable>::save_records(dest, id, records)
+        .await
+        .wrap_err_with(|| format!("write tree {id:?} into redb"))?;
+    Ok(TreeOutcome::Migrated { commits, fragments })
 }
 
 /// Copy the server's keyhive state (`<from>/.keyhive/{archives,ops}/*.bin`)
@@ -325,6 +365,7 @@ mod tests {
         id::SedimentreeId,
         loose_commit::{LooseCommit, id::CommitId},
     };
+    use subduction_core::storage::traits::Records;
     use subduction_crypto::{signer::memory::MemorySigner, verified_meta::VerifiedMeta};
 
     use super::*;
@@ -373,11 +414,12 @@ mod tests {
         S: Storage<Sendable>,
         S::Error: Send + Sync + 'static,
     {
-        Ok(Storage::<Sendable>::load_loose_commits(s, id)
+        Ok(Storage::<Sendable>::load_all_records(s, id)
             .await
-            .wrap_err("load commits")?
+            .wrap_err("load records")?
+            .commits()
             .iter()
-            .map(|vm| Digest::hash(vm.payload()))
+            .map(VerifiedMeta::digest)
             .collect())
     }
 
@@ -386,11 +428,12 @@ mod tests {
         S: Storage<Sendable>,
         S::Error: Send + Sync + 'static,
     {
-        Ok(Storage::<Sendable>::load_fragments(s, id)
+        Ok(Storage::<Sendable>::load_all_records(s, id)
             .await
-            .wrap_err("load fragments")?
+            .wrap_err("load records")?
+            .fragments()
             .iter()
-            .map(|vm| Digest::hash(vm.payload()))
+            .map(VerifiedMeta::digest)
             .collect())
     }
 
@@ -414,11 +457,13 @@ mod tests {
             commit(&s, tree_a, 0x02, 20 * 1024).await,
         ];
         let a_fragments = vec![fragment(&s, tree_a, 0x03, 32).await];
-        Storage::<Sendable>::save_batch(&source, tree_a, a_commits, a_fragments).await?;
+        Storage::<Sendable>::save_records(&source, tree_a, Records::new(a_commits, a_fragments))
+            .await?;
 
         // Tree B: a single inline commit.
         let b_commits = vec![commit(&s, tree_b, 0x10, 64).await];
-        Storage::<Sendable>::save_batch(&source, tree_b, b_commits, Vec::new()).await?;
+        Storage::<Sendable>::save_records(&source, tree_b, Records::new(b_commits, Vec::new()))
+            .await?;
 
         let stats = migrate_all(&source, Some(&dest), 1).await?;
         assert_eq!(
@@ -537,11 +582,13 @@ mod tests {
         let s = signer();
 
         let tree = SedimentreeId::new([0xC3; 32]);
-        Storage::<Sendable>::save_batch(
+        Storage::<Sendable>::save_records(
             &source,
             tree,
-            vec![commit(&s, tree, 0x01, 16).await],
-            vec![fragment(&s, tree, 0x02, 32).await],
+            Records::new(
+                vec![commit(&s, tree, 0x01, 16).await],
+                vec![fragment(&s, tree, 0x02, 32).await],
+            ),
         )
         .await?;
         seed_keyhive(src_dir.path(), &["aa"], &["bb", "cc"])?;
@@ -660,9 +707,13 @@ mod tests {
                         for j in 0..n_f {
                             frags.push(fragment(&s, id, 0xF0 + j as u8, 64).await);
                         }
-                        Storage::<Sendable>::save_batch(&source, id, commits, frags)
-                            .await
-                            .expect("populate source");
+                        Storage::<Sendable>::save_records(
+                            &source,
+                            id,
+                            Records::new(commits, frags),
+                        )
+                        .await
+                        .expect("populate source");
                     }
 
                     let stats = migrate_all(&source, Some(&dest), 1).await.expect("migrate");

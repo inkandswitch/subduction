@@ -1,17 +1,17 @@
 //! Resolving verified items into pending B+tree inserts, and staging their
 //! external blob files.
 //!
-//! External blob files are staged ([`stage_external_blobs_sync`]) *before*
-//! the write transaction opens — redb has a single database-wide writer, so
-//! file I/O inside an open transaction would stall every other writer — then
-//! the B+tree inserts ([`insert_compound`]) run inside the transaction.
+//! External blob files are staged ([`stage_external_blobs_sync`]) by the
+//! saving call, before its write is queued: redb has a single database-wide
+//! writer, so file I/O inside a write transaction would stall every other
+//! writer. The B+tree inserts ([`insert_compound`]) then run inside the
+//! group-commit writer's transaction.
 
 use std::path::Path;
 
 use redb::ReadableTable;
 use sedimentree_core::{
-    blob::has_meta::HasBlobMeta, crypto::digest::Digest, fragment::Fragment, id::SedimentreeId,
-    loose_commit::LooseCommit,
+    blob::has_meta::HasBlobMeta, fragment::Fragment, id::SedimentreeId, loose_commit::LooseCommit,
 };
 use subduction_crypto::verified_meta::VerifiedMeta;
 
@@ -19,7 +19,7 @@ use crate::{
     blob_store::write_blob_file_sync,
     codec::{encode_external, encode_inline},
     error::RedbStorageError,
-    key::{Key96, key96},
+    key::{Key96, digest_of, head_key_of, head_range_of, key96},
 };
 
 /// Resolved write for one item: key + byte payloads + the blob's own
@@ -31,14 +31,32 @@ pub(crate) struct PendingInsert {
     blob_digest: [u8; 32],
 }
 
+impl PendingInsert {
+    /// Whether this item's blob lives in an external file rather than inline.
+    pub(crate) const fn is_external(&self, inline_threshold: usize) -> bool {
+        self.blob.len() > inline_threshold
+    }
+
+    /// A placeholder insert, for tests that only count records.
+    #[cfg(test)]
+    pub(crate) const fn empty() -> Self {
+        Self {
+            key: [0; 96],
+            meta: Vec::new(),
+            blob: Vec::new(),
+            blob_digest: [0; 32],
+        }
+    }
+}
+
 /// Resolve a verified commit into its key and payloads, consuming it so the
 /// blob bytes move into the [`PendingInsert`] rather than being cloned.
 pub(crate) fn pending_commit(
     tree: SedimentreeId,
     verified: VerifiedMeta<LooseCommit>,
 ) -> PendingInsert {
+    let digest = verified.digest();
     let (signed, payload, blob) = verified.into_full_parts();
-    let digest = Digest::hash(&payload);
     PendingInsert {
         key: key96(tree, payload.head(), digest.as_bytes()),
         meta: signed.as_bytes().to_vec(),
@@ -53,8 +71,8 @@ pub(crate) fn pending_fragment(
     tree: SedimentreeId,
     verified: VerifiedMeta<Fragment>,
 ) -> PendingInsert {
+    let digest = verified.digest();
     let (signed, payload, blob) = verified.into_full_parts();
-    let digest = Digest::hash(&payload);
     PendingInsert {
         key: key96(tree, payload.head(), digest.as_bytes()),
         meta: signed.as_bytes().to_vec(),
@@ -78,23 +96,10 @@ pub(crate) fn stage_external_blobs_sync(
     blobs_dir: &Path,
     inline_threshold: usize,
 ) -> Result<(), RedbStorageError> {
-    for item in items {
-        stage_external_blob_sync(item, blobs_dir, inline_threshold)?;
-    }
-    Ok(())
-}
-
-/// Stage a single item's external blob file (no-op for inline blobs).
-///
-/// The one-item counterpart of [`stage_external_blobs_sync`], used by the
-/// group-commit writer which holds its pending items as individual jobs
-/// rather than a contiguous slice. Must be called from a blocking context.
-pub(crate) fn stage_external_blob_sync(
-    item: &PendingInsert,
-    blobs_dir: &Path,
-    inline_threshold: usize,
-) -> Result<(), RedbStorageError> {
-    if item.blob.len() > inline_threshold {
+    for item in items
+        .iter()
+        .filter(|item| item.is_external(inline_threshold))
+    {
         write_blob_file_sync(blobs_dir, &item.blob_digest, &item.blob)?;
     }
     Ok(())
@@ -102,11 +107,16 @@ pub(crate) fn stage_external_blob_sync(
 
 /// Insert one compound item (CAS: no-op if the key already exists).
 ///
+/// The first payload for a head needs no `first` entry; when a later one
+/// arrives and none exists yet, the head's lowest key, which loads have been
+/// returning, is pinned in `first` in the same transaction.
+///
 /// Pure B+tree work: any external blob file must already have been staged
 /// via [`stage_external_blobs_sync`] before the surrounding transaction
 /// commits.
 pub(crate) fn insert_compound(
     table: &mut redb::Table<'_, &'static [u8; 96], &'static [u8]>,
+    first: &mut redb::Table<'_, &'static [u8; 64], &'static [u8; 32]>,
     item: &PendingInsert,
     inline_threshold: usize,
 ) -> Result<(), RedbStorageError> {
@@ -114,7 +124,20 @@ pub(crate) fn insert_compound(
         return Ok(());
     }
 
-    if item.blob.len() > inline_threshold {
+    let (lo, hi) = head_range_of(&item.key);
+    let lowest = table
+        .range::<&[u8; 96]>(&lo..=&hi)?
+        .next()
+        .transpose()?
+        .map(|(key, _)| digest_of(key.value()));
+    let head = head_key_of(&item.key);
+    if let Some(lowest) = lowest
+        && first.get(&head)?.is_none()
+    {
+        first.insert(&head, &lowest)?;
+    }
+
+    if item.is_external(inline_threshold) {
         table.insert(&item.key, encode_external(&item.meta).as_slice())?;
     } else {
         table.insert(&item.key, encode_inline(&item.meta, &item.blob).as_slice())?;
