@@ -1293,6 +1293,11 @@ async fn accept_loop<H: CliWireHandler>(
                 tracing::info!("accept loop canceled");
                 break;
             }
+            Some(result) = conns.join_next(), if !conns.is_empty() => {
+                if let Err(e) = result {
+                    tracing::warn!(error = %e, "TCP handler task failed");
+                }
+            }
             res = tcp_listener.accept() => {
                 match res {
                     Ok((tcp, addr)) => {
