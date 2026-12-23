@@ -12,7 +12,7 @@
 //! The `call()` method delegates request-response correlation to the shared
 //! [`Multiplexer`](subduction_core::multiplexer::Multiplexer), identical to other transports.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use async_lock::Mutex;
@@ -35,21 +35,10 @@ const INBOUND_CHANNEL_CAPACITY: usize = 128;
 /// the drain side can record queue dwell. Without the feature the timestamp
 /// field is gone — a zero-overhead newtype, and no `std::time` on wasm.
 struct Outbound {
-    bytes: Vec<u8>,
+    // The bounded queue reserves every slot up front. Messages never grow.
+    bytes: Box<[u8]>,
     #[cfg(feature = "metrics")]
     enqueued: std::time::Instant,
-}
-
-impl Outbound {
-    // Const-eligible only without `metrics` (`Instant::now()` isn't const).
-    #[allow(clippy::missing_const_for_fn)]
-    fn new(bytes: Vec<u8>) -> Self {
-        Self {
-            bytes,
-            #[cfg(feature = "metrics")]
-            enqueued: std::time::Instant::now(),
-        }
-    }
 }
 
 /// Shared interior state for an HTTP long-poll connection.
@@ -186,7 +175,7 @@ impl Driver {
             subduction_core::metrics::network_frame("longpoll", "sent", item.bytes.len());
         }
 
-        Ok(item.bytes)
+        Ok(item.bytes.into_vec())
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -236,7 +225,11 @@ impl<Async: FutureForm> Transport<Async> for HttpLongPollTransport {
             "http-lp: sending outbound bytes"
         );
 
-        let item = Outbound::new(bytes.to_vec());
+        let item = Outbound {
+            bytes: bytes.into(),
+            #[cfg(feature = "metrics")]
+            enqueued: std::time::Instant::now(),
+        };
         let tx = self.inner.outbound_tx.clone();
         Async::from_future(async move {
             // Try the fast path first (metrics only) so a full channel —
