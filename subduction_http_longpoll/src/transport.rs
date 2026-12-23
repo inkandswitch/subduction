@@ -1,6 +1,6 @@
 //! HTTP long-poll connection implementing [`Transport<Async>`].
 //!
-//! Unlike the WebSocket transport, there are no background listener/sender
+//! Unlike the WebSocket transport, the server has no background listener/sender
 //! tasks. Instead, the HTTP server's request handlers directly push to and
 //! pull from the internal channels:
 //!
@@ -10,7 +10,7 @@
 //! ```
 //!
 //! The `call()` method delegates request-response correlation to the shared
-//! [`Multiplexer`], identical to other transports.
+//! [`Multiplexer`](subduction_core::multiplexer::Multiplexer), identical to other transports.
 
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -55,7 +55,7 @@ impl Outbound {
 /// Shared interior state for an HTTP long-poll connection.
 ///
 /// This struct is wrapped in an `Arc` so that clones share the same channels
-/// and pending-request map — exactly like the WebSocket transport.
+/// and the client task cancellation guard.
 #[derive(Debug)]
 struct Inner {
     chan_id: u64,
@@ -116,6 +116,11 @@ impl HttpLongPollTransport {
         *self.inner.cancel_guard.lock().await = Some(guard);
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) async fn closed(&self) {
+        self.inner.inbound_writer.closed().await;
+    }
+
     /// Push raw inbound bytes into the connection's channels.
     ///
     /// Called by HTTP handlers (server's `POST /lp/send`) or the client poll
@@ -127,7 +132,7 @@ impl HttpLongPollTransport {
     ///
     /// # Errors
     ///
-    /// Returns an error if the inbound channel is full or closed.
+    /// Returns an error if the inbound channel is closed.
     pub async fn push_inbound(
         &self,
         bytes: Vec<u8>,
@@ -161,6 +166,7 @@ impl HttpLongPollTransport {
     }
 
     /// Close the connection's channels and cancel background tasks.
+    /// This does not send an HTTP disconnect request.
     pub fn close(&self) {
         self.inner.inbound_writer.close();
         self.inner.outbound_tx.close();
@@ -224,7 +230,7 @@ impl<Async: FutureForm> Transport<Async> for HttpLongPollTransport {
 
         Async::from_future(async move {
             let bytes = chan.recv().await.map_err(|_| {
-                tracing::error!("inbound channel closed unexpectedly");
+                tracing::debug!("inbound channel closed");
                 RecvError
             })?;
 

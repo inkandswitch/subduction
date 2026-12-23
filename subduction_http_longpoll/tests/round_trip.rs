@@ -48,8 +48,11 @@ use subduction_core::{
 };
 use subduction_crypto::{entropy::Random, nonce::Nonce, signer::memory::MemorySigner};
 use subduction_http_longpoll::{
-    DEFAULT_MAX_BODY_SIZE, SESSION_ID_HEADER, client::HttpLongPollClient,
-    http_client::reqwest_client::ReqwestHttpClient, server::LongPollHandler, session::SessionId,
+    DEFAULT_MAX_BODY_SIZE, SESSION_ID_HEADER,
+    client::HttpLongPollClient,
+    http_client::reqwest_client::ReqwestHttpClient,
+    server::{LongPollHandler, track_response},
+    session::SessionId,
     transport::HttpLongPollTransport,
 };
 use subduction_websocket::timeout::FuturesTimerTimeout;
@@ -104,6 +107,7 @@ fn random_commit_id() -> CommitId {
 // ─── Test Server Harness ─────────────────────────────────────────────────────
 
 struct TestServer {
+    sessions: subduction_http_longpoll::session::SessionStore,
     subduction: TestSubduction,
     address: SocketAddr,
     /// Dropping the sender signals cancellation to the accept loop.
@@ -113,6 +117,20 @@ struct TestServer {
 impl TestServer {
     async fn start(seed: u8) -> Self {
         Self::start_with_body_limit(seed, DEFAULT_MAX_BODY_SIZE).await
+    }
+
+    // Leave the background tasks unstarted so tests can drive individual requests.
+    async fn open_session(&self, seed: u8) -> TestResult<SessionId> {
+        let url = format!("http://{}", self.address);
+        let connected = HttpLongPollClient::new(&url, ReqwestHttpClient::new())
+            .connect_discover::<Sendable, _>(
+                &signer(seed),
+                SERVICE_NAME,
+                TimestampSeconds::now(),
+                Nonce::random(),
+            )
+            .await?;
+        Ok(connected.session_id)
     }
 
     async fn start_with_body_limit(seed: u8, max_body_size: usize) -> Self {
@@ -148,6 +166,7 @@ impl TestServer {
         let address = tcp.local_addr().expect("local_addr");
 
         let (cancel_tx, cancel_rx) = async_channel::bounded::<()>(1);
+        let sessions = handler.sessions().clone();
         let accept_subduction = subduction.clone();
 
         tokio::spawn(async move {
@@ -155,6 +174,7 @@ impl TestServer {
         });
 
         Self {
+            sessions,
             subduction,
             address,
             _cancel: cancel_tx,
@@ -205,9 +225,11 @@ async fn serve_http_connection(
     use hyper_util::rt::TokioIo;
 
     let io = TokioIo::new(tcp);
+    let (abort, registration) = futures::future::AbortHandle::new_pair();
 
     let service = hyper::service::service_fn(move |req| {
         let handler = handler.clone();
+        let abort = abort.clone();
         let subduction = subduction.clone();
         async move {
             let resp = match handler.handle(req).await {
@@ -235,15 +257,16 @@ async fn serve_http_connection(
                 tracing::error!("failed to add HTTP long-poll connection: {e}");
             }
 
-            Ok::<_, hyper::Error>(resp)
+            Ok::<_, hyper::Error>(track_response(resp, abort))
         }
     });
 
-    let builder =
+    let mut builder =
         hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+    builder.http1().writev(true); // Advance tracked buffers on socket writes.
     let conn = builder.serve_connection(io, service);
 
-    if let Err(e) = conn.await {
+    if let Ok(Err(e)) = futures::future::Abortable::new(conn, registration).await {
         tracing::debug!("HTTP connection from {addr} ended: {e}");
     }
 }
@@ -968,15 +991,7 @@ async fn send_body_over_the_configured_limit_is_refused_with_413() -> TestResult
     let server = TestServer::start_with_body_limit(101, LIMIT).await;
     let base_url = format!("http://{}", server.address);
 
-    let connected = HttpLongPollClient::new(&base_url, ReqwestHttpClient::new())
-        .connect_discover::<Sendable, _>(
-            &signer(102),
-            SERVICE_NAME,
-            TimestampSeconds::now(),
-            Nonce::random(),
-        )
-        .await?;
-    let session = connected.session_id.to_hex();
+    let session = server.open_session(102).await?.to_hex();
 
     let http = reqwest::Client::new();
     let send = |len: usize| {
@@ -1047,6 +1062,136 @@ async fn streamed_bodies_are_refused_by_the_right_status() -> TestResult {
     assert_eq!(
         post_chunked(server.address, "/lp/handshake", malformed).await?,
         400
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn expiry_interrupts_stalled_upload_and_removes_peer() -> TestResult {
+    use std::time::Instant;
+    use subduction_core::connection::message::{RemoveSubscriptions, SyncMessage};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    init_tracing();
+    let server = TestServer::start(0).await;
+    let peer = PeerId::from(signer(1).verifying_key());
+    let session = server.open_session(1).await?.to_hex();
+    let idle = POLL_TIMEOUT + Duration::from_secs(60);
+    let sessions = &server.sessions;
+    let before_recv = Instant::now();
+    reqwest::Client::new()
+        .post(format!("http://{}/lp/recv", server.address))
+        .header(SESSION_ID_HEADER, &session)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(sessions.expire_idle(before_recv + idle, idle).await, 0);
+
+    let limit = Duration::from_secs(5);
+    let body = SyncMessage::RemoveSubscriptions(RemoveSubscriptions {
+        ids: vec![SedimentreeId::from_bytes([0; 32])],
+    })
+    .encode();
+    let start_upload = async || -> TestResult<tokio::net::TcpStream> {
+        let mut tcp = tokio::net::TcpStream::connect(server.address).await?;
+        let head = format!(
+            "POST /lp/send HTTP/1.1\r\nHost: {}\r\n{SESSION_ID_HEADER}: {session}\r\n\
+             Content-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+            server.address,
+            body.len()
+        );
+        tcp.write_all(head.as_bytes()).await?;
+
+        // Hyper sends 100 only once the handler has started reading the body.
+        let mut interim = [0; 25];
+        tokio::time::timeout(limit, tcp.read_exact(&mut interim)).await??;
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        Ok(tcp)
+    };
+
+    let mut tcp = start_upload().await?;
+    let before_body = Instant::now();
+    tcp.write_all(&body).await?;
+    let mut response = Vec::new();
+    tokio::time::timeout(limit, tcp.read_to_end(&mut response)).await??;
+    assert!(response.starts_with(b"HTTP/1.1 204"));
+    assert_eq!(sessions.expire_idle(before_body + idle, idle).await, 0);
+
+    let before_send = Instant::now();
+    let mut tcp = start_upload().await?;
+    assert!(server.subduction.connected_peer_ids().await.contains(&peer));
+    assert_eq!(sessions.expire_idle(before_send + idle, idle).await, 0);
+    assert_eq!(sessions.expire_idle(Instant::now() + idle, idle).await, 1);
+
+    let mut response = Vec::new();
+    tokio::time::timeout(limit, tcp.read_to_end(&mut response)).await??;
+    assert!(response.starts_with(b"HTTP/1.1 404"));
+    tokio::time::timeout(limit, async {
+        while server.subduction.connected_peer_ids().await.contains(&peer) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn expiry_tracks_downloads_across_socket_reuse() -> TestResult {
+    use std::time::Instant;
+
+    use http_body_util::{BodyExt, Empty};
+    use hyper::{Request, StatusCode, body::Bytes, client::conn::http1};
+    use hyper_util::rt::TokioIo;
+    use subduction_core::transport::Transport;
+    use tokio::{net::TcpSocket, time::timeout};
+
+    // Keep enough data queued to block the server even after we read half.
+    const HALF: usize = 8 * 1024 * 1024;
+
+    let server = TestServer::start(0).await;
+    let idle = POLL_TIMEOUT + Duration::from_secs(60);
+    let socket = TcpSocket::new_v4()?;
+    socket.set_recv_buffer_size(64 * 1024)?;
+    let tcp = socket.connect(server.address).await?;
+    let (mut sender, conn) = http1::handshake(TokioIo::new(tcp)).await?;
+    tokio::spawn(conn);
+    let poll = |id: SessionId| {
+        Request::post("/lp/recv")
+            .header("host", server.address.to_string())
+            .header(SESSION_ID_HEADER, id.to_hex())
+            .body(Empty::<Bytes>::new())
+    };
+
+    let first = server.open_session(1).await?;
+    let entry = server.sessions.get(&first).await.unwrap();
+    Transport::<Sendable>::send_bytes(&entry.connection, b"done").await?;
+    let response = sender.send_request(poll(first)?).await?;
+    assert_eq!(response.collect().await?.to_bytes(), "done");
+    let completed = Instant::now();
+
+    let second = server.open_session(2).await?;
+    let entry = server.sessions.get(&second).await.unwrap();
+    Transport::<Sendable>::send_bytes(&entry.connection, &vec![7; HALF * 2]).await?;
+    sender.ready().await?;
+    let mut response = sender.send_request(poll(second)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(server.sessions.expire_idle(completed + idle, idle).await, 1);
+    assert!(server.sessions.get(&first).await.is_none());
+
+    // The same socket must still deliver the second response and renew its session.
+    let before_read = Instant::now();
+    let mut received = 0;
+    while received < HALF {
+        let frame = response.frame().await.ok_or("download ended early")??;
+        received += frame.into_data().expect("data frame").len();
+    }
+    let sessions = &server.sessions;
+    assert_eq!(sessions.expire_idle(before_read + idle, idle).await, 0);
+    assert_eq!(sessions.expire_idle(Instant::now() + idle, idle).await, 1);
+    assert!(
+        timeout(Duration::from_secs(5), response.collect())
+            .await?
+            .is_err()
     );
     Ok(())
 }

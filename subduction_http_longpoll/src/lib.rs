@@ -16,9 +16,9 @@
 //! └───┬────┘                                └───┬────┘
 //!     │                                         │
 //!     │  POST /lp/handshake                     │
-//!     │  Body: Signed<Challenge> (157 B)        │
+//!     │  Body: Signed<Challenge> (158 B)        │
 //!     │ ──────────────────────────────────────► │
-//!     │  200 + Signed<Response> (140 B)         │
+//!     │  200 + Signed<Response> (141 B)         │
 //!     │  X-Session-Id: <session_id>             │
 //!     │ ◄────────────────────────────────────── │
 //!     │                                         │
@@ -34,6 +34,7 @@
 //!     │ ──────────────────────────────────────► │
 //!     │            ... (blocks) ...             │
 //!     │  200 + SyncMessage (binary)             │
+//!     │  or 204 No Content on timeout           │
 //!     │ ◄────────────────────────────────────── │
 //!     │                                         │
 //!     │  POST /lp/disconnect                    │
@@ -42,6 +43,10 @@
 //!     │  204 No Content                         │
 //!     │ ◄────────────────────────────────────── │
 //! ```
+//!
+//! The handshake sizes cover the HTTP bodies only, excluding headers and TLS overhead.
+//! The client polls again after a 204 response. If the session expires,
+//! the next send or poll returns 404 and the client needs a new handshake.
 //!
 //! # Architecture
 //!
@@ -54,7 +59,6 @@
 //! │                                                 │
 //! │  outbound_tx ──► [bounded channel] ──► /recv    │
 //! │  /send ──► [bounded channel] ──► inbound_reader │
-//! │  pending: Map<RequestId, oneshot::Tx>           │
 //! └─────────────────────────────────────────────────┘
 //! ```
 

@@ -13,13 +13,13 @@
 //! TCP listener by dispatching based on request path.
 
 use alloc::{string::ToString, sync::Arc, vec::Vec};
-use core::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_lock::Mutex;
 use http_body_util::{BodyExt, Full};
 use hyper::{
     Method, Request, Response, StatusCode,
-    body::{Body, Bytes, Incoming},
+    body::{Body, Buf, Bytes, Incoming},
 };
 use subduction_core::{
     authenticated::Authenticated,
@@ -35,14 +35,83 @@ use subduction_crypto::{
 };
 
 use future_form::{FutureForm, Sendable};
-use futures::{FutureExt, future::BoxFuture};
+use futures::{
+    FutureExt,
+    future::{AbortHandle, BoxFuture},
+};
 
 use crate::{
     DEFAULT_MAX_BODY_SIZE, DEFAULT_POLL_TIMEOUT_SECS, SESSION_ID_HEADER,
     error::ServerError,
-    session::{SessionEntry, SessionId, SessionStore},
+    session::{Activity, SessionEntry, SessionId, SessionStore},
     transport::HttpLongPollTransport,
 };
+
+// Allow two more default poll periods for delayed requests and retries.
+const SESSION_GRACE_PERIOD: Duration = Duration::from_secs(60);
+
+/// Track download progress as Hyper writes the response.
+///
+/// Wrap the connection in [`futures::future::Abortable`] and pass its handle
+/// here. Enable HTTP/1 vectored writes so Hyper advances the buffer on writes.
+/// Expiry or disconnect can then abort an unfinished HTTP/1 response.
+/// HTTP/2 shares the connection across streams. This helper neither closes
+/// that connection nor resets the individual stream.
+pub fn track_response(
+    mut response: Response<Full<Bytes>>,
+    abort: AbortHandle,
+) -> Response<Full<impl Buf>> {
+    let activity = response
+        .extensions_mut()
+        .remove::<(Activity, hyper::Version)>();
+    response.map(|body| {
+        let bytes = body.into_inner().unwrap_or_default();
+        let download = activity.map(|(activity, version)| {
+            let handle = Arc::new(abort);
+            if matches!(version, hyper::Version::HTTP_10 | hyper::Version::HTTP_11) {
+                activity.watch(&handle);
+            }
+            (activity, handle)
+        });
+        Full::new(TrackedBytes {
+            size: bytes.len(),
+            bytes,
+            download,
+        })
+    })
+}
+
+// Hyper advances queued buffers as it writes. The guard lives only as long
+// as this response, so expiry cannot cancel a later keep-alive request.
+struct TrackedBytes {
+    size: usize,
+    bytes: Bytes,
+    download: Option<(Activity, Arc<AbortHandle>)>,
+}
+
+impl Buf for TrackedBytes {
+    fn remaining(&self) -> usize {
+        self.bytes.len()
+    }
+
+    fn chunk(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    fn advance(&mut self, count: usize) {
+        self.bytes.advance(count);
+        if count != 0
+            && let Some((activity, _)) = &self.download
+        {
+            if self.bytes.is_empty() {
+                activity.finish_download(self.size);
+                self.download = None;
+            } else {
+                activity.record(Instant::now());
+            }
+        }
+    }
+}
 
 /// Server-side handler state, shared across request handlers.
 #[derive(Debug, Clone)]
@@ -123,6 +192,7 @@ impl<
     }
 
     /// Set the long-poll timeout.
+    /// The session idle timeout is this duration plus 60 seconds.
     #[must_use]
     pub const fn with_poll_timeout(mut self, timeout: Duration) -> Self {
         self.poll_timeout = timeout;
@@ -133,6 +203,17 @@ impl<
     #[must_use]
     pub const fn sessions(&self) -> &SessionStore {
         &self.sessions
+    }
+
+    /// Close idle sessions and return the number removed.
+    ///
+    /// Call periodically, even when no requests arrive. The default idle
+    /// timeout is 90 seconds. Each poll renews the session, even if it
+    /// returns 204. [`track_response`] allows up to five extra minutes for
+    /// buffered downloads, ending that allowance on the next poll.
+    pub async fn expire_idle_sessions(&self) -> usize {
+        let idle = self.poll_timeout.saturating_add(SESSION_GRACE_PERIOD);
+        self.sessions.expire_idle(Instant::now(), idle).await
     }
 
     /// Route an incoming HTTP request to the appropriate handler.
@@ -191,7 +272,7 @@ impl<
         &self,
         req: Request<Incoming>,
     ) -> Result<Response<Full<Bytes>>, ServerError> {
-        let body = read_body(req, handshake::MAX_MESSAGE_SIZE).await?;
+        let body = read_body(req, handshake::MAX_MESSAGE_SIZE, None).await?;
 
         let response_slot: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
 
@@ -274,13 +355,20 @@ impl<
         req: Request<Incoming>,
     ) -> Result<Response<Full<Bytes>>, ServerError> {
         let session_id = extract_session_id(&req)?;
-        let entry = self
+        let (entry, activity) = self
             .sessions
-            .get(&session_id)
+            .for_request(&session_id, |a| a.record(Instant::now()))
             .await
             .ok_or(ServerError::SessionNotFound)?;
 
-        let body = read_body(req, self.max_body_size).await?;
+        // Expiry and disconnect must release even a partially buffered upload.
+        let closed = entry.connection.closed();
+        let read = read_body(req, self.max_body_size, Some(&activity));
+        futures::pin_mut!(closed, read);
+        let body = match futures::future::select(closed, read).await {
+            futures::future::Either::Left(_) => return Err(ServerError::SessionNotFound),
+            futures::future::Either::Right((body, _)) => body?,
+        };
 
         tracing::debug!(
             peer = %entry.peer_id,
@@ -292,7 +380,7 @@ impl<
             .connection
             .push_inbound(body)
             .await
-            .map_err(|_| ServerError::ChanSend)?;
+            .map_err(|_| ServerError::SessionNotFound)?;
 
         Ok(Response::builder()
             .status(StatusCode::NO_CONTENT)
@@ -307,9 +395,9 @@ impl<
         req: Request<Incoming>,
     ) -> Result<Response<Full<Bytes>>, ServerError> {
         let session_id = extract_session_id(&req)?;
-        let entry = self
+        let (entry, activity) = self
             .sessions
-            .get(&session_id)
+            .for_request(&session_id, Activity::begin_poll)
             .await
             .ok_or(ServerError::SessionNotFound)?;
 
@@ -323,6 +411,7 @@ impl<
                 Ok(Response::builder()
                     .status(StatusCode::OK)
                     .header("content-type", "application/octet-stream")
+                    .extension((activity, req.version()))
                     .body(Full::new(Bytes::from(bytes)))?)
             }
             Ok(Err(_)) => {
@@ -369,10 +458,7 @@ impl<
         &self,
         session_id: &SessionId,
     ) -> Option<Authenticated<HttpLongPollTransport, Sendable>> {
-        let mut sessions = self.sessions.sessions.lock().await;
-        sessions
-            .get_mut(session_id)
-            .and_then(|entry| entry.authenticated.take())
+        self.sessions.take_authenticated(session_id).await
     }
 }
 
@@ -428,7 +514,11 @@ fn extract_session_id<T>(req: &Request<T>) -> Result<SessionId, ServerError> {
 /// streaming is refused at that point, so an oversized body is never fully
 /// buffered. Either way the rest is then discarded, up to [`DRAIN_LIMIT`],
 /// so the client reads the `413` instead of a connection reset.
-async fn read_body(req: Request<Incoming>, max_size: usize) -> Result<Vec<u8>, ServerError> {
+async fn read_body(
+    req: Request<Incoming>,
+    max_size: usize,
+    activity: Option<&Activity>,
+) -> Result<Vec<u8>, ServerError> {
     let max = u64::try_from(max_size).unwrap_or(u64::MAX);
     let declared_too_large = req.body().size_hint().lower() > max;
     let mut body = req.into_body();
@@ -444,6 +534,11 @@ async fn read_body(req: Request<Incoming>, max_size: usize) -> Result<Vec<u8>, S
             if buf.len().saturating_add(data.len()) > max_size {
                 drain(&mut body).await;
                 return Err(ServerError::BodyTooLarge);
+            }
+            if !data.is_empty()
+                && let Some(activity) = activity
+            {
+                activity.record(Instant::now());
             }
             buf.extend_from_slice(data);
         }
@@ -482,4 +577,50 @@ fn error_response(
     Response::builder()
         .status(status)
         .body(Full::new(Bytes::from(err.to_string())))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    const IDLE: Duration = Duration::from_secs(90);
+
+    #[test]
+    fn buffered_download_allowance_ends_on_the_next_poll() {
+        let activity = Activity::new();
+        let (abort, _) = AbortHandle::new_pair();
+        let mut response = Response::new(Full::new(Bytes::from_static(&[0; 8192])));
+        response
+            .extensions_mut()
+            .insert((activity.clone(), hyper::Version::HTTP_11));
+        let mut bytes = track_response(response, abort.clone())
+            .into_body()
+            .into_inner()
+            .expect("nonempty body");
+        bytes.advance(bytes.remaining());
+        assert!(!activity.idle(Instant::now() + IDLE, IDLE));
+        activity.begin_poll();
+        assert!(activity.idle(Instant::now() + IDLE, IDLE));
+        activity.close();
+        assert!(!abort.is_aborted(), "the socket may have been reused");
+    }
+
+    #[test]
+    fn buffered_download_allowance_is_bounded() {
+        let activity = Activity::new();
+        activity.finish_download(usize::MAX);
+        let finished = Instant::now();
+        let deadline = finished + Duration::from_secs(300) + IDLE;
+        assert!(activity.idle(deadline, IDLE));
+
+        // Uploads renew the session without restarting the download allowance.
+        let upload = finished + Duration::from_secs(240);
+        activity.record(upload);
+        assert!(!activity.idle(upload + IDLE, IDLE));
+        assert!(activity.idle(deadline, IDLE));
+        activity.record(deadline);
+        assert!(!activity.idle(deadline, IDLE));
+        assert!(activity.idle(deadline + IDLE, IDLE));
+    }
 }
