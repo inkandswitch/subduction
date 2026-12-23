@@ -46,7 +46,7 @@ use subduction_core::{
     transport::message::MessageTransport,
 };
 use subduction_crypto::{entropy::FromEntropy, nonce::Nonce, signer::memory::MemorySigner};
-use subduction_http_longpoll::server::LongPollHandler;
+use subduction_http_longpoll::server::{LongPollHandler, track_response};
 use subduction_redb_storage::RedbStorage;
 use subduction_websocket::{
     DEFAULT_MAX_MESSAGE_SIZE,
@@ -782,6 +782,15 @@ where
         Arc::clone(&supervised_failure),
     ));
 
+    // A sweep may visit many sessions. Keep it off the TCP accept path.
+    if lp_enabled {
+        tokio::spawn(
+            token
+                .clone()
+                .run_until_cancelled_owned(expire_idle_sessions(lp_handler.clone())),
+        );
+    }
+
     // Spawn the accept loop
     let accept_cancel = token.child_token();
     let accept_subduction = subduction.clone();
@@ -904,6 +913,16 @@ where
 // inline `async` blocks: rust-analyzer infers a function together with every
 // closure and `async` block nested in it, and that cost grows superlinearly
 // with the combined body. Inlined, `serve` took ~20s to analyze.
+
+async fn expire_idle_sessions(handler: LongPollHandler<MemorySigner, FuturesTimerTimeout>) {
+    loop {
+        time::sleep(Duration::from_secs(15)).await;
+        let expired = handler.expire_idle_sessions().await;
+        if expired != 0 {
+            tracing::info!(expired, "closed idle HTTP long-poll sessions");
+        }
+    }
+}
 
 /// Drain ephemeral events; the server is a relay, not a consumer.
 async fn drain_ephemeral_events(events: async_channel::Receiver<EphemeralEvent>) {
@@ -1293,6 +1312,11 @@ async fn accept_loop<H: CliWireHandler>(
                 tracing::info!("accept loop canceled");
                 break;
             }
+            Some(result) = conns.join_next(), if !conns.is_empty() => {
+                if let Err(e) = result {
+                    tracing::warn!(error = %e, "TCP handler task failed");
+                }
+            }
             res = tcp_listener.accept() => {
                 match res {
                     Ok((tcp, addr)) => {
@@ -1557,9 +1581,11 @@ async fn handle_http_longpoll<H: CliWireHandler>(
     handler: LongPollHandler<MemorySigner, FuturesTimerTimeout>,
 ) {
     let io = TokioIo::new(tcp);
+    let (abort, registration) = futures::future::AbortHandle::new_pair();
 
     let service = hyper::service::service_fn(move |req| {
         let handler = handler.clone();
+        let abort = abort.clone();
         let subduction = subduction.clone();
         let ephemeral = ephemeral.clone();
         async move {
@@ -1583,7 +1609,7 @@ async fn handle_http_longpoll<H: CliWireHandler>(
                 );
                 resp.headers_mut()
                     .insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
-                return Ok::<_, hyper::Error>(resp);
+                return Ok::<_, hyper::Error>(track_response(resp, abort));
             }
 
             let resp = match handler.handle(req).await {
@@ -1632,15 +1658,19 @@ async fn handle_http_longpoll<H: CliWireHandler>(
                 HeaderValue::from_static("X-Session-Id"),
             );
 
-            Ok::<_, hyper::Error>(hyper::Response::from_parts(parts, body))
+            Ok::<_, hyper::Error>(track_response(
+                hyper::Response::from_parts(parts, body),
+                abort,
+            ))
         }
     });
 
-    let builder =
+    let mut builder =
         hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+    builder.http1().writev(true); // Advance tracked buffers on socket writes.
     let conn = builder.serve_connection(io, service);
 
-    if let Err(e) = conn.await {
+    if let Ok(Err(e)) = futures::future::Abortable::new(conn, registration).await {
         tracing::debug!(addr = %addr, error = %e, "HTTP connection ended");
     }
 }

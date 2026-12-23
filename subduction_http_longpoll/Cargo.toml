@@ -37,7 +37,7 @@ getrandom = { version = "0.2", features = ["js"] }
 bolero = { workspace = true }
 eyre = { workspace = true }
 futures-timer = { workspace = true }
-hyper = { workspace = true, features = ["http1", "server"] }
+hyper = { workspace = true, features = ["client", "http1", "server"] }
 hyper-util = { workspace = true, features = ["http1", "server-auto", "tokio"] }
 rand = { workspace = true, features = ["std_rng", "thread_rng"] }
 reqwest = { workspace = true, features = ["rustls"] }
