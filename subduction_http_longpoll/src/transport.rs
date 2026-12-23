@@ -57,7 +57,7 @@ impl Outbound {
 /// This struct is wrapped in an `Arc` so that clones share the same channels
 /// and the client task cancellation guard.
 #[derive(Debug)]
-struct Inner {
+pub(crate) struct Driver {
     chan_id: u64,
     peer_id: PeerId,
 
@@ -66,10 +66,10 @@ struct Inner {
 
     /// Raw bytes from `/lp/send` handler → picked up by `recv_bytes()`.
     inbound_writer: async_channel::Sender<Vec<u8>>,
-    inbound_reader: async_channel::Receiver<Vec<u8>>,
+    /// Server-facing receiver: the `/lp/recv` handler drains this.
+    outbound_rx: async_channel::Receiver<Outbound>,
 
-    /// Keeps background poll/send tasks alive. Dropping this closes the cancel
-    /// channel, which signals the tasks to exit. Set via
+    /// Optional cancellation sender for caller-managed tasks. Set via
     /// [`HttpLongPollTransport::set_cancel_guard`] after construction.
     cancel_guard: Mutex<Option<async_channel::Sender<()>>>,
 }
@@ -81,9 +81,10 @@ struct Inner {
 /// bridge HTTP request-response pairs to Subduction's bidirectional protocol.
 #[derive(Debug, Clone)]
 pub struct HttpLongPollTransport {
-    inner: Arc<Inner>,
-    /// Server-facing receiver: the `/lp/recv` handler drains this.
-    outbound_rx: async_channel::Receiver<Outbound>,
+    inner: Arc<Driver>,
+    // Only application handles hold the reader. Dropping the last one
+    // closes the channel and wakes both client tasks.
+    inbound_reader: async_channel::Receiver<Vec<u8>>,
 }
 
 impl HttpLongPollTransport {
@@ -95,15 +96,15 @@ impl HttpLongPollTransport {
         let chan_id = NEXT_CHAN_ID.fetch_add(1, Ordering::Relaxed);
 
         Self {
-            inner: Arc::new(Inner {
+            inner: Arc::new(Driver {
                 chan_id,
                 peer_id,
                 outbound_tx,
                 inbound_writer,
-                inbound_reader,
+                outbound_rx,
                 cancel_guard: Mutex::new(None),
             }),
-            outbound_rx,
+            inbound_reader,
         }
     }
 
@@ -114,6 +115,10 @@ impl HttpLongPollTransport {
     /// dropped, the guard is released and the tasks exit.
     pub async fn set_cancel_guard(&self, guard: async_channel::Sender<()>) {
         *self.inner.cancel_guard.lock().await = Some(guard);
+    }
+
+    pub(crate) fn driver(&self) -> Arc<Driver> {
+        self.inner.clone()
     }
 
     #[cfg(feature = "server")]
@@ -137,9 +142,7 @@ impl HttpLongPollTransport {
         &self,
         bytes: Vec<u8>,
     ) -> Result<(), async_channel::SendError<Vec<u8>>> {
-        #[cfg(feature = "metrics")]
-        subduction_core::metrics::network_frame("longpoll", "received", bytes.len());
-        self.inner.inbound_writer.send(bytes).await
+        self.inner.push_inbound(bytes).await
     }
 
     /// Pull the next outbound bytes destined for the client (via `POST /lp/recv`).
@@ -150,6 +153,27 @@ impl HttpLongPollTransport {
     ///
     /// Returns an error if the outbound channel is closed.
     pub async fn pull_outbound(&self) -> Result<Vec<u8>, async_channel::RecvError> {
+        self.inner.pull_outbound().await
+    }
+
+    /// Close the connection's channels, discard unsent messages and cancel background tasks.
+    /// This does not send an HTTP disconnect request.
+    pub fn close(&self) {
+        self.inner.close();
+    }
+}
+
+impl Driver {
+    pub(crate) async fn push_inbound(
+        &self,
+        bytes: Vec<u8>,
+    ) -> Result<(), async_channel::SendError<Vec<u8>>> {
+        #[cfg(feature = "metrics")]
+        subduction_core::metrics::network_frame("longpoll", "received", bytes.len());
+        self.inbound_writer.send(bytes).await
+    }
+
+    pub(crate) async fn pull_outbound(&self) -> Result<Vec<u8>, async_channel::RecvError> {
         let item = self.outbound_rx.recv().await?;
 
         #[cfg(feature = "metrics")]
@@ -165,15 +189,26 @@ impl HttpLongPollTransport {
         Ok(item.bytes)
     }
 
-    /// Close the connection's channels and cancel background tasks.
-    /// This does not send an HTTP disconnect request.
-    pub fn close(&self) {
-        self.inner.inbound_writer.close();
-        self.inner.outbound_tx.close();
-        self.outbound_rx.close();
-        self.inner.inbound_reader.close();
+    pub(crate) fn is_closed(&self) -> bool {
+        self.inbound_writer.is_closed()
+    }
+
+    pub(crate) async fn run_until_closed(&self, task: impl Future<Output = ()>) {
+        let closed = core::pin::pin!(self.inbound_writer.closed());
+        let task = core::pin::pin!(task);
+        futures::future::select(closed, task).await;
+        self.close();
+    }
+
+    fn close(&self) {
+        self.inbound_writer.close();
+        if self.outbound_tx.close() {
+            // Closing a channel leaves its queued messages allocated until
+            // the last handle drops. No task will send these now.
+            while self.outbound_rx.try_recv().is_ok() {}
+        }
         // Clear the cancel guard synchronously (try_lock avoids blocking close).
-        if let Some(mut guard) = self.inner.cancel_guard.try_lock() {
+        if let Some(mut guard) = self.cancel_guard.try_lock() {
             *guard = None;
         }
     }
@@ -221,7 +256,7 @@ impl<Async: FutureForm> Transport<Async> for HttpLongPollTransport {
     }
 
     fn recv_bytes(&self) -> Async::Future<'_, Result<Vec<u8>, Self::RecvError>> {
-        let chan = self.inner.inbound_reader.clone();
+        let chan = self.inbound_reader.clone();
         tracing::debug!(
             chan_id = self.inner.chan_id,
             peer = %self.inner.peer_id,

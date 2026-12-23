@@ -23,14 +23,10 @@
 //! The client returns background futures rather than spawning them, leaving
 //! the caller to decide how to run them (e.g., `tokio::spawn`, `spawn_local`).
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::time::Duration;
 
 use future_form::{FutureForm, Local, Sendable, future_form};
-use futures::{
-    future::{Either, select},
-    pin_mut,
-};
 use subduction_core::{
     handshake::{self, HandshakeMessage, audience::Audience},
     peer::id::PeerId,
@@ -39,8 +35,11 @@ use subduction_core::{
 use subduction_crypto::{nonce::Nonce, signer::Signer};
 
 use crate::{
-    SESSION_ID_HEADER, error::ClientError, http_client::HttpClient, session::SessionId,
-    transport::HttpLongPollTransport,
+    SESSION_ID_HEADER,
+    error::ClientError,
+    http_client::HttpClient,
+    session::SessionId,
+    transport::{Driver, HttpLongPollTransport},
 };
 
 /// Result of a successful connection, containing the authenticated connection
@@ -71,6 +70,8 @@ impl<Async: FutureForm> core::fmt::Debug for ConnectResult<Async> {
 ///
 /// After connecting, spawn the returned [`ConnectResult::poll_task`] and
 /// [`ConnectResult::send_task`] futures to drive the connection.
+/// The client polls again after a 204 response. A 404 or 410 from either
+/// loop closes the transport. Reconnect with a fresh handshake.
 ///
 /// # Type Parameters
 ///
@@ -103,7 +104,7 @@ impl<H> HttpLongPollClient<H> {
 ///
 /// This trait is implemented for [`HttpLongPollClient`] via
 /// [`#[future_form]`](future_form::future_form), generating concrete impls
-/// for both [`Sendable`](future_form::Sendable) and [`Local`](future_form::Local).
+/// for both [`Sendable`] and [`Local`].
 ///
 /// Prefer the convenience methods [`HttpLongPollClient::connect`] and
 /// [`HttpLongPollClient::connect_discover`] over calling this trait directly.
@@ -166,29 +167,18 @@ impl<Async: FutureForm, Sign: Signer<Async>, H: HttpClient<Async> + 'static> Con
             .await
             .map_err(|e| ClientError::Authentication(e.to_string()))?;
 
-            let conn = authenticated.inner().clone();
-
-            let (cancel_tx, cancel_rx) = async_channel::bounded::<()>(1);
-            let send_cancel_rx = cancel_rx.clone();
-
-            conn.set_cancel_guard(cancel_tx).await;
-
-            let poll_url = format!("{base_url}/lp/recv");
-            let poll_http = http.clone();
-            let poll_conn = conn.clone();
-
-            let poll_task = Async::from_future(async move {
-                poll_loop::<Async, H>(poll_http, poll_url, session_id, poll_conn, cancel_rx).await;
-            });
-
-            let send_url = format!("{base_url}/lp/send");
-            let send_http = http;
-            let send_conn = conn;
-
-            let send_task = Async::from_future(async move {
-                send_loop::<Async, H>(send_http, send_url, session_id, send_conn, send_cancel_rx)
-                    .await;
-            });
+            let poll_task = Async::from_future(poll_loop::<Async, H>(
+                http.clone(),
+                format!("{base_url}/lp/recv"),
+                session_id,
+                authenticated.inner().driver(),
+            ));
+            let send_task = Async::from_future(send_loop::<Async, H>(
+                http,
+                format!("{base_url}/lp/send"),
+                session_id,
+                authenticated.inner().driver(),
+            ));
 
             Ok(ConnectResult {
                 authenticated,
@@ -204,8 +194,8 @@ impl<H> HttpLongPollClient<H> {
     /// Connect to the server with a known peer ID.
     ///
     /// The [`FutureForm`] variant `Async` is inferred from the HTTP client `H`:
-    /// [`Sendable`](future_form::Sendable) for native clients,
-    /// [`Local`](future_form::Local) for browser `fetch()`.
+    /// [`Sendable`] for native clients,
+    /// [`Local`] for browser `fetch()`.
     ///
     /// # Errors
     ///
@@ -232,8 +222,8 @@ impl<H> HttpLongPollClient<H> {
     /// Connect to the server using service discovery.
     ///
     /// The [`FutureForm`] variant `Async` is inferred from the HTTP client `H`:
-    /// [`Sendable`](future_form::Sendable) for native clients,
-    /// [`Local`](future_form::Local) for browser `fetch()`.
+    /// [`Sendable`] for native clients,
+    /// [`Local`] for browser `fetch()`.
     ///
     /// # Errors
     ///
@@ -291,82 +281,60 @@ async fn poll_loop<Async: FutureForm, H: HttpClient<Async>>(
     http: H,
     url: String,
     session_id: SessionId,
-    conn: HttpLongPollTransport,
-    cancel: async_channel::Receiver<()>,
+    conn: Arc<Driver>,
 ) {
-    let mut consecutive_failures: u32 = 0;
-    loop {
-        let recv_fut = http.post(
-            &url,
-            &[(SESSION_ID_HEADER, &session_id.to_hex())],
-            Vec::new(),
-        );
+    conn.run_until_closed(async {
+        let mut consecutive_failures = 0;
+        while !conn.is_closed() {
+            let result = http
+                .post(
+                    &url,
+                    &[(SESSION_ID_HEADER, &session_id.to_hex())],
+                    Vec::new(),
+                )
+                .await;
 
-        let cancel_fut = cancel.recv();
-        pin_mut!(recv_fut, cancel_fut);
-
-        match select(recv_fut, cancel_fut).await {
-            Either::Right(_) => {
-                tracing::debug!("recv poll loop cancelled");
-                break;
-            }
-            Either::Left((result, _)) => match result {
+            match result {
                 Ok(resp) => match resp.status {
                     200 => {
                         consecutive_failures = 0;
                         if conn.push_inbound(resp.body).await.is_err() {
-                            tracing::error!("inbound channel closed");
-                            conn.close();
+                            tracing::debug!("inbound channel closed");
                             break;
                         }
+                        continue;
                     }
                     204 => {
                         // Poll timeout — a healthy idle cycle. Re-poll.
                         consecutive_failures = 0;
+                        continue;
                     }
                     410 => {
                         tracing::info!("session closed by server (410 Gone)");
-                        conn.close();
                         break;
                     }
                     404 => {
                         // The server no longer knows the session (it
                         // restarted, or evicted it); retrying cannot succeed.
                         tracing::info!("session unknown to server (404 Not Found)");
-                        conn.close();
                         break;
                     }
-                    status => {
-                        tracing::error!(status = status, "unexpected recv status");
-                        consecutive_failures += 1;
-                        if consecutive_failures >= MAX_CONSECUTIVE_POLL_FAILURES {
-                            tracing::warn!(
-                                count = consecutive_failures,
-                                status = status,
-                                "long-poll recv failed repeatedly; closing connection"
-                            );
-                            conn.close();
-                            break;
-                        }
-                        futures_timer::Delay::new(POLL_FAILURE_BACKOFF).await;
-                    }
+                    status => tracing::error!(status, "unexpected recv status"),
                 },
-                Err(e) => {
-                    tracing::error!(error = %e, "recv request error");
-                    consecutive_failures += 1;
-                    if consecutive_failures >= MAX_CONSECUTIVE_POLL_FAILURES {
-                        tracing::warn!(
-                            count = consecutive_failures,
-                            "long-poll recv errored repeatedly; closing connection"
-                        );
-                        conn.close();
-                        break;
-                    }
-                    futures_timer::Delay::new(POLL_FAILURE_BACKOFF).await;
-                }
-            },
+                Err(e) => tracing::error!(error = %e, "recv request error"),
+            }
+            consecutive_failures += 1;
+            if consecutive_failures >= MAX_CONSECUTIVE_POLL_FAILURES {
+                tracing::warn!(
+                    count = consecutive_failures,
+                    "long-poll recv failed repeatedly; closing connection"
+                );
+                break;
+            }
+            futures_timer::Delay::new(POLL_FAILURE_BACKOFF).await;
         }
-    }
+    })
+    .await;
 }
 
 /// Background task that drains the connection's outbound channel and sends
@@ -375,47 +343,37 @@ async fn send_loop<Async: FutureForm, H: HttpClient<Async>>(
     http: H,
     url: String,
     session_id: SessionId,
-    conn: HttpLongPollTransport,
-    cancel: async_channel::Receiver<()>,
+    conn: Arc<Driver>,
 ) {
-    loop {
-        let outbound_fut = conn.pull_outbound();
-        let cancel_fut = cancel.recv();
-        pin_mut!(outbound_fut, cancel_fut);
-
-        match select(outbound_fut, cancel_fut).await {
-            Either::Right(_) => {
-                tracing::debug!("send loop cancelled");
+    conn.run_until_closed(async {
+        while let Ok(bytes) = conn.pull_outbound().await {
+            // Closed channels can still yield queued messages.
+            if conn.is_closed() {
                 break;
             }
-            Either::Left((result, _)) => {
-                if let Ok(bytes) = result {
-                    match http
-                        .post(
-                            &url,
-                            &[
-                                (SESSION_ID_HEADER, &session_id.to_hex()),
-                                ("content-type", "application/octet-stream"),
-                            ],
-                            bytes,
-                        )
-                        .await
-                    {
-                        Ok(resp) if resp.status < 300 => {}
-                        Ok(resp) => {
-                            tracing::error!(status = resp.status, "send returned error status");
-                        }
-                        Err(e) => {
-                            tracing::error!(error = %e, "send request error");
-                        }
-                    }
-                } else {
-                    tracing::debug!("outbound channel closed");
-                    break;
+            match http
+                .post(
+                    &url,
+                    &[
+                        (SESSION_ID_HEADER, &session_id.to_hex()),
+                        ("content-type", "application/octet-stream"),
+                    ],
+                    bytes,
+                )
+                .await
+            {
+                Ok(resp) if resp.status < 300 => {}
+                Ok(resp) if matches!(resp.status, 404 | 410) => break,
+                Ok(resp) => {
+                    tracing::error!(status = resp.status, "send returned error status");
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "send request error");
                 }
             }
         }
-    }
+    })
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -499,6 +457,7 @@ mod poll_loop_tests {
     use std::sync::Arc;
 
     use future_form::Sendable;
+    use subduction_core::transport::Transport;
     use subduction_crypto::entropy::Random;
 
     use super::*;
@@ -543,14 +502,12 @@ mod poll_loop_tests {
         let http = AlwaysFailHttp {
             calls: calls.clone(),
         };
-        let (_cancel_tx, cancel_rx) = async_channel::bounded::<()>(1);
 
         poll_loop::<Sendable, AlwaysFailHttp>(
             http,
             "http://example.invalid/lp/recv".into(),
             SessionId::random(),
-            conn.clone(),
-            cancel_rx,
+            conn.driver(),
         )
         .await;
 
@@ -573,11 +530,10 @@ mod poll_loop_tests {
         );
     }
 
-    /// An `HttpClient` whose `POST /lp/recv` always answers `status`,
-    /// counting calls.
+    /// Counts requests and returns a fixed status, or waits forever for `None`.
     #[derive(Clone)]
     struct FixedStatusHttp {
-        status: u16,
+        status: Option<u16>,
         calls: Arc<AtomicU32>,
     }
 
@@ -593,6 +549,9 @@ mod poll_loop_tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let status = self.status;
             Box::pin(async move {
+                let Some(status) = status else {
+                    return core::future::pending().await;
+                };
                 Ok(HttpResponse {
                     status,
                     body: Vec::new(),
@@ -611,17 +570,15 @@ mod poll_loop_tests {
             let conn = HttpLongPollTransport::new(PeerId::new([4u8; 32]));
             let calls = Arc::new(AtomicU32::new(0));
             let http = FixedStatusHttp {
-                status,
+                status: Some(status),
                 calls: calls.clone(),
             };
-            let (_cancel_tx, cancel_rx) = async_channel::bounded::<()>(1);
 
             poll_loop::<Sendable, FixedStatusHttp>(
                 http,
                 "http://example.invalid/lp/recv".into(),
                 SessionId::random(),
-                conn.clone(),
-                cancel_rx,
+                conn.driver(),
             )
             .await;
 
@@ -631,6 +588,64 @@ mod poll_loop_tests {
             >>::recv_bytes(&conn)
             .await;
             assert!(recv.is_err(), "{status}: transport closed");
+        }
+    }
+
+    #[tokio::test]
+    async fn send_loop_closes_at_once_when_the_session_is_gone() {
+        for status in [404, 410] {
+            let conn = HttpLongPollTransport::new(PeerId::new([4u8; 32]));
+            let http = FixedStatusHttp {
+                status: Some(status),
+                calls: Arc::default(),
+            };
+            Transport::<Sendable>::send_bytes(&conn, b"first")
+                .await
+                .expect("send");
+            let task = send_loop::<Sendable, _>(
+                http,
+                "http://example.invalid/lp/send".into(),
+                SessionId::random(),
+                conn.driver(),
+            );
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .expect("send loop should exit");
+            assert!(
+                Transport::<Sendable>::send_bytes(&conn, b"next")
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn close_cancels_pending_sends_and_skips_queued_messages() {
+        for start_first in [false, true] {
+            let conn = HttpLongPollTransport::new(PeerId::new([5; 32]));
+            let calls = Arc::new(AtomicU32::new(0));
+            let http = FixedStatusHttp {
+                status: None,
+                calls: calls.clone(),
+            };
+            for _ in 0..2 {
+                Transport::<Sendable>::send_bytes(&conn, b"queued")
+                    .await
+                    .expect("send");
+            }
+            let mut task = core::pin::pin!(send_loop::<Sendable, _>(
+                http,
+                "http://example.invalid/lp/send".into(),
+                SessionId::random(),
+                conn.driver(),
+            ));
+            if start_first {
+                assert!(futures::poll!(&mut task).is_pending());
+            }
+            conn.close();
+            assert!(futures::poll!(&mut task).is_ready());
+            assert_eq!(calls.load(Ordering::SeqCst), u32::from(start_first));
+            assert!(conn.pull_outbound().await.is_err());
         }
     }
 }

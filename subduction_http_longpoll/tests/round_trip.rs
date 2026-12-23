@@ -1067,6 +1067,28 @@ async fn streamed_bodies_are_refused_by_the_right_status() -> TestResult {
 }
 
 #[tokio::test]
+async fn dropping_the_last_client_handle_stops_both_tasks() -> TestResult {
+    let server = TestServer::start(0).await;
+    let url = format!("http://{}", server.address);
+    let mut client = HttpLongPollClient::new(&url, ReqwestHttpClient::new())
+        .connect_discover::<Sendable, _>(
+            &signer(1),
+            SERVICE_NAME,
+            TimestampSeconds::now(),
+            Nonce::random(),
+        )
+        .await?;
+    let last = client.authenticated.inner().clone();
+    drop(client.authenticated);
+    assert!(futures::poll!(&mut client.poll_task).is_pending());
+    assert!(futures::poll!(&mut client.send_task).is_pending());
+    drop(last);
+    assert!(futures::poll!(&mut client.poll_task).is_ready());
+    assert!(futures::poll!(&mut client.send_task).is_ready());
+    Ok(())
+}
+
+#[tokio::test]
 async fn expiry_interrupts_stalled_upload_and_removes_peer() -> TestResult {
     use std::time::Instant;
     use subduction_core::connection::message::{RemoveSubscriptions, SyncMessage};
